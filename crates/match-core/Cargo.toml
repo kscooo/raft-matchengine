@@ -1,0 +1,19 @@
+[package]
+name = "match-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+dhat.workspace = true
+rand.workspace = true
+
+[[bench]]
+name = "orderbook_bench"
+harness = false

@@ -1,0 +1,28 @@
+[package]
+name = "match-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["alloc-mimalloc"]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
+alloc-system = []
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+match-core.workspace = true
+match-raft.workspace = true
+match-telemetry.workspace = true
+mimalloc = { workspace = true, optional = true }
+openraft.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
