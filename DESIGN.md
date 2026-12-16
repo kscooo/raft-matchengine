@@ -78,14 +78,14 @@ sequenceDiagram
     LN->>LN: ③ openraft apply(#99, #100) → 立刻撮合（不受水位限制）
     F->>F: ③ openraft apply(#99, #100) → 99,100 > 98，暂存 pending 队列
 
-    Note over RL,MQ: 正常路径：Relay 投递成功并按批回写水位
+    Note over L,F: 正常路径：Relay 投递成功并按批回写水位
     RL->>MQ: ⑤ 投递 #99 成交/盘口回报
     MQ-->>RL: ⑥ 下游确认 #99
     RL->>L: ⑦ 按批/定时提交控制日志 AdvanceWatermark(99)
     L->>F: ⑧ 复制并提交 AdvanceWatermark(99)
     F->>F: ⑨ apply(AdvanceWatermark(99)) → 将 pending 中 #99 执行进订单簿（不发下游）
 
-    Note over L,F: 异常路径：#100 尚未到达下游 MQ，旧 Leader 突然宕机
+    Note over L,LN: 异常路径：#100 尚未到达下游 MQ，旧 Leader 突然宕机
     F->>F: ⑩ 赢得选举成为新 Leader（term+1），openraft 提交新 term 首条 Blank 日志
     F->>F: ⑪ apply(新 term Blank) → 确认升主，排空 pending 中 #100 进订单簿
     F->>MQ: ⑫ 经新 Relay 补发 #100（下游按连续 seq 幂等去重）
