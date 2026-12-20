@@ -1,15 +1,13 @@
-//! In-memory `RaftLogStorage` baseline for isolating consensus/matching throughput from disk I/O.
-
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
+use openraft::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{LogState, OptionalSend, RaftLogReader, RaftTypeConfig};
-use openraft::alias::{EntryOf, LogIdOf, VoteOf};
 use parking_lot::RwLock;
 
 #[derive(Debug, Clone)]

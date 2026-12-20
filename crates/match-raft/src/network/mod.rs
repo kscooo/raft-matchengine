@@ -1,10 +1,13 @@
-//! Multi-Raft network abstractions (`GroupRouter`, `RaftNetworkV2` adapter) plus
-//! in-memory fault-injectable and native binary TCP transports.
-
 pub mod memory;
 pub mod tcp;
 
+use match_core::RaftPayload;
+use match_telemetry::{GroupMetrics, TraceRecord, WriteTrace, monotonic_ns};
+use openraft::EntryPayload;
+use openraft::entry::RaftEntry;
+use parking_lot::Mutex;
 use std::future::Future;
+use std::sync::Arc;
 
 use openraft::BasicNode;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError};
@@ -17,10 +20,24 @@ use openraft::raft::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppendReply, GroupId, NodeId, Snapshot, SnapshotMeta, TypeConfig, Vote};
+use crate::state_machine::NodeRole;
+use crate::storage::SnapshotHub;
 
-/// Wire-serializable Raft RPC request envelope routed by `GroupId` (`MarketId`).
+pub type PeerInfo = (NodeId, NodeRole, [u8; 32]);
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    #[default]
+    Replication,
+    Heartbeat,
+    Snapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RaftWireRequest {
+    PeerInfo {
+        group_id: GroupId,
+    },
     AppendEntries {
         group_id: GroupId,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -45,9 +62,9 @@ pub enum RaftWireRequest {
     },
 }
 
-/// Wire-serializable Raft RPC response envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RaftWireResponse {
+    PeerInfo(Result<PeerInfo, String>),
     AppendEntries(Result<AppendReply, String>),
     Vote(Result<VoteResponse<TypeConfig>, String>),
     PreVote(Result<VoteResponse<TypeConfig>, String>),
@@ -55,8 +72,35 @@ pub enum RaftWireResponse {
     TransferLeader(Result<TransferLeaderResponse<TypeConfig>, String>),
 }
 
-/// Shared transport router used by all Raft groups hosted on a node.
+impl RaftWireRequest {
+    fn group_id(&self) -> GroupId {
+        match self {
+            Self::PeerInfo { group_id }
+            | Self::AppendEntries { group_id, .. }
+            | Self::Vote { group_id, .. }
+            | Self::PreVote { group_id, .. }
+            | Self::FullSnapshot { group_id, .. }
+            | Self::TransferLeader { group_id, .. } => *group_id,
+        }
+    }
+}
+
 pub trait GroupRouter: Clone + Send + Sync + 'static {
+    fn lane(&self, _lane: Lane) -> Self {
+        self.clone()
+    }
+
+    fn peer_info(
+        &self,
+        from: NodeId,
+        target: NodeId,
+        group_id: GroupId,
+    ) -> impl Future<Output = anyhow::Result<PeerInfo>> + Send;
+
+    fn snapshot_hub(&self) -> Option<&SnapshotHub> {
+        None
+    }
+
     fn append_entries(
         &self,
         from: NodeId,
@@ -84,6 +128,7 @@ pub trait GroupRouter: Clone + Send + Sync + 'static {
         option: RPCOption,
     ) -> impl Future<Output = Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>>> + Send;
 
+    #[allow(clippy::too_many_arguments)]
     fn full_snapshot(
         &self,
         from: NodeId,
@@ -105,9 +150,28 @@ pub trait GroupRouter: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>>> + Send;
 }
 
-/// Binds a shared `GroupRouter` to a specific `(from, target, group_id)` implementing `RaftNetworkV2`.
+pub(crate) struct ReplicationObserver {
+    pub node_id: NodeId,
+    pub group_id: GroupId,
+    pub metrics: Arc<GroupMetrics>,
+    pub trace: Arc<WriteTrace>,
+    pub pending: Mutex<Option<(u64, u64)>>,
+}
+
+impl ReplicationObserver {
+    fn first_send(&self, rpc: &AppendEntriesRequest<TypeConfig>, now: u64) {
+        let mut pending = self.pending.lock();
+        if let Some((id,start))=*pending && rpc.entries.iter().any(|e| matches!(&e.payload,EntryPayload::Normal(RaftPayload::Batch {trace_batch_id,..}) if *trace_batch_id==id)) {
+            *pending=None;
+            drop(pending);
+            self.metrics.submit_to_first_rpc_ns.record(now.saturating_sub(start));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GroupNetworkAdapter<R: GroupRouter> {
+    observer: Arc<ReplicationObserver>,
     router: R,
     from: NodeId,
     target: NodeId,
@@ -122,9 +186,43 @@ impl<R: GroupRouter> RaftNetworkV2<TypeConfig> for GroupNetworkAdapter<R> {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        self.router
+        let span = rpc
+            .entries
+            .first()
+            .zip(rpc.entries.last())
+            .map(|(first, last)| {
+                let now = monotonic_ns();
+                self.observer.first_send(&rpc, now);
+                (first.index(), last.index(), now)
+            });
+        let result = self
+            .router
             .append_entries(self.from, self.target, self.group_id, rpc, option)
-            .await
+            .await;
+        if let Some((first_index, last_index, start_ns)) = span {
+            let end_ns = monotonic_ns();
+            self.observer
+                .metrics
+                .replication_rpc_ns
+                .record(end_ns.saturating_sub(start_ns));
+            self.observer.trace.record_span(TraceRecord {
+                node_id: self.from,
+                peer_id: Some(self.target),
+                group_id: self.group_id,
+                contract_id: None,
+                phase: if result.is_ok() {
+                    "replication_rpc"
+                } else {
+                    "replication_rpc_error"
+                },
+                first_index,
+                last_index,
+                trace_batch_id: 0,
+                start_ns,
+                end_ns,
+            });
+        }
+        result
     }
 
     async fn vote(
@@ -155,7 +253,15 @@ impl<R: GroupRouter> RaftNetworkV2<TypeConfig> for GroupNetworkAdapter<R> {
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         self.router
-            .full_snapshot(self.from, self.target, self.group_id, vote, snapshot, cancel, option)
+            .full_snapshot(
+                self.from,
+                self.target,
+                self.group_id,
+                vote,
+                snapshot,
+                cancel,
+                option,
+            )
             .await
     }
 
@@ -170,21 +276,15 @@ impl<R: GroupRouter> RaftNetworkV2<TypeConfig> for GroupNetworkAdapter<R> {
     }
 }
 
-/// Factory creating per-target `GroupNetworkAdapter` instances for one `(node_id, group_id)`.
 #[derive(Clone)]
 pub struct GroupNetworkFactory<R: GroupRouter> {
     router: R,
-    from: NodeId,
-    group_id: GroupId,
+    observer: Arc<ReplicationObserver>,
 }
 
 impl<R: GroupRouter> GroupNetworkFactory<R> {
-    pub fn new(router: R, from: NodeId, group_id: GroupId) -> Self {
-        Self {
-            router,
-            from,
-            group_id,
-        }
+    pub(crate) fn new(router: R, observer: Arc<ReplicationObserver>) -> Self {
+        Self { router, observer }
     }
 }
 
@@ -194,9 +294,24 @@ impl<R: GroupRouter> RaftNetworkFactory<TypeConfig> for GroupNetworkFactory<R> {
     async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
         GroupNetworkAdapter {
             router: self.router.clone(),
-            from: self.from,
+            from: self.observer.node_id,
             target,
-            group_id: self.group_id,
+            group_id: self.observer.group_id,
+            observer: self.observer.clone(),
+        }
+    }
+
+    async fn new_heartbeat_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        GroupNetworkAdapter {
+            router: self.router.lane(Lane::Heartbeat),
+            ..self.new_client(target, node).await
+        }
+    }
+
+    async fn new_snapshot_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        GroupNetworkAdapter {
+            router: self.router.lane(Lane::Snapshot),
+            ..self.new_client(target, node).await
         }
     }
 }

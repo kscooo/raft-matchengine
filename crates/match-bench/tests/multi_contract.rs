@@ -1,23 +1,24 @@
-//! E2E test: Multi-Raft sharding by MarketId over native binary TCP transport.
-
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use match_core::{MarketId, MatchCommand, Side, TimeInForce};
+use match_core::{ContractId, MatchCommand, Side, TimeInForce};
 use match_raft::{
-    BatcherConfig, GroupOptions, MultiRaftNode, NodeId, NodeRole, NoopDownstream, RelayConfig,
+    BatcherConfig, GroupOptions, MemoryDownstream, MultiRaftNode, NodeId, NodeRole, RelayConfig,
     StorageMode, TcpRouter, spawn_tcp_server, wait_for_leader,
 };
 use match_telemetry::{Telemetry, WriteTrace};
 use openraft::BasicNode;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multi_raft_four_markets_converge_over_tcp() {
+async fn multi_raft_four_contracts_converge_over_tcp() {
     let telemetry = Telemetry::new();
     let trace = WriteTrace::disabled();
-    let market_ids: Vec<MarketId> = vec![1, 2, 3, 4];
+    let contract_ids: Vec<ContractId> = vec![1, 2, 3, 4];
+    let sinks: BTreeMap<_, _> = contract_ids
+        .iter()
+        .map(|&id| (id, MemoryDownstream::new()))
+        .collect();
 
     let tmp = tempfile::tempdir().unwrap();
     let storage = StorageMode::Wal {
@@ -41,8 +42,8 @@ async fn multi_raft_four_markets_converge_over_tcp() {
         tcp_router.add_peer(nid, addr);
         servers.push(srv);
 
-        for &mid in &market_ids {
-            let mut opts = GroupOptions::default_for(mid, NodeRole::Voter, storage.clone());
+        for &contract_id in &contract_ids {
+            let mut opts = GroupOptions::default_for(contract_id, NodeRole::Voter, storage.clone());
             opts.batcher_config = BatcherConfig {
                 queue_capacity: 1024,
                 max_batch_size: 8,
@@ -53,7 +54,7 @@ async fn multi_raft_four_markets_converge_over_tcp() {
                 watermark_time_interval: Duration::from_millis(15),
                 enable_watermark_writeback: true,
             };
-            node.add_market_group(opts, Some(Arc::new(NoopDownstream)), None)
+            node.add_contract_group(opts, Some(sinks[&contract_id].clone()), None)
                 .await
                 .unwrap();
         }
@@ -64,33 +65,36 @@ async fn multi_raft_four_markets_converge_over_tcp() {
         .iter()
         .map(|(&id, addr)| (id, BasicNode::new(addr.to_string())))
         .collect();
-    for &mid in &market_ids {
+    for &contract_id in &contract_ids {
         nodes[0]
-            .bootstrap_market(mid, voters.clone(), BTreeMap::new())
+            .bootstrap_group(contract_id, voters.clone(), BTreeMap::new())
             .await
             .unwrap();
     }
 
-    // Drive concurrent orders across all 4 market Raft groups simultaneously.
     let mut handles = Vec::new();
-    for &mid in &market_ids {
-        let lid = wait_for_leader(&nodes[0].group(mid).unwrap().raft, Duration::from_secs(5))
-            .await
-            .unwrap();
+    for &contract_id in &contract_ids {
+        let lid = wait_for_leader(
+            &nodes[0].group(contract_id).unwrap().raft,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         let batcher = nodes
             .iter()
             .find(|n| n.node_id == lid)
             .unwrap()
-            .group(mid)
+            .group(contract_id)
             .unwrap()
-            .batcher
+            .batcher(contract_id)
+            .unwrap()
             .clone();
 
         handles.push(tokio::spawn(async move {
             for i in 1..=60u64 {
                 let side = if i % 2 == 0 { Side::Bid } else { Side::Ask };
                 let price = if i % 6 == 0 {
-                    10_000 // crossing order
+                    10_000
                 } else if side == Side::Bid {
                     9_950 - (i as i64)
                 } else {
@@ -98,7 +102,7 @@ async fn multi_raft_four_markets_converge_over_tcp() {
                 };
                 batcher
                     .submit(MatchCommand::PlaceLimit {
-                        order_id: (mid as u64) * 1000 + i,
+                        order_id: (contract_id as u64) * 1000 + i,
                         user_id: i % 10 + 1,
                         side,
                         price,
@@ -116,32 +120,48 @@ async fn multi_raft_four_markets_converge_over_tcp() {
         h.await.unwrap();
     }
 
-    // Wait for Relay watermark propagation across all 4 groups.
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    for &mid in &market_ids {
-        let lid = wait_for_leader(&nodes[0].group(mid).unwrap().raft, Duration::from_secs(5))
-            .await
-            .unwrap();
+    for &contract_id in &contract_ids {
+        let lid = wait_for_leader(
+            &nodes[0].group(contract_id).unwrap().raft,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         let expected_hash = nodes
             .iter()
             .find(|n| n.node_id == lid)
             .unwrap()
-            .group(mid)
+            .group(contract_id)
             .unwrap()
             .state_machine
             .state_hash()
             .await;
 
         for n in &nodes {
-            let sm = &n.group(mid).unwrap().state_machine;
+            let sm = &n.group(contract_id).unwrap().state_machine;
+            assert_eq!(sm.group_id(), contract_id);
             assert_eq!(
                 sm.state_hash().await,
                 expected_hash,
-                "market {mid} hash mismatch on node {}",
+                "contract {contract_id} hash mismatch on node {}",
                 n.node_id
             );
             assert_eq!(sm.pending_len().await, 0);
+        }
+        let events = sinks[&contract_id].snapshot_events();
+        assert!(!events.is_empty());
+        let check_id = |event: serde_json::Value| {
+            let fields = event.as_object().unwrap().values().next().unwrap();
+            assert_eq!(fields["contract_id"], contract_id);
+            assert!(fields.get("market_id").is_none());
+        };
+        for event in events {
+            check_id(serde_json::to_value(event).unwrap());
+            if let Some(public) = event.to_public() {
+                check_id(serde_json::to_value(public).unwrap());
+            }
         }
     }
 

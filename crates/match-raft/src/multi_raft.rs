@@ -1,13 +1,10 @@
-//! Multi-Raft node orchestration: hosts multiple market Raft groups on one node,
-//! sharing a single transport router and unified heartbeat scheduling.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use match_core::{MarketId, MatchCommand, RaftResponse};
+use match_core::{ContractId, ContractRules, MatchCommand, RaftResponse};
 use match_telemetry::{Telemetry, WalFlushSummary, WriteTrace};
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, ServerState, SnapshotPolicy};
@@ -17,13 +14,13 @@ use tokio::task::JoinHandle;
 
 use crate::batcher::{BatcherConfig, BatcherError, CommandBatcher};
 use crate::config::{GroupId, MatchRaft, NodeId, TypeConfig};
-use crate::network::{GroupNetworkFactory, GroupRouter};
-use crate::relay::{DownstreamSink, NoopDownstream, RelayConfig, spawn_relay};
+use crate::network::{GroupNetworkFactory, GroupRouter, ReplicationObserver};
+use crate::relay::{DownstreamSink, RelayConfig, spawn_relay};
 use crate::state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};
+use crate::storage::recovery::RecoveryLog;
 use crate::storage::traced_log::AppendStartMap;
-use crate::storage::{MemLogStore, TracedLogStore, WalLogStore};
+use crate::storage::{MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};
 
-/// Storage backend configuration per Raft group.
 #[derive(Debug, Clone)]
 pub enum StorageMode {
     Memory,
@@ -33,16 +30,17 @@ pub enum StorageMode {
     },
 }
 
-/// Configuration for building a market Raft group on a node.
 #[derive(Debug, Clone)]
 pub struct GroupOptions {
-    pub market_id: MarketId,
+    pub group_id: GroupId,
+    pub contracts: BTreeMap<ContractId, ContractRules>,
     pub role: NodeRole,
     pub storage: StorageMode,
     pub initial_pool_capacity: usize,
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
+    pub s3_snapshots: Option<S3Snapshots>,
     pub snapshot_logs_since_last: u64,
     pub max_in_snapshot_log_to_keep: u64,
     pub relay_channel_capacity: usize,
@@ -51,20 +49,32 @@ pub struct GroupOptions {
 }
 
 impl GroupOptions {
-    pub fn default_for(market_id: MarketId, role: NodeRole, storage: StorageMode) -> Self {
+    pub fn default_for(contract_id: ContractId, role: NodeRole, storage: StorageMode) -> Self {
+        Self::for_contracts(
+            contract_id,
+            role,
+            storage,
+            BTreeMap::from([(contract_id, ContractRules::default())]),
+        )
+    }
+
+    pub fn for_contracts(
+        group_id: GroupId,
+        role: NodeRole,
+        storage: StorageMode,
+        contracts: BTreeMap<ContractId, ContractRules>,
+    ) -> Self {
         Self {
-            market_id,
+            group_id,
+            contracts,
             role,
             storage,
             initial_pool_capacity: 16_384,
             heartbeat_interval_ms: 100,
             election_timeout_min_ms: 300,
             election_timeout_max_ms: 600,
-            // Offload snapshot generation to SnapshotLearner by keeping a large threshold on Voters.
-            snapshot_logs_since_last: match role {
-                NodeRole::SnapshotLearner => 500,
-                _ => 100_000,
-            },
+            s3_snapshots: None,
+            snapshot_logs_since_last: 500,
             max_in_snapshot_log_to_keep: 100,
             relay_channel_capacity: 4096,
             relay_config: RelayConfig::default(),
@@ -73,21 +83,39 @@ impl GroupOptions {
     }
 }
 
-/// Live handles for a single market Raft group hosted on a node.
-pub struct MarketGroupHandle {
+pub struct ContractGroupHandle {
     pub node_id: NodeId,
-    pub market_id: MarketId,
+    pub group_id: GroupId,
+    pub contracts: BTreeMap<ContractId, ContractRules>,
     pub role: NodeRole,
     pub raft: MatchRaft,
     pub state_machine: MatchStateMachine,
-    pub batcher: CommandBatcher,
+    batchers: BTreeMap<ContractId, CommandBatcher>,
     wal_store: Option<WalLogStore<TypeConfig>>,
     bg_tasks: Vec<JoinHandle<()>>,
 }
 
-impl MarketGroupHandle {
+impl ContractGroupHandle {
     pub async fn submit(&self, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
-        self.batcher.submit(cmd).await
+        if self.batchers.len() != 1 {
+            return Err(BatcherError::InvalidContract);
+        }
+        self.batchers.values().next().unwrap().submit(cmd).await
+    }
+
+    pub fn batcher(&self, contract_id: ContractId) -> Option<&CommandBatcher> {
+        self.batchers.get(&contract_id)
+    }
+
+    pub async fn submit_for(
+        &self,
+        contract_id: ContractId,
+        cmd: MatchCommand,
+    ) -> Result<RaftResponse, BatcherError> {
+        self.batcher(contract_id)
+            .ok_or(BatcherError::InvalidContract)?
+            .submit(cmd)
+            .await
     }
 
     pub async fn wal_flush_summary(&self) -> Option<WalFlushSummary> {
@@ -102,52 +130,87 @@ impl MarketGroupHandle {
     }
 
     pub async fn shutdown(self) {
-        for h in self.bg_tasks {
+        for h in &self.bg_tasks {
             h.abort();
+        }
+        for h in self.bg_tasks {
+            let _ = h.await;
         }
         let _ = self.raft.shutdown().await;
     }
 }
 
-/// A Multi-Raft node hosting multiple market Raft groups over a shared `GroupRouter`.
 pub struct MultiRaftNode<R: GroupRouter> {
     pub node_id: NodeId,
     pub router: R,
     pub telemetry: Arc<Telemetry>,
     pub trace: Arc<WriteTrace>,
-    pub groups: BTreeMap<MarketId, MarketGroupHandle>,
-    /// Shared map for TCP inbound dispatch when running over `TcpRouter`.
+    pub groups: BTreeMap<GroupId, ContractGroupHandle>,
+    routes: BTreeMap<ContractId, GroupId>,
     pub dispatch_table: Arc<RwLock<HashMap<GroupId, MatchRaft>>>,
 }
 
 impl<R: GroupRouter> MultiRaftNode<R> {
-    pub fn new(node_id: NodeId, router: R, telemetry: Arc<Telemetry>, trace: Arc<WriteTrace>) -> Self {
+    pub fn new(
+        node_id: NodeId,
+        router: R,
+        telemetry: Arc<Telemetry>,
+        trace: Arc<WriteTrace>,
+    ) -> Self {
         Self {
             node_id,
             router,
             telemetry,
             trace,
             groups: BTreeMap::new(),
+            routes: BTreeMap::new(),
             dispatch_table: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Spawn and register a new market Raft group on this node.
-    pub async fn add_market_group(
+    pub async fn add_contract_group(
         &mut self,
         opts: GroupOptions,
         downstream: Option<Arc<dyn DownstreamSink>>,
         md_sink: Option<MarketDataSink>,
-    ) -> Result<&MarketGroupHandle> {
-        let market_id = opts.market_id;
+    ) -> Result<&ContractGroupHandle> {
+        let group_id = opts.group_id;
+        anyhow::ensure!(
+            !self.groups.contains_key(&group_id),
+            "duplicate group {group_id}"
+        );
+        anyhow::ensure!(!opts.contracts.is_empty(), "empty group");
+        for (contract, rules) in &opts.contracts {
+            anyhow::ensure!(rules.valid(), "invalid rules for contract {contract}");
+            anyhow::ensure!(
+                !self.routes.contains_key(contract),
+                "contract {contract} already assigned"
+            );
+        }
+        anyhow::ensure!(
+            opts.role != NodeRole::Voter || downstream.is_some(),
+            "voter requires an explicit downstream sink"
+        );
+        anyhow::ensure!(
+            opts.batcher_config.queue_capacity > 0
+                && opts.batcher_config.max_batch_size > 0
+                && opts.relay_channel_capacity > 0
+                && !opts.relay_config.watermark_time_interval.is_zero(),
+            "invalid queue size or watermark interval"
+        );
         let raft_cfg = Arc::new(
             Config {
-                cluster_name: format!("market-{market_id}"),
+                cluster_name: format!("group-{group_id}"),
                 heartbeat_interval: opts.heartbeat_interval_ms,
                 election_timeout_min: opts.election_timeout_min_ms,
                 election_timeout_max: opts.election_timeout_max_ms,
-                snapshot_policy: SnapshotPolicy::LogsSinceLast(opts.snapshot_logs_since_last),
+                snapshot_policy: if opts.role == NodeRole::SnapshotLearner {
+                    SnapshotPolicy::LogsSinceLast(opts.snapshot_logs_since_last)
+                } else {
+                    SnapshotPolicy::Never
+                },
                 max_in_snapshot_log_to_keep: opts.max_in_snapshot_log_to_keep,
+                enable_elect: opts.role == NodeRole::Voter,
                 enable_pre_vote: Some(true),
                 ..Default::default()
             }
@@ -161,75 +224,91 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             (None, None)
         };
 
-        let sm = MatchStateMachine::new(
+        let mut sm = MatchStateMachine::new(
             self.node_id,
-            market_id,
-            opts.role,
-            opts.initial_pool_capacity,
+            &opts,
             relay_tx,
             md_sink,
             self.telemetry.clone(),
             self.trace.clone(),
         );
 
-        let network = GroupNetworkFactory::new(self.router.clone(), self.node_id, market_id);
+        if opts.s3_snapshots.is_none()
+            && let Some(hub) = self.router.snapshot_hub()
+        {
+            sm.publications = hub.channel(group_id);
+        }
+        let observer = Arc::new(ReplicationObserver {
+            node_id: self.node_id,
+            group_id,
+            metrics: self.telemetry.group(group_id),
+            trace: self.trace.clone(),
+            pending: Default::default(),
+        });
+        let network = GroupNetworkFactory::new(self.router.clone(), observer.clone());
         let append_starts = AppendStartMap::new();
 
         let (raft, wal_store_opt) = match opts.storage {
             StorageMode::Memory => {
+                let memory = MemLogStore::<TypeConfig>::default();
+                sm.recovery_log = Some(RecoveryLog::Memory(memory.clone()));
                 let log_store = TracedLogStore::new(
-                    MemLogStore::<TypeConfig>::default(),
+                    memory,
                     self.node_id,
-                    market_id,
+                    group_id,
                     self.telemetry.clone(),
                     self.trace.clone(),
                     append_starts,
                     true,
                 );
-                let raft = openraft::Raft::new(
-                    self.node_id,
-                    raft_cfg,
-                    network,
-                    log_store,
-                    sm.clone(),
-                )
-                .await?;
+                let raft =
+                    openraft::Raft::build(self.node_id, raft_cfg, network, log_store, sm.clone())
+                        .await?;
                 (raft, None)
             }
             StorageMode::Wal {
                 root_dir,
                 flush_batch_wait,
             } => {
-                let dir = root_dir.join(format!("node-{}-market-{market_id}", self.node_id));
+                let dir = root_dir.join(format!("node-{}-market-{group_id}", self.node_id));
+                crate::storage::recovery::check_wal_identity(
+                    &dir,
+                    self.node_id,
+                    group_id,
+                    opts.role,
+                    sm.config_id(),
+                )?;
                 let observer = append_starts.make_flush_observer(
                     self.node_id,
-                    market_id,
+                    group_id,
                     self.telemetry.clone(),
                     self.trace.clone(),
                 );
-                let wal = WalLogStore::<TypeConfig>::open(
-                    dir.to_string_lossy().to_string(),
+                let mut wal = WalLogStore::<TypeConfig>::open(
+                    dir.join("wal").to_string_lossy().to_string(),
                     flush_batch_wait,
                 )?
                 .with_flush_observer(observer);
                 let wal_clone = wal.clone();
+                sm.recovery_log = Some(RecoveryLog::Wal(wal.clone()));
+                sm.open_snapshot_file(
+                    dir.join("snapshot.bin"),
+                    &mut wal,
+                    opts.s3_snapshots.as_ref(),
+                )
+                .await?;
                 let log_store = TracedLogStore::new(
                     wal,
                     self.node_id,
-                    market_id,
+                    group_id,
                     self.telemetry.clone(),
                     self.trace.clone(),
                     append_starts,
                     false,
                 );
-                let raft = openraft::Raft::new(
-                    self.node_id,
-                    raft_cfg,
-                    network,
-                    log_store,
-                    sm.clone(),
-                )
-                .await?;
+                let raft =
+                    openraft::Raft::build(self.node_id, raft_cfg, network, log_store, sm.clone())
+                        .await?;
                 (raft, Some(wal_clone))
             }
         };
@@ -237,8 +316,7 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         sm.attach_metrics(raft.metrics()).await;
 
         let mut bg_tasks = Vec::new();
-        if let Some(rx) = relay_rx {
-            let sink = downstream.unwrap_or_else(|| Arc::new(NoopDownstream));
+        if let (Some(rx), Some(sink)) = (relay_rx, downstream) {
             bg_tasks.push(spawn_relay(
                 raft.clone(),
                 rx,
@@ -248,48 +326,97 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             ));
         }
 
-        let (batcher, batcher_task) = CommandBatcher::spawn(
+        raft.run();
+        if let Some(exchange) = sm.start_exchange(raft.clone(), opts.s3_snapshots) {
+            bg_tasks.push(exchange);
+        }
+        let (batchers, batcher_task) = CommandBatcher::spawn_group(
             raft.clone(),
+            opts.contracts.keys().copied(),
+            sm.config_id(),
             opts.batcher_config,
             self.telemetry.clone(),
-            self.trace.clone(),
+            observer,
         );
         bg_tasks.push(batcher_task);
+        for &contract_id in opts.contracts.keys() {
+            self.routes.insert(contract_id, group_id);
+        }
 
-        self.dispatch_table.write().insert(market_id, raft.clone());
+        self.dispatch_table.write().insert(group_id, raft.clone());
         self.groups.insert(
-            market_id,
-            MarketGroupHandle {
+            group_id,
+            ContractGroupHandle {
                 node_id: self.node_id,
-                market_id,
+                group_id,
                 role: opts.role,
                 raft,
                 state_machine: sm,
-                batcher,
+                batchers,
+                contracts: opts.contracts,
                 wal_store: wal_store_opt,
                 bg_tasks,
             },
         );
 
-        Ok(self.groups.get(&market_id).expect("inserted"))
+        Ok(self.groups.get(&group_id).expect("inserted"))
     }
 
-    pub fn group(&self, market_id: MarketId) -> Option<&MarketGroupHandle> {
-        self.groups.get(&market_id)
+    pub fn group(&self, group_id: GroupId) -> Option<&ContractGroupHandle> {
+        self.groups.get(&group_id)
     }
 
-    /// Initialize a cluster for `market_id` with voting members `voters`, then add non-voting `learners`.
-    pub async fn bootstrap_market(
+    pub fn group_for(&self, contract_id: ContractId) -> Option<&ContractGroupHandle> {
+        self.group(*self.routes.get(&contract_id)?)
+    }
+
+    pub async fn submit(
         &self,
-        market_id: MarketId,
+        contract_id: ContractId,
+        cmd: MatchCommand,
+    ) -> Result<RaftResponse, BatcherError> {
+        self.group_for(contract_id)
+            .ok_or(BatcherError::InvalidContract)?
+            .submit_for(contract_id, cmd)
+            .await
+    }
+
+    async fn check_peer(&self, g: &ContractGroupHandle, target: NodeId, voter: bool) -> Result<()> {
+        let (id, role, config_id) = if target == self.node_id {
+            g.state_machine.peer_info()
+        } else {
+            self.router
+                .peer_info(self.node_id, target, g.group_id)
+                .await?
+        };
+        anyhow::ensure!(
+            id == target && config_id == g.state_machine.config_id(),
+            "group configuration mismatch for node {target}"
+        );
+        anyhow::ensure!(
+            !voter || role == NodeRole::Voter,
+            "learner {target} cannot become a voter"
+        );
+        Ok(())
+    }
+
+    pub async fn bootstrap_group(
+        &self,
+        group_id: GroupId,
         voters: BTreeMap<NodeId, BasicNode>,
         learners: BTreeMap<NodeId, BasicNode>,
     ) -> Result<()> {
-        let g = self
-            .groups
-            .get(&market_id)
-            .ok_or_else(|| anyhow::anyhow!("market {market_id} not found on node {}", self.node_id))?;
+        let g = self.groups.get(&group_id).ok_or_else(|| {
+            anyhow::anyhow!("group {group_id} not found on node {}", self.node_id)
+        })?;
 
+        for &id in voters.keys() {
+            anyhow::ensure!(!learners.contains_key(&id), "node {id} listed twice");
+            self.check_peer(g, id, true).await?;
+        }
+        for &id in learners.keys() {
+            self.check_peer(g, id, false).await?;
+        }
         g.raft.initialize(voters).await?;
         wait_for_leader(&g.raft, Duration::from_secs(5)).await?;
 
@@ -299,12 +426,25 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         Ok(())
     }
 
-    /// Promote existing learners or reconfigure voting membership for `market_id`.
-    pub async fn change_membership(&self, market_id: MarketId, voters: BTreeSet<NodeId>) -> Result<()> {
+    pub async fn change_membership(
+        &self,
+        group_id: GroupId,
+        voters: BTreeSet<NodeId>,
+    ) -> Result<()> {
         let g = self
             .groups
-            .get(&market_id)
-            .ok_or_else(|| anyhow::anyhow!("market {market_id} not found"))?;
+            .get(&group_id)
+            .ok_or_else(|| anyhow::anyhow!("group {group_id} not found"))?;
+        let current = g
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .voter_ids()
+            .collect::<BTreeSet<_>>();
+        for &id in voters.difference(&current) {
+            self.check_peer(g, id, true).await?;
+        }
         g.raft.change_membership(voters, true).await?;
         Ok(())
     }
@@ -317,7 +457,6 @@ impl<R: GroupRouter> MultiRaftNode<R> {
     }
 }
 
-/// Wait until a Raft instance elects a leader AND commits at least its initial blank log.
 pub async fn wait_for_leader(raft: &MatchRaft, timeout: Duration) -> Result<NodeId> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -335,7 +474,6 @@ pub async fn wait_for_leader(raft: &MatchRaft, timeout: Duration) -> Result<Node
     }
 }
 
-/// Wait until this specific node becomes `ServerState::Leader` and commits its own term's blank log.
 pub async fn wait_until_this_node_is_leader(raft: &MatchRaft, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {

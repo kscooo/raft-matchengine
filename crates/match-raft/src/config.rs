@@ -1,22 +1,19 @@
-//! OpenRaft 0.10 type configuration and wire-format `AppendReply`.
-
 use std::io::Cursor;
 
-use match_core::{MarketId, RaftPayload, RaftResponse};
+use match_core::{RaftPayload, RaftResponse};
 use openraft::BasicNode;
 use openraft::raft::{AppendError, AppendResult, ConflictHint};
 use openraft::type_config::alias::{LogIdOf, VoteOf};
 use serde::{Deserialize, Serialize};
 
 pub type NodeId = u64;
-pub type GroupId = MarketId;
-pub type SnapshotData = Cursor<Vec<u8>>;
+pub type GroupId = u32;
+pub type SnapshotData = Cursor<bytes::Bytes>;
 
 openraft::declare_raft_types!(
-    /// OpenRaft type configuration for the matching engine.
     pub TypeConfig:
         D = RaftPayload,
-        R = RaftResponse,
+        R = Vec<RaftResponse>,
         NodeId = NodeId,
         Node = BasicNode,
 );
@@ -30,7 +27,6 @@ pub type SnapshotMeta = openraft::alias::SnapshotMetaOf<TypeConfig>;
 pub type Snapshot = openraft::alias::SnapshotOf<TypeConfig, SnapshotData>;
 pub type StoredMembership = openraft::alias::StoredMembershipOf<TypeConfig>;
 
-/// Serializable wire representation of OpenRaft's `AppendResult`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub enum AppendReply {

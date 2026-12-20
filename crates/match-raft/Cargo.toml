@@ -11,14 +11,15 @@ bytes.workspace = true
 futures.workspace = true
 match-core.workspace = true
 match-telemetry.workspace = true
+object_store.workspace = true
 openraft.workspace = true
 parking_lot.workspace = true
 raft-log.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

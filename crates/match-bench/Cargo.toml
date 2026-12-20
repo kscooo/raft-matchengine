@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
 match-core.workspace = true
+match-gateway.workspace = true
 match-raft.workspace = true
 match-telemetry.workspace = true
 mimalloc = { workspace = true, optional = true }
@@ -26,3 +27,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+object_store.workspace = true
+serde_json.workspace = true

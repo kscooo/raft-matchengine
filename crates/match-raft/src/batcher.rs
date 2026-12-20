@@ -1,19 +1,26 @@
-//! Bounded ingress micro-batcher with explicit `Busy` backpressure.
-
+use futures::StreamExt;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use match_core::{MatchCommand, RaftPayload, RaftResponse};
-use match_telemetry::{Telemetry, WriteTrace, monotonic_ns};
+use match_core::{ContractId, MatchCommand, RaftPayload, RaftResponse};
+use match_telemetry::{GroupMetrics, LatencyHist, Telemetry, TraceRecord, monotonic_ns};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::MatchRaft;
+use crate::network::ReplicationObserver;
 
 #[derive(Debug, Error)]
 pub enum BatcherError {
+    #[error("missing or ambiguous contract route")]
+    InvalidContract,
+    #[error("order timestamp exceeds server time by more than 5 seconds")]
+    FutureTimestamp,
+    #[error("server clock is before the Unix epoch")]
+    ClockUnavailable,
     #[error("ingress queue full (backpressure)")]
     Busy,
     #[error("batcher channel closed")]
@@ -24,11 +31,8 @@ pub enum BatcherError {
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatcherConfig {
-    /// Fixed bounded queue capacity; excess requests fail fast with `BatcherError::Busy`.
     pub queue_capacity: usize,
-    /// Maximum commands packed into a single Raft log entry.
     pub max_batch_size: usize,
-    /// Maximum micro-batch linger window (0 = drain already-queued commands immediately).
     pub max_batch_wait: Duration,
 }
 
@@ -42,116 +46,256 @@ impl Default for BatcherConfig {
     }
 }
 
+type Reply = oneshot::Sender<Result<RaftResponse, BatcherError>>;
+
 struct PendingCmd {
+    contract_id: ContractId,
     cmd: MatchCommand,
     enqueued_ns: u64,
-    reply: oneshot::Sender<Result<RaftResponse, BatcherError>>,
+    reply: Reply,
 }
 
 #[derive(Clone)]
 pub struct CommandBatcher {
+    contract_id: ContractId,
     tx: mpsc::Sender<PendingCmd>,
     telemetry: Arc<Telemetry>,
+    group: Arc<GroupMetrics>,
+    latency: Arc<LatencyHist>,
 }
 
-impl CommandBatcher {
-    pub fn spawn(
-        raft: MatchRaft,
-        config: BatcherConfig,
-        telemetry: Arc<Telemetry>,
-        trace: Arc<WriteTrace>,
-    ) -> (Self, JoinHandle<()>) {
-        let (tx, mut rx) = mpsc::channel::<PendingCmd>(config.queue_capacity);
-        let tel_bg = telemetry.clone();
+struct ContractBatch {
+    contract_id: ContractId,
+    trace_batch_id: u64,
+    commands: Vec<MatchCommand>,
+    replies: Vec<Reply>,
+}
 
-        let handle = tokio::spawn(async move {
-            let mut cmds = Vec::with_capacity(config.max_batch_size);
-            let mut replies = Vec::with_capacity(config.max_batch_size);
+impl ContractBatch {
+    fn fail(self, reason: &str, metrics: &GroupMetrics) {
+        metrics.write_errors.fetch_add(1, Ordering::Relaxed);
+        for reply in self.replies {
+            let _ = reply.send(Err(BatcherError::Raft(reason.to_owned())));
+        }
+    }
 
-            while let Some(first) = rx.recv().await {
-                let batch_first_ns = first.enqueued_ns;
-                cmds.clear();
-                replies.clear();
-                cmds.push(first.cmd);
-                replies.push(first.reply);
+    fn complete(
+        self,
+        observer: &ReplicationObserver,
+        start_ns: u64,
+        index: u64,
+        results: Vec<RaftResponse>,
+    ) {
+        if results.len() != self.replies.len()
+            || results.iter().any(|r| r.applied_log_index != index)
+        {
+            self.fail(
+                "incomplete or inconsistent command results",
+                &observer.metrics,
+            );
+            return;
+        }
+        observer.trace.record_span(TraceRecord {
+            node_id: observer.node_id,
+            peer_id: None,
+            group_id: observer.group_id,
+            contract_id: Some(self.contract_id),
+            phase: "client_write",
+            first_index: index,
+            last_index: index,
+            trace_batch_id: self.trace_batch_id,
+            start_ns,
+            end_ns: monotonic_ns(),
+        });
+        for (reply, result) in self.replies.into_iter().zip(results) {
+            let _ = reply.send(Ok(result));
+        }
+    }
+}
 
-                // Drain immediately available items up to max_batch_size.
-                while cmds.len() < config.max_batch_size {
-                    match rx.try_recv() {
-                        Ok(item) => {
-                            cmds.push(item.cmd);
-                            replies.push(item.reply);
-                        }
-                        Err(_) => break,
-                    }
-                }
+struct GroupWriter {
+    raft: MatchRaft,
+    config_id: [u8; 32],
+    config: BatcherConfig,
+    telemetry: Arc<Telemetry>,
+    observer: Arc<ReplicationObserver>,
+}
 
-                // Optional micro-wait to accumulate more commands when traffic is bursty.
-                if cmds.len() < config.max_batch_size && !config.max_batch_wait.is_zero() {
-                    let deadline = tokio::time::Instant::now() + config.max_batch_wait;
-                    while cmds.len() < config.max_batch_size {
-                        match tokio::time::timeout_at(deadline, rx.recv()).await {
-                            Ok(Some(item)) => {
-                                cmds.push(item.cmd);
-                                replies.push(item.reply);
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-
-                let pack_ns = monotonic_ns();
-                tel_bg
-                    .ingest_batch_wait_ns
-                    .record(pack_ns.saturating_sub(batch_first_ns));
-                tel_bg.batch_size.record(cmds.len() as u64);
-
-                let (trace_batch_id, _) = trace.start_batch();
-                let payload = RaftPayload::Batch {
-                    trace_batch_id,
-                    commands: std::mem::take(&mut cmds),
-                };
-
-                let intake_start = monotonic_ns();
-                let res = raft.client_write(payload).await;
-                let intake_dur = monotonic_ns().saturating_sub(intake_start);
-                tel_bg.raft_intake_ns.record(intake_dur);
-
-                match res {
-                    Ok(write_resp) => {
-                        let r = write_resp.data;
-                        for ch in replies.drain(..) {
-                            let _ = ch.send(Ok(r));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for ch in replies.drain(..) {
-                            let _ = ch.send(Err(BatcherError::Raft(msg.clone())));
-                        }
+impl GroupWriter {
+    async fn run(self, mut rx: mpsc::Receiver<PendingCmd>) {
+        let mut pending = Vec::new();
+        while rx.recv_many(&mut pending, self.config.max_batch_size).await > 0 {
+            let first = pending[0].enqueued_ns;
+            if !self.config.max_batch_wait.is_zero() {
+                let deadline = tokio::time::Instant::now() + self.config.max_batch_wait;
+                while pending.len() < self.config.max_batch_size {
+                    let remaining = self.config.max_batch_size - pending.len();
+                    match tokio::time::timeout_at(deadline, rx.recv_many(&mut pending, remaining))
+                        .await
+                    {
+                        Ok(n) if n > 0 => {}
+                        _ => break,
                     }
                 }
             }
-        });
-
-        (Self { tx, telemetry }, handle)
+            let count = pending.len() as u64;
+            let mut slots = BTreeMap::new();
+            let mut entries = Vec::new();
+            for item in pending.drain(..) {
+                let slot = *slots.entry(item.contract_id).or_insert_with(|| {
+                    let slot = entries.len();
+                    entries.push(ContractBatch {
+                        contract_id: item.contract_id,
+                        trace_batch_id: 0,
+                        commands: Vec::new(),
+                        replies: Vec::new(),
+                    });
+                    slot
+                });
+                let batch = &mut entries[slot];
+                batch.commands.push(item.cmd);
+                batch.replies.push(item.reply);
+            }
+            self.telemetry
+                .ingest_batch_wait_ns
+                .record(monotonic_ns().saturating_sub(first));
+            self.telemetry.batch_size.record(count);
+            self.observer.metrics.batch_size.record(count);
+            self.observer
+                .metrics
+                .entries_per_batch
+                .record(entries.len() as u64);
+            let payloads = entries
+                .iter_mut()
+                .map(|e| {
+                    e.trace_batch_id = self.observer.trace.start_batch().0;
+                    RaftPayload::Batch {
+                        contract_id: e.contract_id,
+                        config_id: self.config_id,
+                        trace_batch_id: e.trace_batch_id,
+                        commands: std::mem::take(&mut e.commands),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let start = monotonic_ns();
+            *self.observer.pending.lock() = Some((entries[0].trace_batch_id, start));
+            self.write(payloads, entries, start).await;
+            *self.observer.pending.lock() = None;
+            let elapsed = monotonic_ns().saturating_sub(start);
+            self.telemetry.raft_intake_ns.record(elapsed);
+            self.observer.metrics.raft_write_ns.record(elapsed);
+        }
     }
 
-    /// Submit a single command non-blockingly into the bounded queue; fails fast with `Busy`
-    /// if the queue is full.
+    async fn write(&self, payloads: Vec<RaftPayload>, entries: Vec<ContractBatch>, start: u64) {
+        let metrics = &self.observer.metrics;
+        let mut stream = match self
+            .raft
+            .client_write_many(payloads, Default::default())
+            .await
+        {
+            Ok(stream) => stream,
+            Err(e) => {
+                let message = e.to_string();
+                for entry in entries {
+                    entry.fail(&message, metrics);
+                }
+                return;
+            }
+        };
+        let mut remaining = entries.into_iter();
+        while let Some(entry) = remaining.next() {
+            match stream.next().await {
+                Some(Ok(Ok(r))) => {
+                    entry.complete(&self.observer, start, r.log_id.index, r.response)
+                }
+                Some(Ok(Err(e))) => entry.fail(&e.to_string(), metrics),
+                terminal => {
+                    let message = match terminal {
+                        Some(Err(e)) => e.to_string(),
+                        _ => "write result stream ended early".to_owned(),
+                    };
+                    entry.fail(&message, metrics);
+                    for rest in remaining {
+                        rest.fail(&message, metrics);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl CommandBatcher {
+    pub(crate) fn spawn_group(
+        raft: MatchRaft,
+        contracts: impl Iterator<Item = ContractId>,
+        config_id: [u8; 32],
+        config: BatcherConfig,
+        telemetry: Arc<Telemetry>,
+        observer: Arc<ReplicationObserver>,
+    ) -> (BTreeMap<ContractId, Self>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(config.queue_capacity);
+        let handles = contracts
+            .map(|contract_id| {
+                (
+                    contract_id,
+                    Self {
+                        contract_id,
+                        tx: tx.clone(),
+                        telemetry: telemetry.clone(),
+                        group: observer.metrics.clone(),
+                        latency: observer.metrics.contract(contract_id),
+                    },
+                )
+            })
+            .collect();
+        let writer = GroupWriter {
+            raft,
+            config_id,
+            config,
+            telemetry,
+            observer,
+        };
+        (handles, tokio::spawn(writer.run(rx)))
+    }
+
+    pub fn contract_id(&self) -> ContractId {
+        self.contract_id
+    }
+
     pub async fn submit(&self, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let enqueued_ns = monotonic_ns();
+        if let MatchCommand::PlaceLimit { timestamp_ns, .. }
+        | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
+        {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| BatcherError::ClockUnavailable)?;
+            if Duration::from_nanos(timestamp_ns) > now.saturating_add(Duration::from_secs(5)) {
+                self.group
+                    .future_timestamp_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BatcherError::FutureTimestamp);
+            }
+        }
+        let (reply, rx) = oneshot::channel();
         let item = PendingCmd {
+            contract_id: self.contract_id,
             cmd,
-            enqueued_ns: monotonic_ns(),
-            reply: reply_tx,
+            enqueued_ns,
+            reply,
         };
         self.telemetry
             .commands_submitted
             .fetch_add(1, Ordering::Relaxed);
-
         match self.tx.try_send(item) {
-            Ok(()) => reply_rx.await.map_err(|_| BatcherError::Closed)?,
+            Ok(()) => {
+                let result = rx.await.map_err(|_| BatcherError::Closed)??;
+                self.latency
+                    .record(monotonic_ns().saturating_sub(enqueued_ns));
+                Ok(result)
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.telemetry.busy_rejected.fetch_add(1, Ordering::Relaxed);
                 Err(BatcherError::Busy)

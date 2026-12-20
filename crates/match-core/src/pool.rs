@@ -1,12 +1,5 @@
-//! Pre-allocated contiguous arena (`OrderPool`) for zero-allocation hot-path order storage.
-//!
-//! Each `OrderNode` is exactly 64 bytes (one x86 cache line) and stores 32-bit slot indices
-//! (`prev`, `next`) forming an intrusive doubly-linked FIFO queue per price level without any
-//! raw pointers or `unsafe` code.
-
 use crate::types::{INVALID_SLOT, OrderId, Price, Qty, Side, SlotIdx, TimeInForce, UserId};
 
-/// Single resting order node, packed to exactly 64 bytes (1 cache line).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrderNode {
@@ -23,7 +16,6 @@ pub struct OrderNode {
     pub _pad: [u8; 6],
 }
 
-// Compile-time guarantee that OrderNode stays cache-line sized.
 const _: () = assert!(std::mem::size_of::<OrderNode>() == 64);
 
 impl OrderNode {
@@ -45,7 +37,6 @@ impl OrderNode {
     }
 }
 
-/// Contiguous pre-allocated pool of `OrderNode` slots backed by an intrusive free list.
 #[derive(Debug, Clone)]
 pub struct OrderPool {
     slots: Vec<OrderNode>,
@@ -56,7 +47,6 @@ pub struct OrderPool {
 }
 
 impl OrderPool {
-    /// Pre-allocate `initial_capacity` slots so steady-state matching performs zero heap allocations.
     pub fn with_capacity(initial_capacity: usize) -> Self {
         let cap = initial_capacity.max(1);
         let mut slots = Vec::with_capacity(cap);
@@ -97,7 +87,6 @@ impl OrderPool {
         self.slots.len()
     }
 
-    /// Allocate a slot in O(1). Only grows the backing vector if all pre-allocated slots are full.
     #[inline]
     pub fn alloc(&mut self, node: OrderNode) -> SlotIdx {
         let idx = if self.free_head != INVALID_SLOT {
@@ -143,7 +132,6 @@ impl OrderPool {
         new_idx
     }
 
-    /// Return a slot to the free list in O(1) without touching the heap allocator.
     #[inline]
     pub fn free(&mut self, idx: SlotIdx) {
         debug_assert!(idx != INVALID_SLOT && (idx as usize) < self.slots.len());
@@ -163,7 +151,6 @@ impl OrderPool {
         &mut self.slots[idx as usize]
     }
 
-    /// Reset all slots to free while keeping the allocated buffer intact.
     pub fn clear(&mut self) {
         let cap = self.slots.len();
         for (i, slot) in self.slots.iter_mut().enumerate() {

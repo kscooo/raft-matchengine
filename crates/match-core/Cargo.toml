@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+roaring.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -16,4 +17,8 @@ rand.workspace = true
 
 [[bench]]
 name = "orderbook_bench"
+harness = false
+
+[[bench]]
+name = "allocations"
 harness = false

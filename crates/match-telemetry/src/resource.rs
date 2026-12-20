@@ -1,5 +1,3 @@
-//! Process CPU time and RSS memory sampling via `getrusage`.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -21,17 +19,14 @@ impl ResourceSnapshot {
     #[cfg(unix)]
     pub fn capture() -> Self {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-        // SAFETY: `usage` points to valid memory for `libc::rusage`.
         let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
         if rc != 0 {
             return Self::default();
         }
-        // SAFETY: initialized by `getrusage`.
         let usage = unsafe { usage.assume_init() };
         let user_us = (usage.ru_utime.tv_sec as u64) * 1_000_000 + (usage.ru_utime.tv_usec as u64);
         let sys_us = (usage.ru_stime.tv_sec as u64) * 1_000_000 + (usage.ru_stime.tv_usec as u64);
 
-        // macOS reports `ru_maxrss` in bytes; Linux reports it in kilobytes.
         #[cfg(target_os = "macos")]
         let rss_bytes = usage.ru_maxrss as u64;
         #[cfg(not(target_os = "macos"))]

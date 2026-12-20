@@ -1,0 +1,14 @@
+[package]
+name = "match-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+match-core.workspace = true
+match-raft.workspace = true
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

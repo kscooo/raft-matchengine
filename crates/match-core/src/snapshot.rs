@@ -1,13 +1,12 @@
-//! Deterministic canonical snapshots and SHA-256 state hashing.
-//!
-//! Snapshots and hashes traverse `bids` and `asks` via `BTreeMap` and per-level FIFO
-//! linked lists so every replica produces byte-identical output.
-
+use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::book::OrderBook;
-use crate::types::{INVALID_SLOT, MarketId, OrderId, Price, Qty, SeqId, Side, TimeInForce, UserId};
+use crate::types::{
+    ContractId, ContractRules, INVALID_SLOT, OrderId, Price, Qty, SeqId, Side, TimeInForce, UserId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotOrder {
@@ -23,17 +22,18 @@ pub struct SnapshotOrder {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderBookSnapshot {
-    pub market_id: MarketId,
+    pub rules: ContractRules,
+    pub recent: BTreeMap<u64, RoaringTreemap>,
+    #[serde(alias = "market_id")]
+    pub contract_id: ContractId,
     pub next_seq: SeqId,
-    /// Orders serialized in canonical order: bids (ascending price, FIFO) then asks (ascending price, FIFO).
     pub orders: Vec<SnapshotOrder>,
 }
 
 impl OrderBook {
-    /// Export a canonical, deterministic snapshot of the order book.
     pub fn to_snapshot(&self) -> OrderBookSnapshot {
         let mut orders = Vec::with_capacity(self.active_orders());
-        for (_, level) in &self.bids {
+        for level in self.bids.values() {
             let mut cur = level.head;
             while cur != INVALID_SLOT {
                 let n = self.pool.get(cur);
@@ -50,7 +50,7 @@ impl OrderBook {
                 cur = n.next;
             }
         }
-        for (_, level) in &self.asks {
+        for level in self.asks.values() {
             let mut cur = level.head;
             while cur != INVALID_SLOT {
                 let n = self.pool.get(cur);
@@ -68,16 +68,20 @@ impl OrderBook {
             }
         }
         OrderBookSnapshot {
-            market_id: self.market_id,
+            rules: self.rules,
+            recent: self.recent.clone(),
+            contract_id: self.contract_id,
             next_seq: self.next_seq,
             orders,
         }
     }
 
-    /// Reconstruct an `OrderBook` from a canonical snapshot with pre-allocated pool headroom.
     pub fn from_snapshot(snap: &OrderBookSnapshot, min_pool_capacity: usize) -> Self {
-        let cap = min_pool_capacity.max(snap.orders.len().saturating_mul(2)).max(64);
-        let mut book = Self::new(snap.market_id, cap);
+        let cap = min_pool_capacity
+            .max(snap.orders.len().saturating_mul(2))
+            .max(64);
+        let mut book = Self::with_rules(snap.contract_id, cap, snap.rules);
+        book.recent = snap.recent.clone();
         book.next_seq = snap.next_seq;
         for o in &snap.orders {
             book.insert_resting_silent(
@@ -94,14 +98,28 @@ impl OrderBook {
         book
     }
 
-    /// Compute a deterministic SHA-256 digest of the entire order book state.
     pub fn state_hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(self.market_id.to_le_bytes());
+        hasher.update(self.contract_id.to_le_bytes());
         hasher.update(self.next_seq.to_le_bytes());
 
+        hasher.update(self.rules.tick_size.to_le_bytes());
+        hasher.update(self.rules.qty_step.to_le_bytes());
+        hasher.update(self.rules.min_qty.to_le_bytes());
+        hasher.update(self.rules.max_limit_qty.to_le_bytes());
+        hasher.update(self.rules.max_market_qty.to_le_bytes());
+        hasher.update(self.rules.min_notional.to_le_bytes());
+        hasher.update(self.rules.max_slippage_bps.to_le_bytes());
+        hasher.update((self.recent.len() as u64).to_le_bytes());
+        for (minute, ids) in &self.recent {
+            hasher.update(minute.to_le_bytes());
+            hasher.update(ids.len().to_le_bytes());
+            for id in ids {
+                hasher.update(id.to_le_bytes());
+            }
+        }
         for (&price, level) in &self.bids {
-            hasher.update([0u8]); // bid marker
+            hasher.update([0u8]);
             hasher.update(price.to_le_bytes());
             hasher.update(level.total_qty.to_le_bytes());
             hasher.update(level.order_count.to_le_bytes());
@@ -114,7 +132,7 @@ impl OrderBook {
         }
 
         for (&price, level) in &self.asks {
-            hasher.update([1u8]); // ask marker
+            hasher.update([1u8]);
             hasher.update(price.to_le_bytes());
             hasher.update(level.total_qty.to_le_bytes());
             hasher.update(level.order_count.to_le_bytes());
@@ -139,41 +157,4 @@ fn hash_order_node(hasher: &mut Sha256, n: &crate::pool::OrderNode) {
     hasher.update(n.original_qty.to_le_bytes());
     hasher.update(n.timestamp_ns.to_le_bytes());
     hasher.update([n.side as u8, n.tif as u8]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::MatchCommand;
-
-    #[test]
-    fn snapshot_roundtrip_preserves_exact_state_hash() {
-        let mut book = OrderBook::new(7, 128);
-        let mut ev = Vec::new();
-        for i in 1..=20u64 {
-            let side = if i % 2 == 0 { Side::Bid } else { Side::Ask };
-            let price = if side == Side::Bid {
-                1000 - (i as i64)
-            } else {
-                1010 + (i as i64)
-            };
-            book.execute(
-                MatchCommand::PlaceLimit {
-                    order_id: i,
-                    user_id: i % 5,
-                    side,
-                    price,
-                    qty: i * 10,
-                    tif: TimeInForce::Gtc,
-                    timestamp_ns: i,
-                },
-                &mut ev,
-            );
-        }
-        let h1 = book.state_hash();
-        let snap = book.to_snapshot();
-        let restored = OrderBook::from_snapshot(&snap, 128);
-        assert_eq!(h1, restored.state_hash());
-        assert_eq!(book.depth(10), restored.depth(10));
-    }
 }

@@ -1,5 +1,4 @@
-//! Low-overhead latency histograms and cache-padded counters for every pipeline phase.
-
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,7 +7,6 @@ use hdrhistogram::Histogram;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-/// Percentile summary in nanoseconds (or raw units for non-latency histograms).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistStats {
     pub count: u64,
@@ -39,18 +37,22 @@ impl HistStats {
     }
 }
 
-/// Thread-safe wrapper over `HdrHistogram<u64>` with 3 significant digits.
 pub struct LatencyHist {
     inner: Mutex<Histogram<u64>>,
 }
 
 impl LatencyHist {
     pub fn new() -> Self {
-        // 1 ns .. 60 seconds, 3 significant figures
         let h = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
             .expect("valid hdrhistogram bounds");
         Self {
             inner: Mutex::new(h),
+        }
+    }
+
+    fn compact() -> Self {
+        Self {
+            inner: Mutex::new(Histogram::new(2).expect("valid grouped histogram")),
         }
     }
 
@@ -66,6 +68,13 @@ impl LatencyHist {
         HistStats::from_hist(&guard)
     }
 
+    pub fn merge(&mut self, other: Self) {
+        self.inner
+            .get_mut()
+            .add(other.inner.into_inner())
+            .expect("matching latency histogram bounds");
+    }
+
     pub fn reset(&self) {
         self.inner.lock().reset();
     }
@@ -77,10 +86,79 @@ impl Default for LatencyHist {
     }
 }
 
-/// All instrumented pipeline phases and system counters for a node or benchmark run.
+pub struct GroupMetrics {
+    pub batch_size: LatencyHist,
+    pub entries_per_batch: LatencyHist,
+    pub raft_write_ns: LatencyHist,
+    pub submit_to_first_rpc_ns: LatencyHist,
+    pub replication_rpc_ns: LatencyHist,
+    pub wal_flush_ns: LatencyHist,
+    pub write_errors: AtomicU64,
+    pub future_timestamp_rejected: AtomicU64,
+    contracts: Mutex<BTreeMap<u32, Arc<LatencyHist>>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupSnapshot {
+    pub batch_size: HistStats,
+    pub entries_per_batch: HistStats,
+    pub raft_write_ns: HistStats,
+    pub submit_to_first_rpc_ns: HistStats,
+    pub replication_rpc_ns: HistStats,
+    pub wal_flush_ns: HistStats,
+    pub write_errors: u64,
+    pub future_timestamp_rejected: u64,
+    pub contract_submit_ns: BTreeMap<u32, HistStats>,
+}
+
+impl Default for GroupMetrics {
+    fn default() -> Self {
+        Self {
+            batch_size: LatencyHist::compact(),
+            entries_per_batch: LatencyHist::compact(),
+            raft_write_ns: LatencyHist::compact(),
+            submit_to_first_rpc_ns: LatencyHist::compact(),
+            replication_rpc_ns: LatencyHist::compact(),
+            wal_flush_ns: LatencyHist::compact(),
+            write_errors: AtomicU64::new(0),
+            future_timestamp_rejected: AtomicU64::new(0),
+            contracts: Mutex::default(),
+        }
+    }
+}
+
+impl GroupMetrics {
+    pub fn contract(&self, id: u32) -> Arc<LatencyHist> {
+        self.contracts
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(LatencyHist::compact()))
+            .clone()
+    }
+
+    fn snapshot(&self) -> GroupSnapshot {
+        GroupSnapshot {
+            batch_size: self.batch_size.snapshot(),
+            entries_per_batch: self.entries_per_batch.snapshot(),
+            raft_write_ns: self.raft_write_ns.snapshot(),
+            submit_to_first_rpc_ns: self.submit_to_first_rpc_ns.snapshot(),
+            replication_rpc_ns: self.replication_rpc_ns.snapshot(),
+            wal_flush_ns: self.wal_flush_ns.snapshot(),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+            future_timestamp_rejected: self.future_timestamp_rejected.load(Ordering::Relaxed),
+            contract_submit_ns: self
+                .contracts
+                .lock()
+                .iter()
+                .map(|(&id, h)| (id, h.snapshot()))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Telemetry {
-    // --- Sync critical path (T0 -> T6), recorded in nanoseconds ---
+    groups: Mutex<BTreeMap<u32, Arc<GroupMetrics>>>,
     pub ingest_batch_wait_ns: LatencyHist,
     pub batch_size: LatencyHist,
     pub raft_intake_ns: LatencyHist,
@@ -92,16 +170,13 @@ pub struct Telemetry {
     pub match_cmd_ns: LatencyHist,
     pub e2e_commit_apply_ns: LatencyHist,
 
-    // --- Async side path (T6 -> T8), recorded in nanoseconds ---
     pub relay_deliver_ns: LatencyHist,
     pub watermark_rt_ns: LatencyHist,
 
-    // --- Follower / Learner metrics ---
     pub failover_drain_ns: LatencyHist,
     pub snapshot_build_ns: LatencyHist,
     pub md_learner_e2e_ns: LatencyHist,
 
-    // --- Cache-padded atomic counters (zero false sharing) ---
     pub commands_submitted: CachePadded<AtomicU64>,
     pub commands_executed: CachePadded<AtomicU64>,
     pub trades_executed: CachePadded<AtomicU64>,
@@ -128,8 +203,18 @@ impl Telemetry {
         target.fetch_max(val, Ordering::Relaxed);
     }
 
+    pub fn group(&self, id: u32) -> Arc<GroupMetrics> {
+        self.groups.lock().entry(id).or_default().clone()
+    }
+
     pub fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
+            groups: self
+                .groups
+                .lock()
+                .iter()
+                .map(|(&id, g)| (id, g.snapshot()))
+                .collect(),
             ingest_batch_wait_ns: self.ingest_batch_wait_ns.snapshot(),
             batch_size: self.batch_size.snapshot(),
             raft_intake_ns: self.raft_intake_ns.snapshot(),
@@ -165,6 +250,8 @@ impl Telemetry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
+    #[serde(default)]
+    pub groups: BTreeMap<u32, GroupSnapshot>,
     pub ingest_batch_wait_ns: HistStats,
     pub batch_size: HistStats,
     pub raft_intake_ns: HistStats,

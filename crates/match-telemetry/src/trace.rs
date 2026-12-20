@@ -1,8 +1,3 @@
-//! Pre-allocated write-trace recorder and process-local batch timestamp table.
-//!
-//! Host monotonic timestamps are kept strictly process-local (mapped by logical
-//! `trace_batch_id`) and never serialized into Raft log payloads.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -18,7 +13,11 @@ use crate::clock::monotonic_ns;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceRecord {
     pub node_id: u64,
-    pub market_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<u64>,
+    pub group_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<u32>,
     pub phase: &'static str,
     pub first_index: u64,
     pub last_index: u64,
@@ -27,13 +26,12 @@ pub struct TraceRecord {
     pub end_ns: u64,
 }
 
-/// Process-local pre-allocated trace buffer.
 pub struct WriteTrace {
     enabled: AtomicBool,
     next_batch_id: AtomicU64,
     records: Mutex<TraceInner>,
-    /// Process-local mapping from `trace_batch_id` -> `t0_ns` (ingestion time on this host).
     batch_t0: Mutex<HashMap<u64, u64>>,
+    max_batches: u64,
 }
 
 struct TraceInner {
@@ -46,26 +44,28 @@ impl WriteTrace {
     pub fn disabled() -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(false),
-            next_batch_id: AtomicU64::new(1),
+            next_batch_id: AtomicU64::new(monotonic_ns().max(1)),
             records: Mutex::new(TraceInner {
                 buf: Vec::new(),
                 capacity: 0,
                 dropped: 0,
             }),
             batch_t0: Mutex::new(HashMap::new()),
+            max_batches: 0,
         })
     }
 
     pub fn enabled(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(true),
-            next_batch_id: AtomicU64::new(1),
+            next_batch_id: AtomicU64::new(monotonic_ns().max(1)),
             records: Mutex::new(TraceInner {
                 buf: Vec::with_capacity(capacity),
                 capacity,
                 dropped: 0,
             }),
             batch_t0: Mutex::new(HashMap::with_capacity(capacity / 4)),
+            max_batches: (capacity / 4).max(1) as u64,
         })
     }
 
@@ -74,16 +74,18 @@ impl WriteTrace {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Allocate a logical `trace_batch_id` and record its process-local `t0_ns`.
-    /// Returns `0` when tracing is disabled.
     #[inline]
     pub fn start_batch(&self) -> (u64, u64) {
         let now = monotonic_ns();
         if !self.is_enabled() {
-            return (0, now);
+            return (self.next_batch_id.fetch_add(1, Ordering::Relaxed), now);
         }
+        let mut times = self.batch_t0.lock();
         let id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        self.batch_t0.lock().insert(id, now);
+        if times.len() as u64 >= self.max_batches {
+            times.remove(&(id - self.max_batches));
+        }
+        times.insert(id, now);
         (id, now)
     }
 
@@ -96,32 +98,13 @@ impl WriteTrace {
     }
 
     #[inline]
-    pub fn record_span(
-        &self,
-        node_id: u64,
-        market_id: u32,
-        phase: &'static str,
-        first_index: u64,
-        last_index: u64,
-        trace_batch_id: u64,
-        start_ns: u64,
-        end_ns: u64,
-    ) {
+    pub fn record_span(&self, record: TraceRecord) {
         if !self.is_enabled() {
             return;
         }
         let mut inner = self.records.lock();
         if inner.buf.len() < inner.capacity {
-            inner.buf.push(TraceRecord {
-                node_id,
-                market_id,
-                phase,
-                first_index,
-                last_index,
-                trace_batch_id,
-                start_ns,
-                end_ns,
-            });
+            inner.buf.push(record);
         } else {
             inner.dropped += 1;
         }

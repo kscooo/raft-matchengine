@@ -1,5 +1,3 @@
-//! Zero-intrusion telemetry decorator wrapping any `RaftLogStorage` (`WalLogStore` or `MemLogStore`).
-
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
@@ -16,8 +14,6 @@ use parking_lot::Mutex;
 
 use crate::storage::wal_log::FlushObserver;
 
-/// Shared map recording append-start timestamps by `(first_idx, last_idx)` so a
-/// `FlushObserver` callback running on the background WAL thread can measure `wal_flush_ns`.
 #[derive(Clone, Default)]
 pub struct AppendStartMap {
     inner: Arc<Mutex<HashMap<(u64, u64), u64>>>,
@@ -36,33 +32,46 @@ impl AppendStartMap {
         self.inner.lock().remove(&(first, last))
     }
 
-    /// Build a `FlushObserver` wired into `Telemetry` and `WriteTrace`.
     pub fn make_flush_observer(
         &self,
         node_id: u64,
-        market_id: u32,
+        group_id: u32,
         telemetry: Arc<Telemetry>,
         trace: Arc<WriteTrace>,
     ) -> FlushObserver {
         let starts = self.clone();
+        let group = telemetry.group(group_id);
         FlushObserver::new(move |first, last| {
             let end_ns = monotonic_ns();
-            telemetry.wal_flush_callbacks.fetch_add(1, Ordering::Relaxed);
+            telemetry
+                .wal_flush_callbacks
+                .fetch_add(1, Ordering::Relaxed);
             if let Some(start_ns) = starts.take(first, last) {
                 let dur = end_ns.saturating_sub(start_ns);
                 telemetry.wal_flush_ns.record(dur);
-                trace.record_span(node_id, market_id, "wal_flush", first, last, 0, start_ns, end_ns);
+                group.wal_flush_ns.record(dur);
+                trace.record_span(match_telemetry::TraceRecord {
+                    peer_id: None,
+                    node_id,
+                    group_id,
+                    contract_id: None,
+                    phase: "wal_flush",
+                    first_index: first,
+                    last_index: last,
+                    trace_batch_id: 0,
+                    start_ns,
+                    end_ns,
+                });
             }
         })
     }
 }
 
-/// Telemetry-instrumented wrapper around any `RaftLogStorage`.
 #[derive(Clone)]
 pub struct TracedLogStore<S> {
     inner: S,
     node_id: u64,
-    market_id: u32,
+    group_id: u32,
     telemetry: Arc<Telemetry>,
     trace: Arc<WriteTrace>,
     append_starts: AppendStartMap,
@@ -73,7 +82,7 @@ impl<S> TracedLogStore<S> {
     pub fn new(
         inner: S,
         node_id: u64,
-        market_id: u32,
+        group_id: u32,
         telemetry: Arc<Telemetry>,
         trace: Arc<WriteTrace>,
         append_starts: AppendStartMap,
@@ -82,7 +91,7 @@ impl<S> TracedLogStore<S> {
         Self {
             inner,
             node_id,
-            market_id,
+            group_id,
             telemetry,
             trace,
             append_starts,
@@ -159,19 +168,23 @@ where
         let res = self.inner.append(collected, callback).await;
         let end_ns = monotonic_ns();
         let dur = end_ns.saturating_sub(start_ns);
-        self.telemetry.wal_append_ops.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .wal_append_ops
+            .fetch_add(1, Ordering::Relaxed);
         self.telemetry.wal_append_ns.record(dur);
         if let Some((first, last)) = bounds {
-            self.trace.record_span(
-                self.node_id,
-                self.market_id,
-                "wal_append",
-                first,
-                last,
-                0,
+            self.trace.record_span(match_telemetry::TraceRecord {
+                peer_id: None,
+                node_id: self.node_id,
+                group_id: self.group_id,
+                contract_id: None,
+                phase: "wal_append",
+                first_index: first,
+                last_index: last,
+                trace_batch_id: 0,
                 start_ns,
                 end_ns,
-            );
+            });
             if self.sync_flush_in_append {
                 self.telemetry
                     .wal_flush_callbacks

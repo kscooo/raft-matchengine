@@ -1,17 +1,26 @@
-//! Configurable order-book benchmark workload generator.
-//!
-//! Maintains a target resting book depth per side by pairing limit orders with
-//! cancellations while generating a configurable crossing (trade) percentage.
-
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use match_core::{MatchCommand, OrderId, Price, Side, TimeInForce};
+use match_gateway::{NewOrder, OrderKind, OrderShard};
+use match_raft::CommandBatcher;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-pub struct MarketWorkload {
+pub fn unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before Unix epoch")
+        .as_nanos() as u64
+}
+
+pub struct ContractWorkload {
     rng: StdRng,
-    next_order_id: OrderId,
+    next_order_id: Arc<AtomicU64>,
     mid_price: Price,
     target_depth_per_side: usize,
     cross_pct: u32,
@@ -20,11 +29,17 @@ pub struct MarketWorkload {
     user_count: u64,
 }
 
-impl MarketWorkload {
-    pub fn new(seed: u64, target_depth_per_side: usize, cross_pct: u32, user_count: u64) -> Self {
+impl ContractWorkload {
+    pub fn new(
+        seed: u64,
+        target_depth_per_side: usize,
+        cross_pct: u32,
+        user_count: u64,
+        next_order_id: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             rng: StdRng::seed_from_u64(seed),
-            next_order_id: 1,
+            next_order_id,
             mid_price: 100_000,
             target_depth_per_side,
             cross_pct: cross_pct.min(100),
@@ -32,6 +47,52 @@ impl MarketWorkload {
             resting_asks: VecDeque::with_capacity(target_depth_per_side + 64),
             user_count: user_count.max(1),
         }
+    }
+
+    pub async fn submit(
+        &mut self,
+        cmd: MatchCommand,
+        batcher: &CommandBatcher,
+        shard: Option<&OrderShard>,
+    ) -> anyhow::Result<match_core::RaftResponse> {
+        let (
+            Some(shard),
+            MatchCommand::PlaceLimit {
+                order_id,
+                user_id,
+                price,
+                qty,
+                side,
+                tif,
+                ..
+            },
+        ) = (shard, cmd)
+        else {
+            return Ok(batcher.submit(cmd).await?);
+        };
+        let request = NewOrder {
+            user_id,
+            client_order_id: Some(order_id.to_string()),
+            side,
+            qty,
+            kind: OrderKind::Limit { price, tif },
+        };
+        let receipt = shard.place(batcher, request).await;
+        if tif == TimeInForce::Gtc {
+            let queue = match side {
+                Side::Bid => &mut self.resting_bids,
+                Side::Ask => &mut self.resting_asks,
+            };
+            match &receipt {
+                Ok(r) if r.response.rejection.is_none() => {
+                    queue.back_mut().expect("queued GTC").0 = r.order_id;
+                }
+                _ => {
+                    queue.pop_back();
+                }
+            }
+        }
+        Ok(receipt?.response)
     }
 
     pub fn next_command(&mut self) -> MatchCommand {
@@ -42,18 +103,18 @@ impl MarketWorkload {
             &mut self.resting_asks
         };
 
-        // Once depth reaches target, cancel oldest resting order 50% of the time.
-        if queue.len() >= self.target_depth_per_side && self.rng.gen_bool(0.5) {
-            if let Some((oid, uid)) = queue.pop_front() {
-                return MatchCommand::CancelOrder {
-                    order_id: oid,
-                    user_id: uid,
-                };
-            }
+        if queue.len() >= self.target_depth_per_side
+            && self.rng.gen_bool(0.5)
+            && let Some((oid, uid)) = queue.pop_front()
+        {
+            return MatchCommand::CancelOrder {
+                order_id: oid,
+                user_id: uid,
+            };
         }
 
-        let oid = self.next_order_id;
-        self.next_order_id += 1;
+        let oid = self.next_order_id.fetch_add(1, Ordering::Relaxed);
+        let timestamp_ns = unix_ns();
         let uid = (oid % self.user_count) + 1;
         let side = if pick_bid { Side::Bid } else { Side::Ask };
         let qty = self.rng.gen_range(1..=20);
@@ -71,7 +132,7 @@ impl MarketWorkload {
                 price,
                 qty,
                 tif: TimeInForce::Ioc,
-                timestamp_ns: oid,
+                timestamp_ns,
             }
         } else {
             let offset = self.rng.gen_range(1..=200);
@@ -90,7 +151,7 @@ impl MarketWorkload {
                 price,
                 qty,
                 tif: TimeInForce::Gtc,
-                timestamp_ns: oid,
+                timestamp_ns,
             }
         }
     }

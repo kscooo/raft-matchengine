@@ -1,5 +1,3 @@
-//! E2E test: Voting Follower delayed watermark gating + Leader crash failover with zero event loss.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +16,7 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
     let trace = WriteTrace::disabled();
     let router = InMemoryRouter::new(telemetry.clone());
     let downstream = MemoryDownstream::new();
-    let market_id = 1u32;
+    let contract_id = 1u32;
 
     let tmp = tempfile::tempdir().unwrap();
     let storage = StorageMode::Wal {
@@ -29,7 +27,7 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
     let mut nodes = Vec::new();
     for nid in 1..=3u64 {
         let mut node = MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
-        let mut opts = GroupOptions::default_for(market_id, NodeRole::Voter, storage.clone());
+        let mut opts = GroupOptions::default_for(contract_id, NodeRole::Voter, storage.clone());
         opts.heartbeat_interval_ms = 50;
         opts.election_timeout_min_ms = 150;
         opts.election_timeout_max_ms = 300;
@@ -44,14 +42,14 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
             enable_watermark_writeback: true,
         };
         let g = node
-            .add_market_group(
+            .add_contract_group(
                 opts,
                 Some(downstream.clone() as Arc<dyn DownstreamSink>),
                 None,
             )
             .await
             .unwrap();
-        router.register(nid, market_id, g.raft.clone());
+        router.register(nid, contract_id, g.raft.clone());
         nodes.push(node);
     }
 
@@ -59,12 +57,12 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
         .map(|id| (id, BasicNode::new(format!("node-{id}"))))
         .collect();
     nodes[0]
-        .bootstrap_market(market_id, voters, BTreeMap::new())
+        .bootstrap_group(contract_id, voters, BTreeMap::new())
         .await
         .unwrap();
 
     let old_leader_id = wait_for_leader(
-        &nodes[0].group(market_id).unwrap().raft,
+        &nodes[0].group(contract_id).unwrap().raft,
         Duration::from_secs(5),
     )
     .await
@@ -74,10 +72,9 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
         .position(|n| n.node_id == old_leader_id)
         .unwrap();
 
-    // Phase 1: submit 5 orders with downstream healthy -> watermark advances, followers execute them.
     for i in 1..=5u64 {
         nodes[old_leader_idx]
-            .group(market_id)
+            .group(contract_id)
             .unwrap()
             .submit(MatchCommand::PlaceLimit {
                 order_id: i,
@@ -92,33 +89,35 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
             .unwrap();
     }
 
-    // Wait for Relay watermark writeback to propagate to all Voting Followers.
     tokio::time::sleep(Duration::from_millis(200)).await;
     for n in &nodes {
         if n.node_id != old_leader_id {
-            let sm = &n.group(market_id).unwrap().state_machine;
-            assert_eq!(sm.pending_len().await, 0, "follower should drain up to watermark");
+            let sm = &n.group(contract_id).unwrap().state_machine;
+            assert_eq!(
+                sm.pending_len().await,
+                0,
+                "follower should drain up to watermark"
+            );
             assert_eq!(sm.active_orders().await, 5);
         }
     }
     let wm_before_stall = nodes[old_leader_idx]
-        .group(market_id)
+        .group(contract_id)
         .unwrap()
         .state_machine
         .confirmed_watermark()
         .await;
 
-    // Phase 2: pause downstream so Relay cannot deliver or advance watermark, then commit 5 more orders!
     downstream.set_paused(true);
     for i in 6..=10u64 {
         nodes[old_leader_idx]
-            .group(market_id)
+            .group(contract_id)
             .unwrap()
             .submit(MatchCommand::PlaceLimit {
                 order_id: i,
                 user_id: 200 + i,
                 side: Side::Bid,
-                price: 10_050, // crosses orders 1..5
+                price: 10_050,
                 qty: 5,
                 tif: TimeInForce::Gtc,
                 timestamp_ns: i,
@@ -127,11 +126,10 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
             .unwrap();
     }
 
-    // Wait for Raft replication to Voting Followers while watermark remains frozen.
     tokio::time::sleep(Duration::from_millis(150)).await;
     for n in &nodes {
         if n.node_id != old_leader_id {
-            let sm = &n.group(market_id).unwrap().state_machine;
+            let sm = &n.group(contract_id).unwrap().state_machine;
             assert!(
                 sm.pending_len().await >= 5,
                 "follower {} must buffer unconfirmed commands in pending, got {}",
@@ -146,7 +144,6 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
         }
     }
 
-    // Phase 3: isolate old Leader (simulating crash before Relay delivered orders 6..10) & unpause downstream.
     router.isolate_node(old_leader_id);
     downstream.set_paused(false);
 
@@ -158,7 +155,7 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         if let Ok(lid) = wait_for_leader(
-            &nodes[survivor_idx].group(market_id).unwrap().raft,
+            &nodes[survivor_idx].group(contract_id).unwrap().raft,
             Duration::from_millis(300),
         )
         .await
@@ -176,10 +173,9 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
         .position(|n| n.node_id == new_leader_id)
         .unwrap();
 
-    // Submit 3 more orders to new Leader.
     for i in 11..=13u64 {
         nodes[new_leader_idx]
-            .group(market_id)
+            .group(contract_id)
             .unwrap()
             .submit(MatchCommand::PlaceLimit {
                 order_id: i,
@@ -194,26 +190,31 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
             .unwrap();
     }
 
-    // Heal old Leader and wait for full cluster convergence & watermark catch-up.
     router.heal_node(old_leader_id);
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Verify zero gaps in downstream sequence!
     let max_seq = downstream
         .assert_contiguous_no_gaps()
         .expect("downstream must have strictly contiguous seqs with zero loss");
-    assert!(max_seq > 10, "expected full event sequence delivered, got {max_seq}");
+    assert!(
+        max_seq > 10,
+        "expected full event sequence delivered, got {max_seq}"
+    );
 
-    // Verify all 3 Voting nodes have identical OrderBook SHA-256 hash and empty pending queues.
     let expected_hash = nodes[new_leader_idx]
-        .group(market_id)
+        .group(contract_id)
         .unwrap()
         .state_machine
         .state_hash()
         .await;
     for n in &nodes {
-        let sm = &n.group(market_id).unwrap().state_machine;
-        assert_eq!(sm.pending_len().await, 0, "node {} pending not drained", n.node_id);
+        let sm = &n.group(contract_id).unwrap().state_machine;
+        assert_eq!(
+            sm.pending_len().await,
+            0,
+            "node {} pending not drained",
+            n.node_id
+        );
         assert_eq!(
             sm.state_hash().await,
             expected_hash,

@@ -1,5 +1,3 @@
-//! In-memory Multi-Raft router with fault injection (isolation, simulated RTT) and telemetry.
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Cursor;
@@ -27,12 +25,14 @@ struct RouterInner {
 #[derive(Clone)]
 pub struct InMemoryRouter {
     inner: Arc<RwLock<RouterInner>>,
+    snapshots: crate::storage::SnapshotHub,
     telemetry: Arc<Telemetry>,
 }
 
 impl InMemoryRouter {
     pub fn new(telemetry: Arc<Telemetry>) -> Self {
         Self {
+            snapshots: Default::default(),
             inner: Arc::new(RwLock::new(RouterInner {
                 groups: HashMap::new(),
                 isolated_nodes: HashSet::new(),
@@ -53,17 +53,14 @@ impl InMemoryRouter {
             .retain(|&(nid, _), _| nid != node_id);
     }
 
-    /// Isolate `node_id` from all inbound and outbound Raft RPCs (simulating network partition / crash).
     pub fn isolate_node(&self, node_id: NodeId) {
         self.inner.write().isolated_nodes.insert(node_id);
     }
 
-    /// Heal isolation for `node_id`.
     pub fn heal_node(&self, node_id: NodeId) {
         self.inner.write().isolated_nodes.remove(&node_id);
     }
 
-    /// Configure artificial one-way network delay for latency experiments.
     pub fn set_link_delay(&self, delay: Duration) {
         self.inner.write().link_delay = delay;
     }
@@ -81,17 +78,37 @@ impl InMemoryRouter {
                 format!("node isolated: from={from} target={target}"),
             )));
         }
-        let raft = guard.groups.get(&(target, group_id)).cloned().ok_or_else(|| {
-            Unreachable::new(&std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("target not registered: node={target} group={group_id}"),
-            ))
-        })?;
+        let raft = guard
+            .groups
+            .get(&(target, group_id))
+            .cloned()
+            .ok_or_else(|| {
+                Unreachable::new(&std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("target not registered: node={target} group={group_id}"),
+                ))
+            })?;
         Ok((raft, guard.link_delay))
     }
 }
 
 impl GroupRouter for InMemoryRouter {
+    async fn peer_info(
+        &self,
+        from: NodeId,
+        target: NodeId,
+        group_id: GroupId,
+    ) -> anyhow::Result<super::PeerInfo> {
+        let (raft, _) = self.resolve(from, target, group_id)?;
+        Ok(raft
+            .with_state_machine(|sm| Box::pin(async move { sm.peer_info() }))
+            .await?)
+    }
+
+    fn snapshot_hub(&self) -> Option<&crate::storage::SnapshotHub> {
+        Some(&self.snapshots)
+    }
+
     async fn append_entries(
         &self,
         from: NodeId,
@@ -102,7 +119,9 @@ impl GroupRouter for InMemoryRouter {
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let has_entries = !rpc.entries.is_empty();
         let start = monotonic_ns();
-        let (raft, delay) = self.resolve(from, target, group_id).map_err(RPCError::Unreachable)?;
+        let (raft, delay) = self
+            .resolve(from, target, group_id)
+            .map_err(RPCError::Unreachable)?;
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -129,7 +148,9 @@ impl GroupRouter for InMemoryRouter {
         rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let (raft, delay) = self.resolve(from, target, group_id).map_err(RPCError::Unreachable)?;
+        let (raft, delay) = self
+            .resolve(from, target, group_id)
+            .map_err(RPCError::Unreachable)?;
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -146,7 +167,9 @@ impl GroupRouter for InMemoryRouter {
         rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let (raft, delay) = self.resolve(from, target, group_id).map_err(RPCError::Unreachable)?;
+        let (raft, delay) = self
+            .resolve(from, target, group_id)
+            .map_err(RPCError::Unreachable)?;
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -195,7 +218,9 @@ impl GroupRouter for InMemoryRouter {
         req: TransferLeaderRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let (raft, _) = self.resolve(from, target, group_id).map_err(RPCError::Unreachable)?;
+        let (raft, _) = self
+            .resolve(from, target, group_id)
+            .map_err(RPCError::Unreachable)?;
         raft.handle_transfer_leader(req)
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))

@@ -1,5 +1,3 @@
-//! Benchmark summary formatting, JSON persistence, and A/B comparison.
-
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -17,18 +15,54 @@ pub struct WalFlushSummary {
     pub write_bytes: u64,
 }
 
+impl WalFlushSummary {
+    pub fn merge(&mut self, other: &Self) {
+        self.append_count += other.append_count;
+        self.write_count += other.write_count;
+        self.sync_count += other.sync_count;
+        self.write_bytes += other.write_bytes;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSummary {
     pub tag: String,
     pub allocator: String,
     pub storage_mode: String,
     pub transport_mode: String,
-    pub markets: usize,
+    #[serde(alias = "markets")]
+    pub contracts: usize,
+    #[serde(default)]
+    pub concurrency: usize,
+    #[serde(default)]
+    pub gateway_shards: u16,
+    #[serde(default)]
+    pub submit_ok_ns: HistStats,
+    #[serde(default)]
+    pub place_ok_ns: HistStats,
     pub duration_secs: f64,
     pub total_commands: u64,
+    #[serde(default)]
+    pub groups: usize,
+    #[serde(default)]
+    pub business_rejections: u64,
+    #[serde(default)]
+    pub rejection_reasons: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub submission_errors: u64,
+    #[serde(default)]
+    pub executed_trades: u64,
     pub throughput_ops_sec: f64,
     pub telemetry: TelemetrySnapshot,
     pub wal_flush: Option<WalFlushSummary>,
+    #[serde(default)]
+    pub wal_by_group: std::collections::BTreeMap<u32, WalFlushSummary>,
+    #[serde(default)]
+    pub rates: Vec<u32>,
+    #[serde(default)]
+    pub load_shed: u64,
+    #[serde(default)]
+    pub scheduled_reply_ns: std::collections::BTreeMap<u32, HistStats>,
     pub resources: ResourceDelta,
 }
 
@@ -50,21 +84,32 @@ impl BenchSummary {
 
     pub fn format_waterfall(&self) -> String {
         let mut out = String::new();
+        out.push_str(
+            "\n==================== Raft MatchEngine Benchmark Report ====================\n",
+        );
         out.push_str(&format!(
-            "\n==================== Raft MatchEngine Benchmark Report ====================\n"
+            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Contracts: {} | Groups: {} | Workers: {} | Gateway shards: {}\n",
+            self.tag,
+            self.allocator,
+            self.storage_mode,
+            self.transport_mode,
+            self.contracts,
+            self.groups, self.concurrency, self.gateway_shards
         ));
         out.push_str(&format!(
-            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Markets: {}\n",
-            self.tag, self.allocator, self.storage_mode, self.transport_mode, self.markets
-        ));
-        out.push_str(&format!(
-            "Duration: {:.2}s | Commands: {} | Throughput: {:.0} ops/s | Trades: {} | Busy: {}\n",
+            "Duration: {:.2}s | Accepted: {} | Rejected: {} | Errors: {} | Throughput: {:.0} ops/s | Trades: {} | Busy: {}\n",
             self.duration_secs,
-            self.total_commands,
+            self.total_commands,self.business_rejections,self.submission_errors,
             self.throughput_ops_sec,
-            self.telemetry.trades_executed,
+            self.executed_trades,
             self.telemetry.busy_rejected,
         ));
+        if !self.rejection_reasons.is_empty() {
+            out.push_str(&format!(
+                "Rejections by reason: {:?}\n",
+                self.rejection_reasons
+            ));
+        }
         out.push_str(&format!(
             "CPU: user={:.1}ms sys={:.1}ms total={:.1}ms | Peak RSS: {:.1} MB | Pool peak={} grow={}\n",
             self.resources.cpu_user_ms,
@@ -90,6 +135,31 @@ impl BenchSummary {
             ));
         }
 
+        if !self.rates.is_empty() {
+            out.push_str(&format!(
+                "Target commands/s {:?} | Skipped at concurrency limit {}\n",
+                self.rates, self.load_shed
+            ));
+        }
+        for (id, group) in &self.telemetry.groups {
+            let wal = self
+                .wal_by_group
+                .get(id)
+                .map_or_else(|| "n/a".to_owned(), |w| w.sync_count.to_string());
+            out.push_str(&format!("Group {id} | batches {} | mean cmds {:.2} | mean entries {:.2} | write p99 {} | first RPC p99 {} | RPC p99 {} | WAL syncs {} | WAL flush p99 {} | write errors {} | future timestamps {}\n",
+                group.batch_size.count,group.batch_size.mean,group.entries_per_batch.mean,fmt_ns(group.raft_write_ns.p99),fmt_ns(group.submit_to_first_rpc_ns.p99),fmt_ns(group.replication_rpc_ns.p99),wal,fmt_ns(group.wal_flush_ns.p99),group.write_errors,group.future_timestamp_rejected));
+            for (contract, h) in &group.contract_submit_ns {
+                out.push_str(&format!(
+                    "  Contract {contract} | replies {} | submit p99 {}",
+                    h.count,
+                    fmt_ns(h.p99)
+                ));
+                if let Some(elapsed) = self.scheduled_reply_ns.get(contract) {
+                    out.push_str(&format!(" | scheduled p99 {}", fmt_ns(elapsed.p99)));
+                }
+                out.push('\n');
+            }
+        }
         out.push_str(
             "---------------------------------------------------------------------------\n",
         );
@@ -101,7 +171,9 @@ impl BenchSummary {
             "---------------------------------------------------------------------------\n",
         );
 
-        let rows: [(&str, &HistStats, bool); 13] = [
+        let rows: [(&str, &HistStats, bool); 15] = [
+            ("Submit -> reply (ok)", &self.submit_ok_ns, true),
+            ("Place -> reply (ok)", &self.place_ok_ns, true),
             (
                 "T0->T1 batch_wait",
                 &self.telemetry.ingest_batch_wait_ns,
@@ -124,7 +196,11 @@ impl BenchSummary {
                 &self.telemetry.e2e_commit_apply_ns,
                 true,
             ),
-            ("T6->T7 relay_deliver", &self.telemetry.relay_deliver_ns, true),
+            (
+                "T6->T7 relay_deliver",
+                &self.telemetry.relay_deliver_ns,
+                true,
+            ),
             ("T7->T8 watermark_rt", &self.telemetry.watermark_rt_ns, true),
             ("md_learner_e2e", &self.telemetry.md_learner_e2e_ns, true),
         ];
@@ -159,16 +235,14 @@ impl BenchSummary {
 
 pub fn compare_summaries(base: &BenchSummary, cand: &BenchSummary) -> String {
     let mut out = String::new();
+    out.push_str("\n==================== A/B Benchmark Diff ====================\n");
     out.push_str(&format!(
-        "\n==================== A/B Benchmark Diff ====================\n"
+        "Baseline : {} ({}, {}, {} contracts)\n",
+        base.tag, base.allocator, base.storage_mode, base.contracts
     ));
     out.push_str(&format!(
-        "Baseline : {} ({}, {}, {} markets)\n",
-        base.tag, base.allocator, base.storage_mode, base.markets
-    ));
-    out.push_str(&format!(
-        "Candidate: {} ({}, {}, {} markets)\n",
-        cand.tag, cand.allocator, cand.storage_mode, cand.markets
+        "Candidate: {} ({}, {}, {} contracts)\n",
+        cand.tag, cand.allocator, cand.storage_mode, cand.contracts
     ));
     out.push_str("------------------------------------------------------------\n");
     out.push_str(&format!(
@@ -177,13 +251,27 @@ pub fn compare_summaries(base: &BenchSummary, cand: &BenchSummary) -> String {
     ));
     out.push_str("------------------------------------------------------------\n");
 
-    let ops_delta = pct_delta(base.throughput_ops_sec, cand.throughput_ops_sec);
-    out.push_str(&format!(
-        "{:<26} {:>10.0}/s {:>10.0}/s {:>+9.1}%\n",
-        "Throughput", base.throughput_ops_sec, cand.throughput_ops_sec, ops_delta
-    ));
+    if (base.groups == 0) != (cand.groups == 0) {
+        out.push_str("Throughput omitted because legacy reports included business rejections.\n");
+    } else {
+        let ops_delta = pct_delta(base.throughput_ops_sec, cand.throughput_ops_sec);
+        out.push_str(&format!(
+            "{:<26} {:>10.0}/s {:>10.0}/s {:>+9.1}%\n",
+            "Throughput", base.throughput_ops_sec, cand.throughput_ops_sec, ops_delta
+        ));
+    }
 
-    let pairs: [(&str, u64, u64); 7] = [
+    let pairs: [(&str, u64, u64); 9] = [
+        (
+            "Submit -> reply p99",
+            base.submit_ok_ns.p99,
+            cand.submit_ok_ns.p99,
+        ),
+        (
+            "Place -> reply p99",
+            base.place_ok_ns.p99,
+            cand.place_ok_ns.p99,
+        ),
         (
             "E2E apply p50",
             base.telemetry.e2e_commit_apply_ns.p50,
@@ -222,7 +310,7 @@ pub fn compare_summaries(base: &BenchSummary, cand: &BenchSummary) -> String {
     ];
 
     for (label, b, c) in pairs {
-        if b == 0 && c == 0 {
+        if b == 0 || c == 0 {
             continue;
         }
         let d = pct_delta(b as f64, c as f64);

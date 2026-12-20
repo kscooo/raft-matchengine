@@ -5,7 +5,6 @@ fn bench_orderbook(c: &mut Criterion) {
     c.bench_function("orderbook_place_and_cancel_5000_depth", |b| {
         let mut book = OrderBook::new(1, 32_768);
         let mut events = Vec::with_capacity(64);
-        // Seed 5000 resting orders per side across 500 price levels
         for i in 1..=10_000u64 {
             let side = if i % 2 == 0 { Side::Bid } else { Side::Ask };
             let offset = ((i / 2) % 500) as i64;

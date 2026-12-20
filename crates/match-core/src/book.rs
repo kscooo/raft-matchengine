@@ -1,26 +1,19 @@
-//! Deterministic in-memory limit/market order book built on `BTreeMap` + `OrderPool` + `FxHashMap`.
-//!
-//! Determinism guarantees:
-//! - No local clock reads.
-//! - Fixed-point integer prices and quantities (128-bit intermediates for slippage math).
-//! - `FxHashMap` is used ONLY for O(1) point lookups (`OrderId -> SlotIdx`), NEVER iterated.
-//! - All price matching, depth queries, and snapshots traverse `BTreeMap` and FIFO lists in strict order.
-
+use roaring::RoaringTreemap;
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 
 use crate::pool::{OrderNode, OrderPool};
 use crate::types::{
-    INVALID_SLOT, MarketId, MatchCommand, MatchEvent, OrderId, Price, Qty, RejectReason, SeqId,
-    Side, SlotIdx, TimeInForce, UserId,
+    ContractId, ContractRules, Depth, INVALID_SLOT, MatchCommand, MatchEvent, OrderId, Price, Qty,
+    RejectReason, SeqId, Side, SlotIdx, TimeInForce, UserId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PriceLevel {
     pub head: SlotIdx,
     pub tail: SlotIdx,
-    pub total_qty: Qty,
+    pub total_qty: u128,
     pub order_count: u32,
 }
 
@@ -36,29 +29,43 @@ impl PriceLevel {
     }
 }
 
+const MINUTE_NS: u64 = 60_000_000_000;
+const RETENTION_MINUTES: u64 = 10;
+
 pub struct OrderBook {
-    pub market_id: MarketId,
-    /// Ascending price map; `first_key_value()` is `best_ask`.
+    pub(crate) rules: ContractRules,
+    pub(crate) recent: BTreeMap<u64, RoaringTreemap>,
+    pub contract_id: ContractId,
     pub asks: BTreeMap<Price, PriceLevel>,
-    /// Ascending price map; `last_key_value()` is `best_bid`.
     pub bids: BTreeMap<Price, PriceLevel>,
-    /// Pre-allocated contiguous pool of resting orders.
     pub pool: OrderPool,
-    /// O(1) lookup for cancel & duplicate-id rejection. NEVER iterate this map.
     pub order_index: FxHashMap<OrderId, SlotIdx>,
-    /// Cached BBO for fast non-crossing checks.
     pub best_bid: Option<Price>,
     pub best_ask: Option<Price>,
-    /// Monotonic event sequence number for this market.
     pub next_seq: SeqId,
 }
 
 impl OrderBook {
-    pub fn new(market_id: MarketId, initial_order_capacity: usize) -> Self {
+    pub fn new(contract_id: ContractId, initial_order_capacity: usize) -> Self {
+        Self::with_rules(
+            contract_id,
+            initial_order_capacity,
+            ContractRules::default(),
+        )
+    }
+
+    pub fn with_rules(
+        contract_id: ContractId,
+        initial_order_capacity: usize,
+        rules: ContractRules,
+    ) -> Self {
+        assert!(rules.valid());
         let mut order_index = FxHashMap::default();
         order_index.reserve(initial_order_capacity);
         Self {
-            market_id,
+            contract_id,
+            rules,
+            recent: BTreeMap::new(),
             asks: BTreeMap::new(),
             bids: BTreeMap::new(),
             pool: OrderPool::with_capacity(initial_order_capacity),
@@ -86,10 +93,50 @@ impl OrderBook {
         (self.bids.len(), self.asks.len())
     }
 
-    /// Execute one deterministic command, appending all produced events into caller-owned `out`.
-    /// Returns the number of trades executed by this command.
     #[inline]
     pub fn execute(&mut self, cmd: MatchCommand, out: &mut Vec<MatchEvent>) -> u32 {
+        if let MatchCommand::PlaceLimit {
+            order_id,
+            user_id,
+            timestamp_ns,
+            ..
+        }
+        | MatchCommand::PlaceMarket {
+            order_id,
+            user_id,
+            timestamp_ns,
+            ..
+        } = cmd
+        {
+            let minute = timestamp_ns / MINUTE_NS;
+            let now = self
+                .recent
+                .last_key_value()
+                .map_or(minute, |(&last, _)| last.max(minute));
+            let oldest = now.saturating_sub(RETENTION_MINUTES);
+            if minute < oldest {
+                self.emit_reject(order_id, user_id, RejectReason::StaleOrder, out);
+                return 0;
+            }
+            if self.order_index.contains_key(&order_id)
+                || self
+                    .recent
+                    .range(oldest..)
+                    .rev()
+                    .any(|(_, ids)| ids.contains(order_id))
+            {
+                self.emit_reject(order_id, user_id, RejectReason::DuplicateOrderId, out);
+                return 0;
+            }
+            while self
+                .recent
+                .first_key_value()
+                .is_some_and(|(&k, _)| k < oldest)
+            {
+                self.recent.pop_first();
+            }
+            self.recent.entry(now).or_default().insert(order_id);
+        }
         match cmd {
             MatchCommand::PlaceLimit {
                 order_id,
@@ -106,7 +153,7 @@ impl OrderBook {
                 side,
                 qty,
                 slippage_bps,
-                max_price_limit,
+                price_limit,
                 timestamp_ns,
             } => self.place_market(
                 order_id,
@@ -114,7 +161,7 @@ impl OrderBook {
                 side,
                 qty,
                 slippage_bps,
-                max_price_limit,
+                price_limit,
                 timestamp_ns,
                 out,
             ),
@@ -137,19 +184,34 @@ impl OrderBook {
         timestamp_ns: u64,
         out: &mut Vec<MatchEvent>,
     ) -> u32 {
-        if price <= 0 {
-            self.emit_reject(order_id, user_id, RejectReason::InvalidPrice, out);
+        let reason = if price <= 0 || price % self.rules.tick_size != 0 {
+            Some(RejectReason::InvalidPrice)
+        } else if !self.rules.accepts_qty(qty, false) {
+            Some(RejectReason::InvalidQty)
+        } else if (price as u128) * u128::from(qty) < self.rules.min_notional {
+            Some(RejectReason::NotionalTooSmall)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.emit_reject(order_id, user_id, reason, out);
             return 0;
         }
-        if qty == 0 {
-            self.emit_reject(order_id, user_id, RejectReason::InvalidQty, out);
-            return 0;
-        }
-        if self.order_index.contains_key(&order_id) {
-            self.emit_reject(order_id, user_id, RejectReason::DuplicateOrderId, out);
-            return 0;
-        }
+        self.execute_limit(order_id, user_id, side, price, qty, tif, timestamp_ns, out)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_limit(
+        &mut self,
+        order_id: OrderId,
+        user_id: UserId,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        tif: TimeInForce,
+        timestamp_ns: u64,
+        out: &mut Vec<MatchEvent>,
+    ) -> u32 {
         let crosses = self.would_cross(side, price);
         if tif == TimeInForce::PostOnly && crosses {
             self.emit_reject(order_id, user_id, RejectReason::PostOnlyWouldCross, out);
@@ -197,7 +259,7 @@ impl OrderBook {
                     let seq = self.alloc_seq();
                     out.push(MatchEvent::OrderCanceled {
                         seq,
-                        market_id: self.market_id,
+                        contract_id: self.contract_id,
                         order_id,
                         user_id,
                         canceled_qty: remaining,
@@ -216,19 +278,22 @@ impl OrderBook {
         side: Side,
         qty: Qty,
         slippage_bps: u32,
-        max_price_limit: Option<Price>,
-        _timestamp_ns: u64,
+        price_limit: Option<Price>,
+        timestamp_ns: u64,
         out: &mut Vec<MatchEvent>,
     ) -> u32 {
-        if qty == 0 {
+        if !self.rules.accepts_qty(qty, true) {
             self.emit_reject(order_id, user_id, RejectReason::InvalidQty, out);
             return 0;
         }
-        if self.order_index.contains_key(&order_id) {
-            self.emit_reject(order_id, user_id, RejectReason::DuplicateOrderId, out);
+        if slippage_bps > self.rules.max_slippage_bps {
+            self.emit_reject(order_id, user_id, RejectReason::InvalidSlippage, out);
             return 0;
         }
-
+        if price_limit.is_some_and(|price| price <= 0 || price % self.rules.tick_size != 0) {
+            self.emit_reject(order_id, user_id, RejectReason::InvalidPrice, out);
+            return 0;
+        }
         let Some(ref_price) = (match side {
             Side::Bid => self.best_ask,
             Side::Ask => self.best_bid,
@@ -242,28 +307,27 @@ impl OrderBook {
             return 0;
         };
 
-        let guard_price = compute_market_guard(side, ref_price, slippage_bps, max_price_limit);
-        let mut remaining = qty;
-        let trades = self.match_against_opposite(
+        if (ref_price as u128) * u128::from(qty) < self.rules.min_notional {
+            self.emit_reject(order_id, user_id, RejectReason::NotionalTooSmall, out);
+            return 0;
+        }
+        let guard_price = compute_market_guard(
+            side,
+            ref_price,
+            slippage_bps,
+            price_limit,
+            self.rules.tick_size,
+        );
+        self.execute_limit(
             order_id,
             user_id,
             side,
             guard_price,
-            &mut remaining,
+            qty,
+            TimeInForce::Ioc,
+            timestamp_ns,
             out,
-        );
-
-        if remaining > 0 {
-            let seq = self.alloc_seq();
-            out.push(MatchEvent::OrderCanceled {
-                seq,
-                market_id: self.market_id,
-                order_id,
-                user_id,
-                canceled_qty: remaining,
-            });
-        }
-        trades
+        )
     }
 
     fn cancel_order(&mut self, order_id: OrderId, user_id: UserId, out: &mut Vec<MatchEvent>) {
@@ -289,7 +353,7 @@ impl OrderBook {
         let seq1 = self.alloc_seq();
         out.push(MatchEvent::OrderCanceled {
             seq: seq1,
-            market_id: self.market_id,
+            contract_id: self.contract_id,
             order_id,
             user_id,
             canceled_qty: node.remaining,
@@ -297,7 +361,7 @@ impl OrderBook {
         let seq2 = self.alloc_seq();
         out.push(MatchEvent::BookLevelDelta {
             seq: seq2,
-            market_id: self.market_id,
+            contract_id: self.contract_id,
             side: node.side,
             price: node.price,
             total_qty: new_total,
@@ -322,7 +386,7 @@ impl OrderBook {
                     if ask_price > limit_price {
                         break;
                     }
-                    available += level.total_qty as u128;
+                    available += level.total_qty;
                     if available >= need {
                         return true;
                     }
@@ -333,7 +397,7 @@ impl OrderBook {
                     if bid_price < limit_price {
                         break;
                     }
-                    available += level.total_qty as u128;
+                    available += level.total_qty;
                     if available >= need {
                         return true;
                     }
@@ -391,7 +455,7 @@ impl OrderBook {
                 let maker_remaining = maker_node.remaining;
                 let next_slot = maker_node.next;
 
-                level.total_qty -= fill_qty;
+                level.total_qty -= u128::from(fill_qty);
                 level_touched = true;
                 trades += 1;
 
@@ -411,7 +475,7 @@ impl OrderBook {
                 self.next_seq += 1;
                 out.push(MatchEvent::TradeExecuted {
                     seq,
-                    market_id: self.market_id,
+                    contract_id: self.contract_id,
                     maker_order_id,
                     maker_user_id,
                     taker_order_id,
@@ -444,7 +508,7 @@ impl OrderBook {
                 let seq = self.alloc_seq();
                 out.push(MatchEvent::BookLevelDelta {
                     seq,
-                    market_id: self.market_id,
+                    contract_id: self.contract_id,
                     side: opp_side,
                     price: opp_price,
                     total_qty: level_total,
@@ -484,7 +548,7 @@ impl OrderBook {
         let seq1 = self.alloc_seq();
         out.push(MatchEvent::OrderAccepted {
             seq: seq1,
-            market_id: self.market_id,
+            contract_id: self.contract_id,
             order_id,
             user_id,
             side,
@@ -494,7 +558,7 @@ impl OrderBook {
         let seq2 = self.alloc_seq();
         out.push(MatchEvent::BookLevelDelta {
             seq: seq2,
-            market_id: self.market_id,
+            contract_id: self.contract_id,
             side,
             price,
             total_qty,
@@ -513,7 +577,7 @@ impl OrderBook {
         original_qty: Qty,
         tif: TimeInForce,
         timestamp_ns: u64,
-    ) -> (Qty, u32) {
+    ) -> (u128, u32) {
         let level_map = match side {
             Side::Bid => &mut self.bids,
             Side::Ask => &mut self.asks,
@@ -541,7 +605,7 @@ impl OrderBook {
             level.head = slot;
         }
         level.tail = slot;
-        level.total_qty += remaining;
+        level.total_qty += u128::from(remaining);
         level.order_count += 1;
 
         let total_qty = level.total_qty;
@@ -563,7 +627,7 @@ impl OrderBook {
         (total_qty, order_count)
     }
 
-    fn unlink_from_level(&mut self, side: Side, price: Price, slot: SlotIdx) -> (Qty, u32, bool) {
+    fn unlink_from_level(&mut self, side: Side, price: Price, slot: SlotIdx) -> (u128, u32, bool) {
         let node = *self.pool.get(slot);
         let level_map = match side {
             Side::Bid => &mut self.bids,
@@ -583,7 +647,7 @@ impl OrderBook {
             level.tail = node.prev;
         }
 
-        level.total_qty -= node.remaining;
+        level.total_qty -= u128::from(node.remaining);
         level.order_count -= 1;
 
         let total_qty = level.total_qty;
@@ -618,15 +682,14 @@ impl OrderBook {
         let seq = self.alloc_seq();
         out.push(MatchEvent::OrderRejected {
             seq,
-            market_id: self.market_id,
+            contract_id: self.contract_id,
             order_id,
             user_id,
             reason,
         });
     }
 
-    /// Return top `max_levels` bid (descending) and ask (ascending) aggregated depth.
-    pub fn depth(&self, max_levels: usize) -> (Vec<(Price, Qty)>, Vec<(Price, Qty)>) {
+    pub fn depth(&self, max_levels: usize) -> Depth {
         let bids = self
             .bids
             .iter()
@@ -644,236 +707,26 @@ impl OrderBook {
     }
 }
 
-/// Compute deterministic market-order price guard using 128-bit integer arithmetic.
 #[inline]
 fn compute_market_guard(
     side: Side,
-    ref_price: Price,
+    reference: Price,
     slippage_bps: u32,
-    max_price_limit: Option<Price>,
-) -> Option<Price> {
-    let bps_guard = if slippage_bps == 0 {
-        None
-    } else {
-        let rp = ref_price as i128;
-        let bps = slippage_bps as i128;
-        let p = match side {
-            Side::Bid => (rp * (10_000 + bps)) / 10_000,
-            Side::Ask => {
-                if bps >= 10_000 {
-                    1
-                } else {
-                    ((rp * (10_000 - bps)) / 10_000).max(1)
-                }
-            }
-        };
-        Some(p.min(Price::MAX as i128) as Price)
-    };
-
-    match (bps_guard, max_price_limit) {
-        (Some(a), Some(b)) => Some(match side {
-            Side::Bid => a.min(b),
-            Side::Ask => a.max(b),
-        }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn price_time_priority_and_cancel() {
-        let mut book = OrderBook::new(1, 64);
-        let mut ev = Vec::new();
-
-        // Two asks at 100, one ask at 101
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 1,
-                user_id: 10,
-                side: Side::Ask,
-                price: 100,
-                qty: 5,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 1,
-            },
-            &mut ev,
-        );
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 2,
-                user_id: 11,
-                side: Side::Ask,
-                price: 100,
-                qty: 7,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 2,
-            },
-            &mut ev,
-        );
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 3,
-                user_id: 12,
-                side: Side::Ask,
-                price: 101,
-                qty: 10,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 3,
-            },
-            &mut ev,
-        );
-        assert_eq!(book.best_ask, Some(100));
-
-        // Incoming bid sweeps order #1 completely and #2 partially
-        ev.clear();
-        let trades = book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 4,
-                user_id: 20,
-                side: Side::Bid,
-                price: 100,
-                qty: 8,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 4,
-            },
-            &mut ev,
-        );
-        assert_eq!(trades, 2);
-        assert!(matches!(
-            ev[0],
-            MatchEvent::TradeExecuted {
-                maker_order_id: 1,
-                qty: 5,
-                maker_remaining: 0,
-                ..
-            }
-        ));
-        assert!(matches!(
-            ev[1],
-            MatchEvent::TradeExecuted {
-                maker_order_id: 2,
-                qty: 3,
-                maker_remaining: 4,
-                ..
-            }
-        ));
-
-        // Cancel remaining order #2
-        ev.clear();
-        book.execute(
-            MatchCommand::CancelOrder {
-                order_id: 2,
-                user_id: 11,
-            },
-            &mut ev,
-        );
-        assert_eq!(book.best_ask, Some(101));
-        assert_eq!(book.active_orders(), 1);
-    }
-
-    #[test]
-    fn post_only_ioc_fok_and_market_slippage() {
-        let mut book = OrderBook::new(1, 64);
-        let mut ev = Vec::new();
-
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 1,
-                user_id: 1,
-                side: Side::Ask,
-                price: 1000,
-                qty: 10,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 1,
-            },
-            &mut ev,
-        );
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 2,
-                user_id: 1,
-                side: Side::Ask,
-                price: 1100, // +10% away from best_ask 1000
-                qty: 10,
-                tif: TimeInForce::Gtc,
-                timestamp_ns: 2,
-            },
-            &mut ev,
-        );
-
-        // PostOnly crossing must reject
-        ev.clear();
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 3,
-                user_id: 2,
-                side: Side::Bid,
-                price: 1000,
-                qty: 5,
-                tif: TimeInForce::PostOnly,
-                timestamp_ns: 3,
-            },
-            &mut ev,
-        );
-        assert!(matches!(
-            ev[0],
-            MatchEvent::OrderRejected {
-                reason: RejectReason::PostOnlyWouldCross,
-                ..
-            }
-        ));
-
-        // FOK needing 15 at <= 1050 cannot fill completely -> reject without mutating book
-        ev.clear();
-        book.execute(
-            MatchCommand::PlaceLimit {
-                order_id: 4,
-                user_id: 2,
-                side: Side::Bid,
-                price: 1050,
-                qty: 15,
-                tif: TimeInForce::Fok,
-                timestamp_ns: 4,
-            },
-            &mut ev,
-        );
-        assert!(matches!(
-            ev[0],
-            MatchEvent::OrderRejected {
-                reason: RejectReason::FokInsufficientLiquidity,
-                ..
-            }
-        ));
-        assert_eq!(book.active_orders(), 2);
-
-        // Market buy with 5% slippage guard (500 bps): fills 1000 (qty 10), stops before 1100 (+10%)
-        ev.clear();
-        let trades = book.execute(
-            MatchCommand::PlaceMarket {
-                order_id: 5,
-                user_id: 2,
-                side: Side::Bid,
-                qty: 15,
-                slippage_bps: 500,
-                max_price_limit: None,
-                timestamp_ns: 5,
-            },
-            &mut ev,
-        );
-        assert_eq!(trades, 1);
-        assert_eq!(book.best_ask, Some(1100));
-        assert!(ev.iter().any(|e| matches!(
-            e,
-            MatchEvent::OrderCanceled {
-                order_id: 5,
-                canceled_qty: 5,
-                ..
-            }
-        )));
+    price_limit: Option<Price>,
+    tick: Price,
+) -> Price {
+    let reference = reference as u128;
+    let bps = u128::from(slippage_bps);
+    let tick = tick as u128;
+    let denominator = 10_000 * tick;
+    match side {
+        Side::Bid => {
+            let ticks = (reference * (10_000 + bps) / denominator).min(Price::MAX as u128 / tick);
+            ((ticks * tick) as Price).min(price_limit.unwrap_or(Price::MAX))
+        }
+        Side::Ask => {
+            let ticks = (reference * (10_000 - bps)).div_ceil(denominator);
+            ((ticks * tick) as Price).max(price_limit.unwrap_or(1))
+        }
     }
 }

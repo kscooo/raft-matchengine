@@ -1,10 +1,3 @@
-//! Append-only segmented WAL `RaftLogStorage` powered by `raft-log` (0.4.8).
-//!
-//! Adapted from OpenRaft's official `log-wal` adapter pattern:
-//! - Sequential chunk files with prefix purge unlinking whole chunks (no LSM compaction).
-//! - Background flush worker with configurable `flush_batch_wait` group commit.
-//! - Non-blocking `IOFlushed` completion callback and `FlushObserver` telemetry hook.
-
 use std::any::type_name;
 use std::cmp::Ordering;
 use std::fmt::{self, Debug};
@@ -27,7 +20,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{RwLock, oneshot};
 
-/// Hook invoked on the WAL flush worker thread right when an append finishes flushing.
 #[derive(Clone)]
 pub struct FlushObserver {
     observe: Arc<dyn Fn(u64, u64) + Send + Sync>,
@@ -107,7 +99,6 @@ impl<C: RaftTypeConfig> Decode for MsgPackVote<C> {
 
 fn encode_msgpack<T: Serialize, W: io::Write>(value: &T, mut w: W) -> Result<usize, io::Error> {
     let mut offset_writer = OffsetWriter::new(&mut w);
-    // Compact positional MessagePack (no field-name strings) for smaller WAL frames and faster encode.
     rmp_serde::encode::write(&mut offset_writer, value).map_err(|e| {
         let (kind, reason) = match e {
             rmp_serde::encode::Error::InvalidValueWrite(write_err) => {
