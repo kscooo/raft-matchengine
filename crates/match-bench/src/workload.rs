@@ -6,8 +6,6 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use match_core::{MatchCommand, OrderId, Price, Side, TimeInForce};
-use match_gateway::{NewOrder, OrderKind, OrderShard};
-use match_raft::CommandBatcher;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -47,52 +45,6 @@ impl ContractWorkload {
             resting_asks: VecDeque::with_capacity(target_depth_per_side + 64),
             user_count: user_count.max(1),
         }
-    }
-
-    pub async fn submit(
-        &mut self,
-        cmd: MatchCommand,
-        batcher: &CommandBatcher,
-        shard: Option<&OrderShard>,
-    ) -> anyhow::Result<match_core::RaftResponse> {
-        let (
-            Some(shard),
-            MatchCommand::PlaceLimit {
-                order_id,
-                user_id,
-                price,
-                qty,
-                side,
-                tif,
-                ..
-            },
-        ) = (shard, cmd)
-        else {
-            return Ok(batcher.submit(cmd).await?);
-        };
-        let request = NewOrder {
-            user_id,
-            client_order_id: Some(order_id.to_string()),
-            side,
-            qty,
-            kind: OrderKind::Limit { price, tif },
-        };
-        let receipt = shard.place(batcher, request).await;
-        if tif == TimeInForce::Gtc {
-            let queue = match side {
-                Side::Bid => &mut self.resting_bids,
-                Side::Ask => &mut self.resting_asks,
-            };
-            match &receipt {
-                Ok(r) if r.response.rejection.is_none() => {
-                    queue.back_mut().expect("queued GTC").0 = r.order_id;
-                }
-                _ => {
-                    queue.pop_back();
-                }
-            }
-        }
-        Ok(receipt?.response)
     }
 
     pub fn next_command(&mut self) -> MatchCommand {

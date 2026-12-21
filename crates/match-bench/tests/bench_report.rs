@@ -138,36 +138,12 @@ async fn dedicated_and_shared_groups_receive_the_requested_command_rates() {
 }
 
 #[tokio::test]
-async fn gateway_benchmark_cancels_real_sharded_ids_and_counts_durable_replies() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.json");
+async fn five_node_demo_rejects_replayed_market_order_and_converges() {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         Command::new(env!("CARGO_BIN_EXE_match-bench"))
             .kill_on_drop(true)
-            .args([
-                "bench",
-                "--storage",
-                "wal",
-                "--transport",
-                "tcp",
-                "--contracts",
-                "4",
-                "--contracts-per-group",
-                "4",
-                "--concurrency",
-                "16",
-                "--gateway-shards",
-                "4",
-                "--duration-secs",
-                "1",
-                "--depth",
-                "1",
-                "--cross-pct",
-                "0",
-                "--out",
-            ])
-            .arg(&path)
+            .arg("demo")
             .output(),
     )
     .await
@@ -178,10 +154,8 @@ async fn gateway_benchmark_cancels_real_sharded_ids_and_counts_durable_replies()
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let r = BenchSummary::load_json(path).unwrap();
-    assert_eq!((r.gateway_shards, r.groups, r.contracts), (4, 1, 4));
-    assert_eq!((r.business_rejections, r.submission_errors), (0, 0));
-    assert!(r.place_ok_ns.count > 0 && r.total_commands > r.place_ok_ns.count);
-    assert_eq!(r.submit_ok_ns.count, r.total_commands);
-    assert!(r.wal_flush.unwrap().sync_count > 0);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("DuplicateOrderId"));
+    assert_eq!(stdout.matches("pending=0 active_orders=2").count(), 5);
+    assert!(stdout.contains("Downstream contiguous seqs=1..=11"));
 }

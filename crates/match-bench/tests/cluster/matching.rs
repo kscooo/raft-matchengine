@@ -436,3 +436,63 @@ async fn retries_after_fill_cancel_or_reject_are_exact_and_expire_by_replicated_
     v.shutdown().await;
     l.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancel_and_fill_race_conserves_quantity_in_both_orders_and_on_partial_fill() {
+    let (voter, learner, sink) = matching_pair(Default::default()).await;
+    let g = voter.group(1).unwrap();
+    let route = g.batcher(1).unwrap();
+    for (i, (cancel_first, qty, expected_filled)) in [(true, 10, 0), (false, 10, 10), (false, 4, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let order_id = 100 + i as u64;
+        let maker = limit(order_id, Side::Ask, 100, 10, TimeInForce::Gtc);
+        assert_eq!(route.submit(maker).await.unwrap().rejection, None);
+        let cancel = MatchCommand::CancelOrder {
+            order_id,
+            user_id: order_id,
+        };
+        let take = limit(200 + i as u64, Side::Bid, 100, qty, TimeInForce::Ioc);
+        let (cancel, trade) = if cancel_first {
+            tokio::join!(biased; route.submit(cancel), route.submit(take))
+        } else {
+            let (trade, cancel) = tokio::join!(biased; route.submit(take), route.submit(cancel));
+            (cancel, trade)
+        };
+        let (cancel, trade) = (cancel.unwrap(), trade.unwrap());
+        assert_eq!(
+            cancel.rejection,
+            (expected_filled == 10).then_some(RejectReason::OrderNotFound)
+        );
+        assert_eq!(trade.trades_executed, u32::from(expected_filled > 0));
+        let end = cancel.applied_log_index.max(trade.applied_log_index);
+        wait_until!(g.state_machine.confirmed_watermark().await == end);
+        let (mut filled, mut canceled) = (0, 0);
+        for e in sink.snapshot_events() {
+            match e {
+                MatchEvent::TradeExecuted {
+                    maker_order_id,
+                    qty,
+                    ..
+                } if maker_order_id == order_id => filled += qty,
+                MatchEvent::OrderCanceled {
+                    order_id: id,
+                    canceled_qty,
+                    ..
+                } if id == order_id => canceled += canceled_qty,
+                _ => {}
+            }
+        }
+        assert_eq!((filled, canceled), (expected_filled, 10 - expected_filled));
+        assert_eq!(g.state_machine.active_orders().await, 0);
+        let replica = &learner.group(1).unwrap().state_machine;
+        wait_until!(replica.confirmed_watermark().await == end);
+        assert_eq!(
+            replica.state_hash().await,
+            g.state_machine.state_hash().await
+        );
+    }
+    voter.shutdown().await;
+    learner.shutdown().await;
+}

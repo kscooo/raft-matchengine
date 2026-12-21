@@ -15,7 +15,6 @@ anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
 match-core.workspace = true
-match-gateway.workspace = true
 match-raft.workspace = true
 match-telemetry.workspace = true
 mimalloc = { workspace = true, optional = true }

@@ -11,7 +11,6 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
   - Supports `GTC`, `IOC`, `FOK`, `PostOnly` limit orders, market orders with deterministic basis-point slippage guards (`slippage_bps`), and `CancelOrder`.
   - Canonical snapshots and deterministic SHA-256 state hashing across replicas.
   - The `allocations` benchmark reports heap allocations and pool growth after warm-up.
-- **Order entry (`match-gateway`)** uses shard-prefixed 64-bit order IDs and a persistent client ID registry. The matcher keeps no positions or client ID mappings.
 - **Multi-Raft Consensus & Role Separation (`match-raft`)**:
   - One or more contracts per Raft group. The TCP transport matches out-of-order replies by request and group, with dedicated heartbeat and snapshot connections. The in-memory router supports fault injection.
   - Per-contract tick and quantity rules, exact recent-order deduplication with a 64-bit Roaring bitmap, and `u128` aggregate depth. Market orders execute as protected IOC orders.
@@ -29,9 +28,9 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 
 `GroupOptions::default_for(contract_id, role, storage)` assigns one contract to a group with the same ID. Use `GroupOptions::for_contracts(group_id, role, storage, rules)` to place several contracts in one group. All replicas of a group must agree on the mapping and rules. Create groups with `add_contract_group` and initialize each group once with `bootstrap_group`. A voter needs an explicit downstream sink. The benchmark opts into `NoopDownstream`.
 
-Submit with `node.submit(contract_id, command)`. Inspect `response.rejection` for the individual business outcome. The group owns one log, one ordered Relay, one watermark and one snapshot. Each contract owns its book, sequence and recent order IDs. Reuse the original order ID and trusted timestamp on retries. The deduplication window covers the current minute plus ten preceding minutes of replicated order time. The upstream gateway owns long-lived client idempotency.
+Submit with `node.submit(contract_id, command)`. Inspect `response.rejection` for the individual business outcome. The group owns one log, one ordered Relay, one watermark and one snapshot. Each contract owns its book, sequence and recent order IDs. Reuse the original order ID and trusted timestamp on retries. The deduplication window covers the current minute plus ten preceding minutes of replicated order time.
 
-All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. Retry uncertain calls with the original ID and timestamp. The ingress rejects new orders more than five seconds ahead of the server's Unix clock. Direct callers must supply unique IDs. The external account service enforces position limits and reduce-only constraints before forwarding executable quantities. It must reconcile fills and cancel acknowledgements before releasing reservations.
+All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. Retry uncertain calls with the original ID and timestamp. The ingress rejects new orders more than five seconds ahead of the server's Unix clock.
 
 Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. An MQ outage for any contract blocks subsequent deliveries in that group.
 
@@ -39,31 +38,28 @@ Use `node.group_for(contract_id)` for business routing and `node.group(group_id)
 
 ## Order entry and retries
 
-Open one `Gateway` on a persistent local database and share it across shards. Pass a batcher for the intended contract on its current Leader. The gateway generates the internal ID and order timestamp. The demo creates a disposable database for each run.
+The external order management system assigns a unique `u64` order ID per contract, supplies a trusted Unix timestamp in nanoseconds and maps client retries to the same command. It enforces `reduce_only` against positions and reconciles fills and cancellations. The matcher accepts internal orders and cancels. It stores no positions or client ID mappings. Both `client_order_id` and `reduce_only` are rejected as unknown fields on an internal order.
 
 ```rust
-use match_core::{Side, TimeInForce};
-use match_gateway::{Gateway, NewOrder, OrderKind};
+use match_core::{MatchCommand, RejectReason, Side, TimeInForce};
 
-let gateway = Gateway::open("orders.sqlite")?;
-let route = leader.group_for(7).unwrap().batcher(7).unwrap();
-let order = NewOrder {
-    user_id: 42,
-    client_order_id: Some("019445ec-203b-7091-b74c-f76e19a306b4".into()),
+let order = MatchCommand::PlaceLimit {
+    order_id,
+    user_id,
     side: Side::Ask,
+    price: 100,
     qty: 10,
-    kind: OrderKind::Limit { price: 100, tif: TimeInForce::Gtc },
+    tif: TimeInForce::Gtc,
+    timestamp_ns,
 };
-let receipt = gateway.shard(1).place(route, order.clone()).await?;
-let retry = gateway.shard(2).place(route, order).await?;
-assert_eq!(receipt, retry);
+let first = leader.submit(contract_id, order).await?;
+assert_eq!(first.rejection, None);
+let retry = leader.submit(contract_id, order).await?;
+assert_eq!(retry.rejection, Some(RejectReason::DuplicateOrderId));
+assert_eq!(retry.trades_executed, 0);
 ```
 
-The high 16 bits identify the issuing shard. Each shard reserves blocks of up to 4,096 low 48-bit counters. Restart skips unused IDs. SQLite commits the original request, ID and timestamp before submission and persists the individual reply before returning it. A key is unique across shards for the same contract and account. The gateway retains it after termination or business rejection. A different payload returns `Conflict`. Without a client ID, each call gets a new internal ID.
-
-Use `gateway.lookup(contract_id, user_id, client_order_id)` to check a pending request. Retry an uncertain submission on the current Leader using the original key and payload. If the matcher has already seen the order or its window has elapsed and the receipt is missing, reconcile `OutcomeUnknown` against downstream events. Never invent a new ID to resolve an uncertain execution.
-
-Keep the SQLite database on one host. Back it up independently of Raft snapshots. Do not reset or clone it across active writers. The example has no automatic pruning or reconciliation. See [failure handling and deployment limits](./DESIGN.md#36-去重范围).
+A duplicate rejection does not tell the caller how the first order executed. Reconcile an uncertain result against the original order and downstream events. Preserve the original timestamp on retry, including after a leadership change. See [deduplication and recovery](./DESIGN.md#36-去重范围).
 
 ## Snapshot deployment
 
@@ -80,7 +76,7 @@ If S3 or the Learner goes offline, matching and delivery continue while a quorum
 
 ## Quick Start
 
-Requires Rust `1.88+` (Edition 2024) and a C compiler for bundled SQLite.
+Requires Rust `1.88+` (Edition 2024).
 
 ### 1. Run the E2E tests
 
@@ -108,7 +104,7 @@ MATCH_E2E_MOTO_PORT=5000 cargo test --locked -p match-bench --test '*'
 
 ### 2. Run the 5-Node Cluster Demo
 
-The demo starts three voters, one Snapshot Learner and one Market Data Learner on segmented WAL. It places orders, retries a market order through another shard and checks the original receipt, matching state hashes and contiguous downstream sequences.
+The demo starts three voters, one Snapshot Learner and one Market Data Learner on segmented WAL. It submits internal commands and retries a filled market order with the same ID and timestamp. It checks that the retry is rejected without another fill, all five state hashes agree and the downstream event sequence has no gaps.
 
 ```bash
 cargo run --release -p match-bench -- demo
@@ -130,13 +126,13 @@ Each worker times successful calls from just before submission through the indiv
 
 `--contracts 4` creates four independent groups by default. Add `--contracts-per-group 2` to put them in two groups or `--contracts-per-group 4` to share a single group. Total concurrency is split across contracts. The report counts successful commands, business rejections by reason, submission failures and executed trades separately. Throughput excludes rejected commands and measures Leader application before MQ acknowledgement. Older reports included rejections and cannot be directly compared.
 
-Use `--gateway-shards 16` for a closed-loop run with 16 logical issuing shards sharing one SQLite WAL. Each placement uses a distinct client ID and its timing includes both database commits. Cancels use the returned internal IDs directly. The default is direct submission. The Raft WAL sync counters exclude SQLite. The gateway option cannot be combined with paced `--rates`.
+To exercise group batching, submit to four contracts in the same group. The workload generates synthetic IDs for this disposable benchmark only.
 
 ```bash
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
   --storage wal --transport tcp --contracts 4 --contracts-per-group 4 \
-  --gateway-shards 16 --concurrency 256 --batch-size 128 --depth 8 \
-  --duration-secs 5 --out bench_results/gateway.json
+  --concurrency 256 --batch-size 128 --depth 8 --duration-secs 5 \
+  --out bench_results/shared.json
 ```
 
 To measure three dedicated and four shared contracts with fixed arrival rates, use the following command. The report includes per-group batch sizes, first replication request delay and actual WAL sync counts, plus per-contract reply percentiles. Check `load_shed` before comparing paced runs.
@@ -174,7 +170,6 @@ cargo bench -p match-core
 | Crate | Purpose |
 |---|---|
 | `crates/match-telemetry` | Monotonic clock, `HdrHistogram` phase metrics, pre-allocated `WriteTrace`, `getrusage`, waterfall & A/B diff reporting |
-| `crates/match-gateway` | Sharded order IDs, persistent client idempotency and receipt lookup |
 | `crates/match-core` | Pure synchronous, deterministic order book (`BTreeMap` + 64B `OrderPool` + `FxHashMap`), snapshots, SHA-256 state hash |
 | `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `TcpRouter` |
 | `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`) |

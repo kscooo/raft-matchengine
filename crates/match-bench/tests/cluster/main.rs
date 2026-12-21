@@ -29,7 +29,6 @@ macro_rules! wait_until {
 }
 
 mod election;
-mod gateway;
 mod groups;
 mod matching;
 mod partial_commit;

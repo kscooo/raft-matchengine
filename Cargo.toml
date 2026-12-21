@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/match-telemetry",
     "crates/match-core",
-    "crates/match-gateway",
     "crates/match-raft",
     "crates/match-bench",
 ]
@@ -45,7 +44,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 match-telemetry = { path = "crates/match-telemetry" }
-match-gateway = { path = "crates/match-gateway" }
 match-core = { path = "crates/match-core" }
 match-raft = { path = "crates/match-raft" }
 

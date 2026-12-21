@@ -626,3 +626,93 @@ async fn shared_queue_backpressure_and_unsupported_order_fields_cannot_create_ex
     );
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_market_retries_fill_once_per_contract_and_stay_deduplicated_after_wal_restart()
+{
+    let router = InMemoryRouter::new(Telemetry::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = wal(&dir, NodeRole::Voter);
+    opts.contracts = contracts();
+    let mq = MemoryDownstream::new();
+    let mut voter = node(1, &router);
+    voter
+        .add_contract_group(opts.clone(), Some(mq.clone()), None)
+        .await
+        .unwrap();
+    bootstrap(&voter).await;
+
+    let offer = limit(1, Side::Ask, 100, 20, TimeInForce::Gtc);
+    for contract in [7, 8] {
+        assert_eq!(voter.submit(contract, offer).await.unwrap().rejection, None);
+    }
+    let buy = MatchCommand::PlaceMarket {
+        order_id: u64::MAX,
+        user_id: 2,
+        side: Side::Bid,
+        qty: 10,
+        slippage_bps: 0,
+        price_limit: Some(100),
+        timestamp_ns: 2,
+    };
+    let replies = futures::future::try_join_all((0..32).map(|_| voter.submit(7, buy)))
+        .await
+        .unwrap();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| r.rejection.is_none() && r.trades_executed == 1)
+            .count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(
+                |r| r.rejection == Some(RejectReason::DuplicateOrderId) && r.trades_executed == 0
+            )
+            .count(),
+        31
+    );
+    let other = voter.submit(8, buy).await.unwrap();
+    assert_eq!((other.rejection, other.trades_executed), (None, 1));
+    let sm = &voter.group(1).unwrap().state_machine;
+    wait_until!(sm.confirmed_watermark().await == other.applied_log_index);
+    let hash = sm.state_hash().await;
+    voter.shutdown().await;
+
+    let mut restarted = node(1, &router);
+    let g = restarted
+        .add_contract_group(opts, Some(mq.clone()), None)
+        .await
+        .unwrap();
+    wait_until_this_node_is_leader(&g.raft, WAIT).await.unwrap();
+    assert_eq!(g.state_machine.state_hash().await, hash);
+    for contract in [7, 8] {
+        let retry = g.submit_for(contract, buy).await.unwrap();
+        assert_eq!(
+            (retry.rejection, retry.trades_executed),
+            (Some(RejectReason::DuplicateOrderId), 0)
+        );
+        wait_until!(g.state_machine.confirmed_watermark().await == retry.applied_log_index);
+        assert_eq!(
+            g.state_machine.depth_for(contract, 1).await.unwrap().1,
+            [(100, 10)]
+        );
+        let trades: Vec<_> = mq
+            .snapshot_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MatchEvent::TradeExecuted {
+                    contract_id,
+                    taker_order_id,
+                    qty,
+                    ..
+                } if contract_id == contract => Some((taker_order_id, qty)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trades, [(u64::MAX, 10)]);
+    }
+    restarted.shutdown().await;
+}

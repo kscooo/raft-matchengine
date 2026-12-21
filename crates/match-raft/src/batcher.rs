@@ -260,10 +260,6 @@ impl CommandBatcher {
         (handles, tokio::spawn(writer.run(rx)))
     }
 
-    pub fn contract_id(&self) -> ContractId {
-        self.contract_id
-    }
-
     pub async fn submit(&self, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
         let enqueued_ns = monotonic_ns();
         if let MatchCommand::PlaceLimit { timestamp_ns, .. }

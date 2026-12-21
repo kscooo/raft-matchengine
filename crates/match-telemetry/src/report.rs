@@ -35,8 +35,6 @@ pub struct BenchSummary {
     #[serde(default)]
     pub concurrency: usize,
     #[serde(default)]
-    pub gateway_shards: u16,
-    #[serde(default)]
     pub submit_ok_ns: HistStats,
     #[serde(default)]
     pub place_ok_ns: HistStats,
@@ -88,13 +86,13 @@ impl BenchSummary {
             "\n==================== Raft MatchEngine Benchmark Report ====================\n",
         );
         out.push_str(&format!(
-            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Contracts: {} | Groups: {} | Workers: {} | Gateway shards: {}\n",
+            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Contracts: {} | Groups: {} | Workers: {}\n",
             self.tag,
             self.allocator,
             self.storage_mode,
             self.transport_mode,
             self.contracts,
-            self.groups, self.concurrency, self.gateway_shards
+            self.groups, self.concurrency
         ));
         out.push_str(&format!(
             "Duration: {:.2}s | Accepted: {} | Rejected: {} | Errors: {} | Throughput: {:.0} ops/s | Trades: {} | Busy: {}\n",
