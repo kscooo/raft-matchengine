@@ -34,6 +34,7 @@ mod matching;
 mod partial_commit;
 mod process;
 mod relay;
+mod retries;
 mod s3;
 mod snapshot;
 

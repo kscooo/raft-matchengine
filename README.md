@@ -31,7 +31,7 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 
 Submit with `node.submit(contract_id, command)`. Inspect `response.rejection` for the individual business outcome. The group owns one log, one ordered Relay, one watermark and one snapshot. Each contract owns its book, sequence and recent order IDs. Reuse the original order ID and trusted timestamp on retries. The deduplication window covers the current minute plus ten preceding minutes of replicated order time.
 
-All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. Retry uncertain calls with the original ID and timestamp. The ingress rejects new orders more than five seconds ahead of the server's Unix clock.
+All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. The receiving node rejects limit and market orders more than five seconds ahead of its Unix clock with `FutureTimestamp` before enqueueing them. This limit is fixed. Replaying committed entries never checks the wall clock.
 
 Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. An MQ outage for any contract blocks subsequent deliveries in that group.
 
@@ -60,7 +60,7 @@ assert_eq!(retry.rejection, Some(RejectReason::DuplicateOrderId));
 assert_eq!(retry.trades_executed, 0);
 ```
 
-A duplicate rejection does not tell the caller how the first order executed. Reconcile an uncertain result against the original order and downstream events. Preserve the original timestamp on retry, including after a leadership change. See [deduplication and recovery](./DESIGN.md#36-去重范围).
+When the outcome is uncertain, the caller must reconcile the complete event stream for the contract. A stale retry can leave a live order on the book. An unfilled IOC can emit only a cancellation. Retry the original command unchanged only if the caller still authorizes a first execution. Never refresh the timestamp or assign a new ID automatically. See [deduplication and recovery](./DESIGN.md#36-去重范围).
 
 ## Snapshot deployment
 

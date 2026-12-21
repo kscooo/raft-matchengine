@@ -2,7 +2,7 @@ use super::*;
 use match_core::{ContractRules, RejectReason};
 use match_raft::{BatcherError, TcpRouter, spawn_tcp_server};
 
-fn contracts() -> BTreeMap<u32, ContractRules> {
+pub(super) fn contracts() -> BTreeMap<u32, ContractRules> {
     BTreeMap::from([
         (7, ContractRules::default()),
         (
