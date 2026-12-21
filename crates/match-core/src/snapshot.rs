@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-use crate::book::OrderBook;
+use crate::book::{OpenOrders, OrderBook};
 use crate::types::{
     ContractId, ContractRules, INVALID_SLOT, OrderId, Price, Qty, SeqId, Side, TimeInForce, UserId,
 };
@@ -37,6 +37,7 @@ impl OrderBookSnapshot {
             return false;
         }
         let mut ids = FxHashSet::default();
+        let mut open_orders = OpenOrders::default();
         let mut best_bid = None;
         let mut best_ask = None;
         for o in &self.orders {
@@ -49,6 +50,7 @@ impl OrderBookSnapshot {
                 || o.remaining > o.original_qty
                 || !o.remaining.is_multiple_of(self.rules.qty_step)
                 || !ids.insert(o.order_id)
+                || !open_orders.try_add(o.user_id, self.rules.max_open_orders_per_user)
             {
                 return false;
             }
@@ -108,6 +110,14 @@ impl OrderBook {
     }
 
     pub fn from_snapshot(snap: &OrderBookSnapshot, min_pool_capacity: usize) -> Self {
+        Self::try_from_snapshot(snap, min_pool_capacity)
+            .expect("valid snapshot rules and order counts")
+    }
+
+    pub fn try_from_snapshot(snap: &OrderBookSnapshot, min_pool_capacity: usize) -> Option<Self> {
+        if !snap.rules.valid() {
+            return None;
+        }
         let cap = min_pool_capacity
             .max(snap.orders.len().saturating_mul(2))
             .max(64);
@@ -124,9 +134,9 @@ impl OrderBook {
                 o.original_qty,
                 o.tif,
                 o.timestamp_ns,
-            );
+            )?;
         }
-        book
+        Some(book)
     }
 
     pub fn state_hash(&self) -> [u8; 32] {
@@ -141,6 +151,9 @@ impl OrderBook {
         hasher.update(self.rules.max_market_qty.to_le_bytes());
         hasher.update(self.rules.min_notional.to_le_bytes());
         hasher.update(self.rules.max_slippage_bps.to_le_bytes());
+        hasher.update([self.rules.stp_mode as u8]);
+        hasher.update(self.rules.max_fok_makers.to_le_bytes());
+        hasher.update(self.rules.max_open_orders_per_user.to_le_bytes());
         hasher.update((self.recent.len() as u64).to_le_bytes());
         for (minute, ids) in &self.recent {
             hasher.update(minute.to_le_bytes());

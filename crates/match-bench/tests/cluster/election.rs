@@ -63,7 +63,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     let confirmed_hash = leader.state_machine.state_hash().await;
     let old_sink = &sinks[old as usize - 1];
     old_sink.blocked.store(true, Ordering::SeqCst);
-    let cross = order(6, Side::Bid);
+    let cross = by_user(1, order(6, Side::Bid));
     cmds.push(cross);
     let trade = submit(leader, cross).await;
     wait_until!(old_sink.attempts.lock().ends_with(&[trade, trade]));
@@ -154,6 +154,23 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     assert_eq!(*sinks[target as usize - 1].attempts.lock(), [trade]);
     assert_eq!(lagging.state_machine.state_hash().await, live_hash);
     assert_eq!(downstream.snapshot_events(), expected(&cmds));
+    assert!(matches!(
+        downstream.snapshot_events().as_slice(),
+        [
+            ..,
+            MatchEvent::OrderCanceled {
+                order_id: 1,
+                reason: match_core::CancelReason::SelfTradePrevention,
+                ..
+            },
+            MatchEvent::TradeExecuted {
+                maker_order_id: 2,
+                taker_order_id: 6,
+                ..
+            },
+            MatchEvent::BookLevelDelta { total_qty: 3, .. }
+        ]
+    ));
     let next = order(7, Side::Bid);
     cmds.push(next);
     let last = submit(lagging, next).await;

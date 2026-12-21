@@ -93,7 +93,7 @@ async fn replicated_orders_preserve_price_time_priority_and_execution_limits() {
     learner.shutdown().await;
 }
 
-fn market(
+pub(super) fn market(
     id: u64,
     side: Side,
     qty: u64,
@@ -111,7 +111,7 @@ fn market(
     }
 }
 
-async fn matching_pair(
+pub(super) async fn matching_pair(
     rules: match_core::ContractRules,
 ) -> (TestNode, TestNode, Arc<MemoryDownstream>) {
     let router = InMemoryRouter::new(Telemetry::new());
@@ -248,6 +248,7 @@ async fn contract_filters_reject_before_matching_and_report_the_exact_command_in
         max_market_qty: 8,
         min_notional: 400,
         max_slippage_bps: 500,
+        ..Default::default()
     };
     let (v, l, mq) = matching_pair(rules).await;
     let g = v.group(1).unwrap();
@@ -360,7 +361,7 @@ async fn retries_after_fill_cancel_or_reject_are_exact_and_expire_by_replicated_
     let g = v.group(1).unwrap();
     let buy = |id, minute| MatchCommand::PlaceLimit {
         order_id: id,
-        user_id: 1,
+        user_id: 99,
         side: Side::Bid,
         price: 100,
         qty: 10,

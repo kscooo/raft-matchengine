@@ -30,13 +30,25 @@ macro_rules! wait_until {
 
 mod election;
 mod groups;
+mod maker_limit;
 mod matching;
+mod open_orders;
 mod partial_commit;
 mod process;
 mod relay;
 mod retries;
 mod s3;
 mod snapshot;
+mod stp;
+
+fn by_user(user: u64, mut cmd: MatchCommand) -> MatchCommand {
+    match &mut cmd {
+        MatchCommand::PlaceLimit { user_id, .. }
+        | MatchCommand::PlaceMarket { user_id, .. }
+        | MatchCommand::CancelOrder { user_id, .. } => *user_id = user,
+    }
+    cmd
+}
 
 fn order(id: u64, side: Side) -> MatchCommand {
     limit(id, side, 100, 1, TimeInForce::Gtc)

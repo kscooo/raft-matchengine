@@ -40,6 +40,8 @@ let depth = node.group_for(7).unwrap().state_machine.depth_for(7, 10).await;
 
 组配置摘要覆盖格式版本、组 ID 和按合约 ID 排序的交易规则。所有业务批次和快照都携带摘要，副本遇到不匹配时停止恢复或执行。当前按静态配置建组，在线迁组和规则热更新另需带切换位置的迁移方案。
 
+凡是可能让同一组指令产生不同回报、序号或订单簿状态的改动，都必须提升 `GROUP_CONFIG_VERSION`。版本 5 的 `ContractRules` 包含自成交策略 `stp_mode`、FOK 预检上限 `max_fok_makers` 和单用户挂单上限 `max_open_orders_per_user`。三者都写入快照、组配置摘要和订单簿状态哈希。`MatchCommand` 布局和 S3 清单版本保持不变。打开 WAL 前会校验 `group.meta`，旧版本的目录、批次和快照均不能直接复用。保留原始数据，按下文的升级要求离线迁移和核对。不得通过修改目录标记来强行重放。
+
 #### 组内攒批与部分提交
 
 热门合约可以独占组，低频合约可以共用组。每个组按自己的 `BatcherConfig` 限制队列容量、每批指令总数和额外等待时间，默认分别为 8192、128 和 0。合约句柄把合约 ID、指令和独立回包通道一起送入同一队列。队列满时仅当前请求返回 `Busy`。等待时间为 0 时直接取现有积压。上一轮写入还在进行时，新指令仍会排队。
@@ -305,6 +307,9 @@ cargo test --locked -p match-bench --test '*'
 |---|---|
 | `bench_report.rs` | 从 CLI 运行 TCP 和 WAL，检查逐笔采样、每组批量与同步计数、复制追踪、独立组和共享组的定速输入。开启和关闭追踪时都核对全局及每组的 `commit_to_apply_ns` 样本。五节点 Demo 直接重发已成交市价单，验证重复拒绝与下游序号。 |
 | `cluster/matching.rs` | 核对价时优先、撤单归属、PostOnly、FOK、受保护 IOC、买卖取整、低价档、步长、名义额、批内逐条拒绝原因、超大深度重复和过期订单，以及先撤、先成交、部分成交再撤的数量守恒。 |
+| `cluster/stp.rs` | 核对两侧 FOK 排除自身挂单、PostOnly 拒单、连续撤挂单、保护价、撤单原因、WAL 重放和重试。 |
+| `cluster/maker_limit.rs` | 核对 FOK 预检上限、同档和跨档、临界成交、普通吃单超过 FOK 上限、配置冲突与 WAL 重放。 |
+| `cluster/open_orders.rs` | 覆盖跨合约隔离、双侧合计、部分成交、撤单和 STP 释放名额、满额吃单、快照恢复及后续 WAL 重放。 |
 | `cluster/partial_commit.rs` | 三个 WAL 投票节点收同一轮两条业务日志。仅复制第一条到一个副本，丢弃应答并隔离旧主。选出新主后重试同号订单，第一条重复拒绝，第二条仅成交一次，旧主重新加入后核对全部订单簿。 |
 | `cluster/groups.rs` | 同一市价单并发重发 32 次只成交一次，另一个合约能独立使用相同的 64 位订单号。WAL 重启后，两份订单簿都能识别重发。还覆盖交错合约、调用取消、共享队列背压、超前时间戳和未知字段拒绝。两个合约使用相同订单号和事件序号，阻塞组内队头，断开 S3 和 Learner，由落后节点安装快照并切主。检查已确认及待确认的重试均不重复成交。旧主三批共六条业务日志采样六次，新主重放两条待确认输入时不增加计数，后续六条新日志各计一次。还覆盖缺少下游、冲突路由、配置不一致、两种 Learner 的初始化与提升限制、无标记目录与错误配置重启。 |
 | `cluster/retries.rs` | 检查入队前固定 5 秒的上限，以及中断两小时后同一合约的去重窗口。覆盖过期重试后原挂单仍可成交、零成交 IOC 只有撤销回报、乱序补单跨过分钟边界和同组不同合约互不影响。通过底层 Raft 写入一笔历史订单，验证 WAL 重启后入队检查拒绝原样重试，原挂单仍保留。 |
@@ -314,10 +319,12 @@ cargo test --locked -p match-bench --test '*'
 | `cluster/snapshot.rs` | 先保存有效快照，再通过底层 Raft 接口注入指向控制日志的错误水位。验证 Learner 拒绝生成、原文件与 S3 发布数不变、双方清理边界不变。继续下单，重启投票节点，从上个快照和 WAL 恢复相同哈希，Learner 恢复后才继续清理。另测清单缺失验证标记时不复用。 |
 | `cluster/snapshot.rs` | S3 不可用期间继续撮合和确认。恢复后先返回损坏数据，直到验证成功才允许清理日志。正文已上传、清单更新失败时，重启 Learner 后无需新订单即可重新发布。 |
 | `cluster/snapshot.rs` | 两个 Learner 竞争更新清单，旧请求迟到时应被拒绝。清理日志后分别测试 S3 离线时的本地重启，以及本地快照丢失后从 v2 清单及其字段别名恢复，检查未确认成交与 WAL 尾部事件。 |
-| `cluster/election.rs` | Leader 与 Follower 从 S3 获取相同字节。落后节点通过 Raft 安装转发的快照。分别在 S3 可用和中断时连续切主两次，验证所有副本的哈希和完整回报。 |
+| `cluster/election.rs` | Leader 与 Follower 从 S3 获取相同字节。落后节点通过 Raft 安装转发的快照。分别在 S3 可用和中断时连续切主两次，核对未确认批次中的自成交撤单、后续成交、各副本的哈希和完整回报。 |
 | `learner_snapshot.rs`、`failover_watermark.rs`、`multi_contract.rs` | 验证行情节点隔离、增加落后 Learner、切主时的回报连续性，以及四个合约的 TCP 复制和回报中的合约 ID。 |
 
-**本轮验证**　51 个 E2E 在 Debug 和 Release 下全部通过，包括 39 个集群用例、6 个 RPC 用例、3 个独立集成用例和 3 个 CLI 用例。默认使用内置 S3 模拟服务。另在 Moto 5.2.7 环境运行全部 39 个集群用例和五节点 Demo，需要注入错误的用例仍使用内置服务。`cluster/retries.rs` 的 6 个用例在 Release 下额外重复 8 轮，全部通过。五节点 Demo 提交三笔限价单和一笔市价单，市价单成交两笔后原样重发。各副本订单簿哈希一致，下游事件序号从 1 连续到 11，第 11 条为重复下单的拒绝事件。
+**本轮验证**　65 个 E2E 在 Debug 和 Release 下全部通过，包括 53 个集群用例、6 个 RPC 用例、3 个独立集成用例和 3 个 CLI 用例。本轮使用内置 S3 模拟服务。
+
+**历史验证**　加入自成交防护前，在 Moto 5.2.7 环境运行了当时全部 39 个集群用例和五节点 Demo，需要注入错误的用例仍使用内置服务。`cluster/retries.rs` 的 6 个用例在 Release 下额外重复 8 轮，全部通过。五节点 Demo 提交三笔限价单和一笔市价单，市价单成交两笔后原样重发。各副本订单簿哈希一致，下游事件序号从 1 连续到 11，第 11 条为重复下单的拒绝事件。
 
 **验收边界**　E2E 覆盖模拟下游、回环 TCP、进程重启和可注入异常的 S3 兼容接口。真实 MQ 的持久确认语义、跨主机网络与磁盘故障、真实存储权限、长时间积压恢复、旧数据迁移、容量及尾延迟目标仍需在部署环境验证。
 
@@ -377,6 +384,7 @@ pub struct OrderBook {
     pub bids: BTreeMap<Price, PriceLevel>,
     pub pool: OrderPool,
     pub order_index: FxHashMap<OrderId, SlotIdx>,
+    open_orders: OpenOrders,
     pub best_bid: Option<Price>,
     pub best_ask: Option<Price>,
     pub next_seq: SeqId,
@@ -467,6 +475,23 @@ pub enum MatchCommand {
 使用 [Bybit 的对手最优价与 IOC 思路](https://bybit-exchange.github.io/docs/v5/order/create-order)。保护参考价取状态机执行这笔订单前的卖一或买一。买单保护价按 `ask1 × (10000 + bps) / 10000` 向下对齐 tick，卖单按 `bid1 × (10000 - bps) / 10000` 向上对齐 tick。若指定 `price_limit`，买方取较小上限，卖方取较大下限。0 bps 只允许最优档。对侧为空时拒绝，越过保护价的剩余量立即撤销。例子中买一为 3、数量 1，买二为 2、数量 100。市价卖出 50，滑点 500 bps，最低价 2.85 向上对齐到 3，成交 1 后撤销 49。
 
 每个合约独立配置 `ContractRules`。限价和显式保护价必须为正且符合 `tick_size`。数量必须为 `qty_step` 的整数倍，满足 `min_qty` 与对应的 `max_limit_qty` 或 `max_market_qty`。最小名义额按限价或市价参考价乘下单量校验，单位为两个整数单位之积。中间运算、同档总量、深度、FOK 累计和盘口增量使用 `u128`。单笔数量仍为 `u64`。默认配置使用单位步长、最小量 1、单笔上限 `u64::MAX`、最小名义额 0 和最大滑点 9999 bps，便于边界测试。实际接入时应从合约规格配置具体阈值，参考 [Bybit 合约规格](https://bybit-exchange.github.io/docs/v5/market/instrument)。当前没有外部标记价格带。
+
+#### 自成交防护、FOK 预检和每用户挂单上限
+
+各合约固定使用 `StpMode::CancelMaker`，以同一合约内相等的 `user_id` 判定自成交。没有逐单开关，也不合并不同子账户。撮合到自己的挂单时撤销它的全部剩余量，吃单数量不变，继续按价格和同档 FIFO 撮合。吃单已满足或下一档超过价格限制时停止，不撤销尚未遇到的挂单。
+
+每个合约独立配置两个正整数上限。
+
+- `max_fok_makers` 默认 1,000，仅用于 FOK 预检。按价格和同档 FIFO 顺序检查限价范围内的前 N 笔。自己的挂单占用检查名额，可成交量按零计。第一阶段按价位合计 `total_qty`，用 `order_count` 限制跨档扫描。第二阶段从最优档逐单核对，恰好在第 N 笔全成也允许成交。若前 N 笔不足且限价内还有挂单，回报 `RejectReason::MakerLimitExceeded`。若 N 笔以内已经用尽限价内的挂单，回报 `FokInsufficientLiquidity`。拒单不撤销原挂单，照常登记订单号。
+- `max_open_orders_per_user` 默认 500，按合约和 `user_id` 合计买卖两侧所有价位的在簿订单。每个订单簿用一张 `FxHashMap<UserId, u32>` 统计持单数，实际入簿时增加。部分成交保留名额，完全成交、主动撤单和 STP 撤单立即释放，计数归零删除键。快照保存挂单，恢复时重建计数并拒绝超额数据。派生计数表不单独序列化或参与哈希。
+
+额度在尝试挂簿时检查。满额用户仍可吃单，同一条指令中 STP 释放的名额可以复用。未成交且无空位的 GTC 或 PostOnly 回报 `RejectReason::OpenOrderLimitExceeded`。已经部分成交的 GTC 保留成交，余量无法挂簿时回报 `CancelReason::OpenOrderLimitExceeded`。PostOnly 若会交叉则优先按 `PostOnlyWouldCross` 拒绝。
+
+GTC、IOC 和市价单不受 FOK 笔数上限约束。IOC 和市价单余量按 `IocRemainder` 撤销。多个用户的真实成交可产生大量回报，接入时需结合最大委托量、数量步长和批次大小评估延迟与内存。
+
+市价单的保护价只算一次。若卖一 100 是自己的挂单，卖二 101 属于其他人，0 bps 的市价买单撤掉卖一后仍不能以 101 成交。
+
+主动撤单使用 `UserRequest`。防自成交撤挂单使用 `SelfTradePrevention`，回报携带挂单的订单号、用户和实际撤销量，不计入 `trades_executed`。同一档的撤单与成交按遍历顺序产生私有回报，处理完该档后发送一次最终深度变化。公开行情中没有撤单原因或虚构成交。
 
 ### 3.6 去重范围
 

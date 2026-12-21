@@ -9,6 +9,7 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 - **Deterministic In-Memory Order Book (`match-core`)**:
   - `BTreeMap<Price, PriceLevel>` + pre-allocated 64-byte `OrderNode` contiguous `OrderPool` (index-based intrusive doubly-linked FIFO queue, zero `unsafe`) + `FxHashMap<OrderId, SlotIdx>` for $O(1)$ cancel lookups.
   - Supports `GTC`, `IOC`, `FOK`, `PostOnly` limit orders, market orders with deterministic basis-point slippage guards (`slippage_bps`), and `CancelOrder`.
+  - Prevents self-trades for matching `user_id` values with mandatory `CancelMaker` on every contract.
   - Canonical snapshots and deterministic SHA-256 state hashing across replicas.
   - The `allocations` benchmark reports heap allocations and pool growth after warm-up.
 - **Multi-Raft Consensus & Role Separation (`match-raft`)**:
@@ -36,6 +37,20 @@ All contracts in a group share one bounded queue. One `client_write_many` call c
 Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. An MQ outage for any contract blocks subsequent deliveries in that group.
 
 **Upgrade boundary.** The TCP frames, log batches, snapshots and aggregate depth format have changed. Start a fresh test cluster with a separate WAL root and S3 prefix. Existing installations require a verified offline migration before switching. Mixing versions or reusing legacy files is unsupported. The node directory holds `group.meta`, `snapshot.bin` and a separate `wal/` for log segments. Startup checks the node, role, group and rules recorded in `group.meta`. It rejects unmarked non-empty directories and missing segment directories.
+
+Group configuration version **5** covers the STP policy, the FOK preflight limit and the per-user open order limit. Older groups fail the configuration check before replay or snapshot installation. Preserve the original data and migrate offline before changing rules or versions.
+
+## Self-trade prevention and open orders
+
+`ContractRules.stp_mode` uses `StpMode::CancelMaker`. When a taker reaches its own order, the matcher cancels the maker's entire remaining quantity. It continues with the next order in price and FIFO order with the taker's quantity unchanged. The comparison uses the exact `user_id` on the contract. There is no per-order override or grouping across different user IDs.
+
+`ContractRules.max_fok_makers` defaults to 1,000. FOK preflight checks the first N eligible makers in price and FIFO order. Own orders count against N and contribute no liquidity. A fill on maker N succeeds. If more eligible orders exist but the first N cannot fill the order, the rejection is `MakerLimitExceeded`. Exhausting the available orders within N gives `FokInsufficientLiquidity`. Rejection leaves all resting orders intact.
+
+GTC, IOC and market orders can match beyond N, including STP cancellations. Market orders keep the original price guard. IOC and market remainders expire with `IocRemainder`. A crossing PostOnly rejects before touching any maker. User cancellations carry `UserRequest` and STP cancellations carry `SelfTradePrevention`.
+
+`ContractRules.max_open_orders_per_user` defaults to 500 resting orders per user per contract, counting both sides together. Both limits must be positive. Only the resting part of a GTC or PostOnly uses a slot. A partial maker fill keeps its slot. A full fill, user cancellation or STP cancellation frees it immediately.
+
+A user at the limit can still take liquidity. If no slot remains after matching, an unfilled GTC or PostOnly is rejected with `RejectReason::OpenOrderLimitExceeded`. A partially filled GTC keeps all fills and reports only the canceled remainder with `CancelReason::OpenOrderLimitExceeded`. Each book rebuilds its counts from the resting orders on recovery.
 
 ## Order entry and retries
 

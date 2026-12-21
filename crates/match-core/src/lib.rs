@@ -7,7 +7,7 @@ pub use book::{OrderBook, PriceLevel};
 pub use pool::{OrderNode, OrderPool};
 pub use snapshot::{OrderBookSnapshot, SnapshotOrder};
 pub use types::{
-    ContractId, ContractRules, Depth, INVALID_SLOT, MatchCommand, MatchEvent, OrderId, Price,
-    PublicMarketEvent, Qty, RaftPayload, RaftResponse, RejectReason, SeqId, Side, SlotIdx,
-    TimeInForce, UserId,
+    CancelReason, ContractId, ContractRules, Depth, INVALID_SLOT, MatchCommand, MatchEvent,
+    OrderId, Price, PublicMarketEvent, Qty, RaftPayload, RaftResponse, RejectReason, SeqId, Side,
+    SlotIdx, StpMode, TimeInForce, UserId,
 };

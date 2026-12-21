@@ -31,6 +31,8 @@ use crate::storage::{S3Snapshots, WalLogStore};
 
 mod exchange;
 
+const GROUP_CONFIG_VERSION: u32 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeRole {
     Voter,
@@ -108,9 +110,10 @@ impl MatchStateMachine {
         let role = options.role;
         let rules = options.contracts.clone();
         let initial_pool_capacity = options.initial_pool_capacity;
-        let config_id =
-            Sha256::digest(bincode::serialize(&(2u32, group_id, &rules)).expect("group config"))
-                .into();
+        let config_id = Sha256::digest(
+            bincode::serialize(&(GROUP_CONFIG_VERSION, group_id, &rules)).expect("group config"),
+        )
+        .into();
         let books = Self::empty_books(&rules, initial_pool_capacity);
         Self {
             node_id,
@@ -212,10 +215,22 @@ impl MatchStateMachine {
             .collect()
     }
 
-    fn load_books(&self, snap: &StateMachineSnapshot) -> BTreeMap<ContractId, OrderBook> {
+    fn load_books(
+        &self,
+        snap: &StateMachineSnapshot,
+    ) -> io::Result<BTreeMap<ContractId, OrderBook>> {
         snap.books
             .iter()
-            .map(|(&id, b)| (id, OrderBook::from_snapshot(b, self.min_pool_capacity)))
+            .map(|(&id, b)| {
+                OrderBook::try_from_snapshot(b, self.min_pool_capacity)
+                    .map(|book| (id, book))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "snapshot violates contract order limits",
+                        )
+                    })
+            })
             .collect()
     }
 
@@ -453,7 +468,7 @@ impl MatchStateMachine {
                     "snapshot ahead of local ACK",
                 ));
             }
-            let mut books = self.load_books(&snap);
+            let mut books = self.load_books(&snap)?;
             let mut applied = snap.book_applied_index;
             for (index, contract, commands) in snap.pending {
                 if index > watermark {
@@ -831,7 +846,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
             inner.replaying_wal
         };
 
-        let mut books = self.load_books(&sm_snap);
+        let mut books = self.load_books(&sm_snap)?;
         let mut book_applied_index = sm_snap.book_applied_index;
         let mut pending: VecDeque<_> = sm_snap.pending.into();
         if market_data {

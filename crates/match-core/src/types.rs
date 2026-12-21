@@ -8,6 +8,21 @@ pub type Price = i64;
 pub type Qty = u64;
 pub type Depth = (Vec<(Price, u128)>, Vec<(Price, u128)>);
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StpMode {
+    CancelMaker = 0,
+}
+
+impl StpMode {
+    #[inline]
+    pub(crate) fn cancels_maker(self, maker: UserId, taker: UserId) -> bool {
+        match self {
+            Self::CancelMaker => maker == taker,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractRules {
     pub tick_size: Price,
@@ -17,6 +32,9 @@ pub struct ContractRules {
     pub max_market_qty: Qty,
     pub min_notional: u128,
     pub max_slippage_bps: u32,
+    pub stp_mode: StpMode,
+    pub max_fok_makers: u32,
+    pub max_open_orders_per_user: u32,
 }
 
 impl Default for ContractRules {
@@ -29,6 +47,9 @@ impl Default for ContractRules {
             max_market_qty: Qty::MAX,
             min_notional: 0,
             max_slippage_bps: 9999,
+            stp_mode: StpMode::CancelMaker,
+            max_fok_makers: 1_000,
+            max_open_orders_per_user: 500,
         }
     }
 }
@@ -41,6 +62,8 @@ impl ContractRules {
             && self.min_qty.is_multiple_of(self.qty_step)
             && self.min_qty <= self.max_limit_qty.min(self.max_market_qty)
             && self.max_slippage_bps < 10_000
+            && self.max_fok_makers > 0
+            && self.max_open_orders_per_user > 0
     }
 
     pub(crate) fn accepts_qty(&self, qty: Qty, market: bool) -> bool {
@@ -82,6 +105,14 @@ pub enum TimeInForce {
     PostOnly = 3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelReason {
+    UserRequest,
+    IocRemainder,
+    SelfTradePrevention,
+    OpenOrderLimitExceeded,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RejectReason {
     InvalidPrice,
@@ -95,6 +126,8 @@ pub enum RejectReason {
     InvalidSlippage,
     NotionalTooSmall,
     StaleOrder,
+    MakerLimitExceeded,
+    OpenOrderLimitExceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +241,7 @@ pub enum MatchEvent {
         order_id: OrderId,
         user_id: UserId,
         canceled_qty: Qty,
+        reason: CancelReason,
     },
     BookLevelDelta {
         seq: SeqId,
