@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io;
 use std::ops::RangeBounds;
@@ -13,6 +13,37 @@ use openraft::{LogState, OptionalSend, RaftLogReader, RaftTypeConfig};
 use parking_lot::Mutex;
 
 use crate::storage::wal_log::FlushObserver;
+
+#[derive(Default)]
+pub(crate) struct CommitTimes {
+    ranges: VecDeque<(u64, u64)>,
+    discarded_through: Option<u64>,
+}
+
+impl CommitTimes {
+    const MAX_RANGES: usize = 4096;
+
+    fn push(&mut self, through: u64, start_ns: u64) {
+        if self.ranges.len() == Self::MAX_RANGES {
+            self.discarded_through = self.ranges.pop_front().map(|(last, _)| last);
+        }
+        self.ranges.push_back((through, start_ns));
+    }
+
+    pub(crate) fn applied(&mut self, index: u64) -> Option<u64> {
+        if self.discarded_through.is_some_and(|last| index <= last) {
+            return None;
+        }
+        while self.ranges.front().is_some_and(|&(last, _)| last < index) {
+            self.ranges.pop_front();
+        }
+        let &(last, start_ns) = self.ranges.front()?;
+        if last == index {
+            self.ranges.pop_front();
+        }
+        Some(start_ns)
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct AppendStartMap {
@@ -75,6 +106,7 @@ pub struct TracedLogStore<S> {
     telemetry: Arc<Telemetry>,
     trace: Arc<WriteTrace>,
     append_starts: AppendStartMap,
+    commits: Option<Arc<Mutex<CommitTimes>>>,
     sync_flush_in_append: bool,
 }
 
@@ -95,8 +127,14 @@ impl<S> TracedLogStore<S> {
             telemetry,
             trace,
             append_starts,
+            commits: None,
             sync_flush_in_append,
         }
+    }
+
+    pub(crate) fn with_commits(mut self, commits: Option<Arc<Mutex<CommitTimes>>>) -> Self {
+        self.commits = commits;
+        self
     }
 
     pub fn inner(&self) -> &S {
@@ -141,7 +179,16 @@ where
     }
 
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
-        self.inner.save_committed(committed).await
+        let mark = self
+            .commits
+            .as_ref()
+            .zip(committed.as_ref())
+            .map(|(times, id)| (times, id.index(), monotonic_ns()));
+        self.inner.save_committed(committed).await?;
+        if let Some((times, through, start_ns)) = mark {
+            times.lock().push(through, start_ns);
+        }
+        Ok(())
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {

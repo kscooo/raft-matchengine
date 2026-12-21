@@ -260,7 +260,8 @@ impl<R: GroupRouter> MultiRaftNode<R> {
                     self.trace.clone(),
                     append_starts,
                     true,
-                );
+                )
+                .with_commits(sm.commits.clone());
                 let raft =
                     openraft::Raft::build(self.node_id, raft_cfg, network, log_store, sm.clone())
                         .await?;
@@ -305,7 +306,8 @@ impl<R: GroupRouter> MultiRaftNode<R> {
                     self.trace.clone(),
                     append_starts,
                     false,
-                );
+                )
+                .with_commits(sm.commits.clone());
                 let raft =
                     openraft::Raft::build(self.node_id, raft_cfg, network, log_store, sm.clone())
                         .await?;

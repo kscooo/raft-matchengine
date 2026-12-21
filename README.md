@@ -17,10 +17,11 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
   - **Append-only segmented WAL** powered by `raft-log` (`0.4.8`) with configurable group commit (`flush_batch_wait`), plus an in-memory log baseline (`MemLogStore`) for A/B comparison.
   - **Ordered, at-least-once delivery**. The Relay retries a failed batch before reading the next one. A new Leader replays unconfirmed inputs in order. Downstream consumers must deduplicate by `(contract_id, seq)`.
   - **One live book per contract on the Leader**. The Leader matches committed batches immediately and retains unconfirmed inputs. An applied MQ watermark releases those inputs without executing them again.
-  - **Snapshot recovery**. Voting Followers and `SnapshotLearner` execute through the replicated MQ watermark. Only `SnapshotLearner` builds snapshots, including the confirmed book and all unconfirmed inputs. Voters reuse the original bytes and Raft metadata. WAL groups persist a local copy before log compaction.
+  - **Snapshot recovery**. Voting Followers and `SnapshotLearner` execute through the replicated MQ watermark. Only `SnapshotLearner` builds snapshots. It decodes and validates the exact bytes before saving or publishing them. Voters reuse those bytes and Raft metadata without rebuilding the live book. WAL groups persist a local copy before log compaction.
   - **Market data**. `MarketDataLearner` executes committed commands immediately and publishes trades and book deltas via `MarketDataSink`.
 - **End-to-End Pipeline Telemetry (`match-telemetry`)**:
   - Stage-by-stage `HdrHistogram` waterfall (`T0→T8`: batch wait, Raft intake, WAL append/flush, replication RTT, commit→apply, per-command matching nanoseconds, relay deliver, watermark roundtrip), `getrusage` CPU/RSS, optional pre-allocated JSONL write-trace export, and `compare` A/B diff tool.
+  - `commit_to_apply_ns` measures the interval from entry into `save_committed` until the Leader starts applying each business log entry. Both aggregate and per-group histograms work with tracing off. Control records and replay are excluded.
 - **Pluggable Global Allocators**:
   - `mimalloc` (default), `tikv-jemallocator` (`--no-default-features --features alloc-jemalloc`), or system allocator (`--no-default-features --features alloc-system`).
 
@@ -73,6 +74,8 @@ opts.s3_snapshots = Some(s3.clone());
 Use an [IAM role with temporary credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html) on AWS. The Learner needs read and write access to the cluster prefix. Consumers only read objects. See [the recovery design](./DESIGN.md#21-快照发布与日志清理) for the initial manifest lookup, conditional writes and recovery checks.
 
 If S3 or the Learner goes offline, matching and delivery continue while a quorum and storage remain available. Voters keep the WAL after their last verified recovery point. A node can restart from that local copy during an outage. If a purged WAL has lost its local snapshot, the node can recover from S3 only when the latest snapshot matches its committed log. Monitor disk space until publication resumes.
+
+An invalid snapshot stops the affected Learner's Raft group before it can replace the previous file or publish to S3. Investigate the failing group and restore the Learner from a known good snapshot and WAL. Online compaction requires a manifest with `learner_verified: true`. An older v2 manifest without the flag can still be checked in full during recovery of an already purged WAL. Only trusted Snapshot Learners should have write access to the prefix.
 
 ## Quick Start
 
@@ -172,4 +175,4 @@ cargo bench -p match-core
 | `crates/match-telemetry` | Monotonic clock, `HdrHistogram` phase metrics, pre-allocated `WriteTrace`, `getrusage`, waterfall & A/B diff reporting |
 | `crates/match-core` | Pure synchronous, deterministic order book (`BTreeMap` + 64B `OrderPool` + `FxHashMap`), snapshots, SHA-256 state hash |
 | `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `TcpRouter` |
-| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`) |
+| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`) |

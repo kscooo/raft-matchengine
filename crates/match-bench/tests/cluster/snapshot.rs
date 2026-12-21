@@ -408,6 +408,152 @@ async fn late_s3_manifest_from_a_second_learner_cannot_replace_a_newer_recovery_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inconsistent_learner_snapshot_keeps_the_last_recovery_point_and_wal() {
+    let router = InMemoryRouter::new(Telemetry::new());
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, service) = s3::mock().await;
+    let mut opts = wal(&dir, NodeRole::Voter);
+    let mut learner_opts = wal(&dir, NodeRole::SnapshotLearner);
+    opts.s3_snapshots = Some(endpoint.client());
+    learner_opts.s3_snapshots = Some(endpoint.client());
+    let sink = MemoryDownstream::new();
+    let (voter, learner) =
+        start_pair(&router, opts.clone(), learner_opts.clone(), sink.clone()).await;
+    let g = voter.group(1).unwrap();
+    let producer = learner.group(1).unwrap();
+    let metrics = g.raft.metrics();
+    let producer_metrics = producer.raft.metrics();
+    let first = submit(g, order(1, Side::Ask)).await;
+    wait_until!(producer.state_machine.confirmed_watermark().await == first);
+    producer.raft.trigger().snapshot().await.unwrap();
+    wait_until!(
+        metrics
+            .borrow_watched()
+            .purged
+            .is_some_and(|id| id.index >= first)
+    );
+    wait_until!(
+        producer_metrics
+            .borrow_watched()
+            .purged
+            .is_some_and(|id| id.index >= first)
+    );
+    let previous = metrics.borrow_watched().purged;
+    let learner_previous = producer_metrics.borrow_watched().purged;
+    let good = g.raft.get_snapshot().await.unwrap().unwrap();
+    let file = dir.path().join("node-2-market-1/snapshot.bin");
+    let bytes = std::fs::read(&file).unwrap();
+    let control = good.meta.last_log_id.unwrap().index;
+    assert!(control > first);
+    g.raft
+        .client_write(match_core::RaftPayload::AdvanceWatermark {
+            confirmed_log_index: control,
+        })
+        .await
+        .unwrap();
+    wait_until!(producer.state_machine.confirmed_watermark().await == control);
+    assert_eq!(producer.state_machine.book_applied_index().await, first);
+    producer.raft.trigger().snapshot().await.unwrap();
+    wait_until!(producer_metrics.borrow_watched().running_state.is_err());
+    let reason = producer_metrics
+        .borrow_watched()
+        .running_state
+        .clone()
+        .unwrap_err();
+    assert!(
+        reason.to_string().contains("invalid recovery snapshot"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(producer_metrics.borrow_watched().purged, learner_previous);
+    router.unregister_node(2);
+    learner.shutdown().await;
+
+    let second = submit(g, order(2, Side::Bid)).await;
+    wait_until!(g.state_machine.confirmed_watermark().await == second);
+    g.raft.trigger().snapshot().await.unwrap();
+    g.raft.write_blank().await.unwrap();
+    assert_eq!(service.lock().published, 1);
+    assert_eq!(service.lock().bodies, 1);
+    assert_eq!(metrics.borrow_watched().purged, previous);
+    assert_eq!(
+        g.raft.get_snapshot().await.unwrap().unwrap().meta,
+        good.meta
+    );
+    assert_eq!(voter.telemetry.snapshot_build_ns.snapshot().count, 0);
+    let hash = g.state_machine.state_hash().await;
+    voter.shutdown().await;
+
+    let router = InMemoryRouter::new(Telemetry::new());
+    let mut restored = node(1, &router);
+    restored
+        .add_contract_group(opts, Some(sink.clone()), None)
+        .await
+        .unwrap();
+    let g = restored.group(1).unwrap();
+    wait_until_this_node_is_leader(&g.raft, WAIT).await.unwrap();
+    assert_eq!(g.state_machine.state_hash().await, hash);
+    assert_eq!(g.state_machine.confirmed_watermark().await, second);
+    assert_eq!(restored.telemetry.commit_to_apply_ns.snapshot().count, 0);
+    let mut replacement = node(2, &router);
+    let producer = replacement
+        .add_contract_group(learner_opts, None, None)
+        .await
+        .unwrap();
+    router.register(2, 1, producer.raft.clone());
+    wait_until!(producer.state_machine.confirmed_watermark().await == second);
+    producer.raft.trigger().snapshot().await.unwrap();
+    wait_until!(
+        g.raft
+            .metrics()
+            .borrow_watched()
+            .purged
+            .is_some_and(|id| id.index >= second)
+    );
+    assert_eq!(service.lock().published, 2);
+    assert_eq!(
+        g.state_machine.state_hash().await,
+        producer.state_machine.state_hash().await
+    );
+    assert_eq!(sink.duplicate_event_count(), 0);
+    replacement.shutdown().await;
+    restored.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_s3_manifest_cannot_authorize_wal_purge() {
+    let router = InMemoryRouter::new(Telemetry::new());
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, service) = s3::mock().await;
+    service.lock().omit_verification = true;
+    let mut opts = wal(&dir, NodeRole::Voter);
+    let mut learner_opts = wal(&dir, NodeRole::SnapshotLearner);
+    opts.s3_snapshots = Some(endpoint.client());
+    learner_opts.s3_snapshots = Some(endpoint.client());
+    let (voter, learner) = start_pair(&router, opts, learner_opts, MemoryDownstream::new()).await;
+    let g = voter.group(1).unwrap();
+    let producer = learner.group(1).unwrap();
+    let first = submit(g, order(1, Side::Ask)).await;
+    wait_until!(producer.state_machine.confirmed_watermark().await == first);
+    producer.raft.trigger().snapshot().await.unwrap();
+    wait_until!(service.lock().unverified_reads >= 2);
+    let metrics = g.raft.metrics();
+    assert!(g.raft.get_snapshot().await.unwrap().is_none());
+    assert!(metrics.borrow_watched().purged.is_none());
+    service.lock().omit_verification = false;
+    wait_until!(
+        metrics
+            .borrow_watched()
+            .purged
+            .is_some_and(|id| id.index >= first)
+    );
+    assert_eq!(service.lock().published, 1);
+    assert_eq!(voter.telemetry.snapshot_build_ns.snapshot().count, 0);
+    learner.shutdown().await;
+    voter.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corrupted_local_snapshot_blocks_restart_after_log_purge() {
     let router = InMemoryRouter::new(Telemetry::new());
     let dir = tempfile::tempdir().unwrap();

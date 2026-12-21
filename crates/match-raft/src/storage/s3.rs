@@ -24,6 +24,8 @@ pub struct S3Snapshots {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
+    #[serde(default)]
+    learner_verified: bool,
     #[serde(alias = "market_id", alias = "contract_id")]
     group_id: GroupId,
     source: NodeId,
@@ -117,7 +119,9 @@ impl S3Snapshots {
                         old.last_log_id.index != id.index || old.last_log_id == id,
                         "conflicting snapshot log id"
                     );
-                    return Ok(());
+                    if old.last_log_id.index > id.index || old.learner_verified {
+                        return Ok(());
+                    }
                 }
                 ensure!(
                     old.confirmed_watermark <= p.confirmed_watermark,
@@ -146,6 +150,7 @@ impl S3Snapshots {
         let path = self.object_path(group_id, id.index, &sha256);
         let manifest = Manifest {
             version: 2,
+            learner_verified: true,
             group_id,
             source: p.source,
             last_log_id: id,
@@ -182,7 +187,8 @@ impl S3Snapshots {
             return Ok(None);
         };
         if !range.contains(&manifest.last_log_id.index)
-            || learners.is_some_and(|ids| !ids.contains(&manifest.source))
+            || learners
+                .is_some_and(|ids| !manifest.learner_verified || !ids.contains(&manifest.source))
         {
             return Ok(None);
         }

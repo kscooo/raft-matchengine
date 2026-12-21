@@ -47,6 +47,8 @@ async fn tcp_wal_cli_measures_each_accepted_command_and_separates_placements() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Submit -> reply (ok)"));
     assert!(stdout.contains("Place -> reply (ok)"));
+    assert!(stdout.contains("T4->T5 commit_to_apply"));
+    assert!(stdout.contains("commit-to-apply p99"));
     let r = BenchSummary::load_json(report).unwrap();
     assert_eq!((r.contracts, r.groups, r.concurrency), (4, 2, 16));
     assert_eq!(r.submission_errors, 0);
@@ -59,6 +61,7 @@ async fn tcp_wal_cli_measures_each_accepted_command_and_separates_placements() {
     assert_eq!(r.wal_by_group.len(), 2);
     let mut replies = 0;
     let mut syncs = 0;
+    let mut applied = 0;
     for id in [1, 3] {
         let g = &r.telemetry.groups[&id];
         assert_eq!(g.entries_per_batch.max, 2);
@@ -67,6 +70,10 @@ async fn tcp_wal_cli_measures_each_accepted_command_and_separates_placements() {
         assert!(g.submit_to_first_rpc_ns.count > 0);
         assert!(g.replication_rpc_ns.p99 > 0);
         assert!(g.wal_flush_ns.p99 > 0);
+        assert!(g.commit_to_apply_ns.p99 > 0);
+        assert!(g.commit_to_apply_ns.count >= g.batch_size.count);
+        assert!(g.commit_to_apply_ns.count <= g.batch_size.count * 2);
+        applied += g.commit_to_apply_ns.count;
         assert_eq!(g.write_errors, 0);
         assert!(r.wal_by_group[&id].sync_count > 0);
         syncs += r.wal_by_group[&id].sync_count;
@@ -78,11 +85,19 @@ async fn tcp_wal_cli_measures_each_accepted_command_and_separates_placements() {
     }
     assert_eq!(syncs, r.wal_flush.as_ref().unwrap().sync_count);
     assert_eq!(replies, r.total_commands);
+    assert_eq!(applied, r.telemetry.commit_to_apply_ns.count);
+    assert_eq!(applied, r.telemetry.e2e_commit_apply_ns.count);
     let spans = std::fs::read_to_string(trace).unwrap();
     assert!(spans.contains(r#""phase":"replication_rpc""#));
     assert!(spans.contains(r#""phase":"client_write""#));
+    assert!(spans.contains(r#""phase":"commit_to_apply""#));
     assert!(spans.contains(r#""peer_id":"#));
-    for hist in [&r.submit_ok_ns, &r.place_ok_ns, &r.telemetry.wal_flush_ns] {
+    for hist in [
+        &r.submit_ok_ns,
+        &r.place_ok_ns,
+        &r.telemetry.wal_flush_ns,
+        &r.telemetry.commit_to_apply_ns,
+    ] {
         assert!(hist.p50 > 0 && hist.p50 <= hist.p99 && hist.p99 <= hist.max);
     }
 }
@@ -126,6 +141,20 @@ async fn dedicated_and_shared_groups_receive_the_requested_command_rates() {
     );
     let r = BenchSummary::load_json(path).unwrap();
     assert_eq!(r.groups, 3);
+    assert_eq!(r.telemetry.e2e_commit_apply_ns.count, 0);
+    assert!(r.telemetry.commit_to_apply_ns.p99 > 0);
+    assert_eq!(
+        r.telemetry.commit_to_apply_ns.count,
+        r.telemetry
+            .groups
+            .values()
+            .map(|g| g.commit_to_apply_ns.count)
+            .sum::<u64>()
+    );
+    for id in [1, 2] {
+        let g = &r.telemetry.groups[&id];
+        assert_eq!(g.commit_to_apply_ns.count, g.batch_size.count);
+    }
     assert_eq!(
         (r.load_shed, r.submission_errors, r.total_commands),
         (0, 0, 220)

@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use bincode::Options;
 use futures::{Stream, TryStreamExt};
 use match_core::{
     ContractId, ContractRules, Depth, MatchCommand, MatchEvent, OrderBook, OrderBookSnapshot,
     PublicMarketEvent, RaftPayload, RaftResponse,
 };
-use match_telemetry::{Telemetry, WriteTrace, monotonic_ns};
+use match_telemetry::{GroupMetrics, Telemetry, WriteTrace, monotonic_ns};
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
 use openraft::storage::{EntryResponder, RaftLogStorage, RaftStateMachine};
@@ -25,6 +26,7 @@ use crate::config::{
 };
 use crate::storage::recovery::RecoveryLog;
 use crate::storage::snapshot::{SnapshotChannel, StoredSnapshot};
+use crate::storage::traced_log::CommitTimes;
 use crate::storage::{S3Snapshots, WalLogStore};
 
 mod exchange;
@@ -47,7 +49,7 @@ pub struct DownstreamBatch {
 
 pub type MarketDataSink = Arc<dyn Fn(u64, &[PublicMarketEvent]) + Send + Sync>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateMachineSnapshot {
     pub group_id: GroupId,
     pub config_id: [u8; 32],
@@ -84,6 +86,8 @@ pub struct MatchStateMachine {
     snapshot_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) recovery_log: Option<RecoveryLog>,
     pub(crate) publications: SnapshotChannel,
+    pub(crate) commits: Option<Arc<Mutex<CommitTimes>>>,
+    group_metrics: Arc<GroupMetrics>,
     inner: Arc<Mutex<StateMachineInner>>,
     relay_tx: Option<mpsc::Sender<DownstreamBatch>>,
     md_sink: Option<MarketDataSink>,
@@ -119,6 +123,8 @@ impl MatchStateMachine {
             snapshot_lock: Default::default(),
             recovery_log: None,
             publications: watch::channel(None).0,
+            commits: (role == NodeRole::Voter).then(Default::default),
+            group_metrics: telemetry.group(group_id),
             inner: Arc::new(Mutex::new(StateMachineInner {
                 last_applied_log: None,
                 last_membership: StoredMembership::default(),
@@ -281,6 +287,31 @@ impl MatchStateMachine {
             return None;
         }
         Some(lid.term)
+    }
+
+    fn record_commit_to_apply(
+        &self,
+        start_ns: u64,
+        index: u64,
+        contract_id: ContractId,
+        trace_batch_id: u64,
+    ) {
+        let end_ns = monotonic_ns();
+        let elapsed = end_ns.saturating_sub(start_ns);
+        self.telemetry.commit_to_apply_ns.record(elapsed);
+        self.group_metrics.commit_to_apply_ns.record(elapsed);
+        self.trace.record_span(match_telemetry::TraceRecord {
+            peer_id: None,
+            node_id: self.node_id,
+            group_id: self.group_id,
+            contract_id: Some(contract_id),
+            phase: "commit_to_apply",
+            first_index: index,
+            last_index: index,
+            trace_batch_id,
+            start_ns,
+            end_ns,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -546,7 +577,10 @@ impl MatchStateMachine {
         data: &[u8],
     ) -> io::Result<StateMachineSnapshot> {
         self.check_header(data)?;
-        let snap: StateMachineSnapshot = bincode::deserialize(data)
+        let snap: StateMachineSnapshot = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let last = meta.last_log_id.map_or(0, |id| id.index);
         let mut previous = snap.confirmed_watermark;
@@ -562,6 +596,8 @@ impl MatchStateMachine {
                     .any(|id| id == self.node_id))
             || snap.confirmed_watermark > last
             || snap.book_applied_index != snap.confirmed_watermark
+            || (self.role == NodeRole::SnapshotLearner
+                && snap.books.values().any(|book| !book.is_valid()))
             || snap.pending.iter().any(|(index, contract, _)| {
                 let invalid =
                     !self.rules.contains_key(contract) || *index <= previous || *index > last;
@@ -612,26 +648,35 @@ impl RaftSnapshotBuilder<TypeConfig> for MatchStateMachine {
             };
             (meta, snapshot)
         };
-        let data = bincode::serialize(&sm_snap)
-            .map(bytes::Bytes::from)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let stored = Arc::new(StoredSnapshot {
-            meta: meta.clone(),
-            data: data.clone(),
-        });
+        let sm = self.clone();
+        let (stored, watermark) = tokio::task::spawn_blocking(move || {
+            let data = bytes::Bytes::from(bincode::serialize(&sm_snap).map_err(io::Error::other)?);
+            let decoded = sm.decode_snapshot(&meta, &data)?;
+            if decoded != sm_snap {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot round-trip mismatch",
+                ));
+            }
+            Ok((
+                Arc::new(StoredSnapshot { meta, data }),
+                decoded.confirmed_watermark,
+            ))
+        })
+        .await??;
         stored.persist(self.snapshot_file.clone()).await?;
         self.inner.lock().current_snapshot = Some(stored.clone());
-        self.announce(stored, sm_snap.confirmed_watermark);
+        self.announce(stored.clone(), watermark);
 
         let dur = monotonic_ns().saturating_sub(start_ns);
         self.telemetry.snapshot_build_ns.record(dur);
         self.telemetry
             .snapshot_bytes_last
-            .store(data.len() as u64, Ordering::Relaxed);
+            .store(stored.data.len() as u64, Ordering::Relaxed);
 
         Ok(Snapshot {
-            meta,
-            snapshot: Cursor::new(data),
+            meta: stored.meta.clone(),
+            snapshot: Cursor::new(stored.data.clone()),
         })
     }
 }
@@ -652,6 +697,10 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
             let index = log_id.index;
+            let committed = self
+                .commits
+                .as_ref()
+                .and_then(|times| times.lock().applied(index));
 
             let (leader_term, rollback) = {
                 let inner = self.inner.lock();
@@ -706,6 +755,16 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
                         let unconfirmed = index > inner.confirmed_watermark;
                         if leader_term.is_some() || market_data || !unconfirmed {
                             let emit_market_data = market_data && !inner.replaying_wal;
+                            if leader_term.is_some()
+                                && let Some(start_ns) = committed
+                            {
+                                self.record_commit_to_apply(
+                                    start_ns,
+                                    index,
+                                    contract_id,
+                                    trace_batch_id,
+                                );
+                            }
                             let (results, batch) = self.execute_batch(
                                 &mut inner,
                                 index,

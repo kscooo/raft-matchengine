@@ -101,6 +101,8 @@ async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install
     let stats = &leader.telemetry.snapshot().groups[&1];
     assert_eq!(stats.entries_per_batch.count, 3);
     assert_eq!(stats.entries_per_batch.min, 2);
+    assert_eq!(stats.commit_to_apply_ns.count, 6);
+    assert_eq!(leader.telemetry.commit_to_apply_ns.snapshot().count, 6);
     wait_until!(old_sink.attempts.lock().ends_with(&[a, a]));
     assert!(!old_sink.attempts.lock().contains(&b));
     wait_until!(learner.state_machine.pending_len().await == 2);
@@ -143,6 +145,14 @@ async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install
         .unwrap();
     wait_until!(next.state_machine.confirmed_watermark().await == b);
     assert_eq!(*sinks[target as usize - 1].attempts.lock(), [a, b]);
+    assert_eq!(
+        node_by_id(target)
+            .telemetry
+            .commit_to_apply_ns
+            .snapshot()
+            .count,
+        0
+    );
     assert_eq!(next.state_machine.state_hash().await, live_hash);
     assert_eq!(
         next.state_machine.depth_for(7, 1).await.unwrap().1,
@@ -174,6 +184,18 @@ async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install
     );
     let last = next.submit_for(7, bad).await.unwrap();
     assert_eq!(last.trades_executed, 1);
+    assert_eq!(
+        node_by_id(target)
+            .telemetry
+            .commit_to_apply_ns
+            .snapshot()
+            .count,
+        6
+    );
+    assert_eq!(
+        node_by_id(4).telemetry.commit_to_apply_ns.snapshot().count,
+        0
+    );
     for n in &nodes {
         let sm = &n.group(1).unwrap().state_machine;
         wait_until!(sm.confirmed_watermark().await == last.applied_log_index);

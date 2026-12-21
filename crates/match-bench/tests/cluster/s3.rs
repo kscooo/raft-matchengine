@@ -55,6 +55,8 @@ pub struct Service {
     writes: u64,
     pub offline: bool,
     pub legacy_manifest: bool,
+    pub omit_verification: bool,
+    pub unverified_reads: usize,
     pub block_manifest: bool,
     pub corrupt_downloads: bool,
     pub failed_requests: usize,
@@ -111,6 +113,15 @@ async fn request(
             let Some((etag, mut data)) = s.objects.get(path).cloned() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            if manifest && s.omit_verification {
+                let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(
+                    json.as_object_mut().unwrap().remove("learner_verified"),
+                    Some(true.into())
+                );
+                data = serde_json::to_vec(&json).unwrap().into();
+                s.unverified_reads += 1;
+            }
             if !manifest && s.corrupt_downloads {
                 s.corrupted_reads += 1;
                 let mut bytes = data.to_vec();

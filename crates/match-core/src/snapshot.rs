@@ -1,4 +1,5 @@
 use roaring::RoaringTreemap;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,6 +29,36 @@ pub struct OrderBookSnapshot {
     pub contract_id: ContractId,
     pub next_seq: SeqId,
     pub orders: Vec<SnapshotOrder>,
+}
+
+impl OrderBookSnapshot {
+    pub fn is_valid(&self) -> bool {
+        if !self.rules.valid() || self.next_seq == 0 {
+            return false;
+        }
+        let mut ids = FxHashSet::default();
+        let mut best_bid = None;
+        let mut best_ask = None;
+        for o in &self.orders {
+            if !matches!(o.tif, TimeInForce::Gtc | TimeInForce::PostOnly)
+                || o.price <= 0
+                || o.price % self.rules.tick_size != 0
+                || !self.rules.accepts_qty(o.original_qty, false)
+                || (o.price as u128) * u128::from(o.original_qty) < self.rules.min_notional
+                || o.remaining == 0
+                || o.remaining > o.original_qty
+                || !o.remaining.is_multiple_of(self.rules.qty_step)
+                || !ids.insert(o.order_id)
+            {
+                return false;
+            }
+            match o.side {
+                Side::Bid => best_bid = Some(best_bid.map_or(o.price, |p: Price| p.max(o.price))),
+                Side::Ask => best_ask = Some(best_ask.map_or(o.price, |p: Price| p.min(o.price))),
+            }
+        }
+        !matches!((best_bid, best_ask), (Some(b), Some(a)) if b >= a)
+    }
 }
 
 impl OrderBook {

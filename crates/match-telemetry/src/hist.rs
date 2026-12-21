@@ -93,6 +93,7 @@ pub struct GroupMetrics {
     pub submit_to_first_rpc_ns: LatencyHist,
     pub replication_rpc_ns: LatencyHist,
     pub wal_flush_ns: LatencyHist,
+    pub commit_to_apply_ns: LatencyHist,
     pub write_errors: AtomicU64,
     pub future_timestamp_rejected: AtomicU64,
     contracts: Mutex<BTreeMap<u32, Arc<LatencyHist>>>,
@@ -106,6 +107,8 @@ pub struct GroupSnapshot {
     pub submit_to_first_rpc_ns: HistStats,
     pub replication_rpc_ns: HistStats,
     pub wal_flush_ns: HistStats,
+    #[serde(default)]
+    pub commit_to_apply_ns: HistStats,
     pub write_errors: u64,
     pub future_timestamp_rejected: u64,
     pub contract_submit_ns: BTreeMap<u32, HistStats>,
@@ -120,6 +123,7 @@ impl Default for GroupMetrics {
             submit_to_first_rpc_ns: LatencyHist::compact(),
             replication_rpc_ns: LatencyHist::compact(),
             wal_flush_ns: LatencyHist::compact(),
+            commit_to_apply_ns: LatencyHist::compact(),
             write_errors: AtomicU64::new(0),
             future_timestamp_rejected: AtomicU64::new(0),
             contracts: Mutex::default(),
@@ -144,6 +148,7 @@ impl GroupMetrics {
             submit_to_first_rpc_ns: self.submit_to_first_rpc_ns.snapshot(),
             replication_rpc_ns: self.replication_rpc_ns.snapshot(),
             wal_flush_ns: self.wal_flush_ns.snapshot(),
+            commit_to_apply_ns: self.commit_to_apply_ns.snapshot(),
             write_errors: self.write_errors.load(Ordering::Relaxed),
             future_timestamp_rejected: self.future_timestamp_rejected.load(Ordering::Relaxed),
             contract_submit_ns: self

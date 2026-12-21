@@ -159,11 +159,12 @@ sequenceDiagram
         R->>MQ: 用原序号重试 #100
         MQ-->>R: 投递失败或确认超时
     end
+    S->>S: 反序列化最终字节，校验订单簿、水位和 pending，成功后落盘
     S->>B: PUT 快照 S=101，W=99，pending 含 #100
     B-->>S: 正文写入成功
-    S->>B: 条件更新 latest.json
+    S->>B: 条件更新 latest.json，标明 learner_verified
     L->>B: 后台读取清单并下载快照
-    L->>L: 校验、落盘、登记恢复点，实时簿仍在 #100
+    L->>L: 核对清单、摘要与本地日志，落盘并登记，实时簿仍在 #100
     Note over L,B: 此后即使 Learner 和 S3 离线也可转发
     L->>F: 缺失日志已清理，转发同一份快照
     F->>F: 安装至日志 #101，订单簿在 #99，保留 #100
@@ -237,10 +238,23 @@ node.add_contract_group(opts, downstream, market_data).await?;
 
 本次改变了 RPC 帧、业务日志、状态哈希、快照与深度总量格式。**旧二进制快照、旧 WAL 和旧节点不支持直接混用。** 旧快照缺少终态订单去重信息。新建测试集群使用独立的 WAL 目录和 S3 前缀。已有数据需要先备份，在独立环境从可信历史指令重建并核对成交、未完成订单、去重记录、序号和水位。仓库未提供自动迁移工具。
 
+#### 先验证能恢复，再发布
+
+Snapshot Learner 持锁固定同一时刻的 Raft 元数据、各合约订单簿和未确认输入。释放状态锁后，在阻塞线程池序列化，使用恢复时的解码器重新读取**将要落盘和发布的同一份字节**。拒绝解码错误和尾随数据，核对下列条件。
+
+- 组 ID、配置摘要、合约集合与交易规则匹配，Learner 不在投票成员中。
+- `book_applied_index == confirmed_watermark <= last_log_id.index`。待执行批次的索引严格递增，位于 `(W, S]`，合约有效。
+- 只在 Snapshot Learner 上扫描挂单，检查价格、数量、步长、原始名义额、剩余量、挂单类型、订单号唯一性、事件序号和买卖盘是否交叉。部分成交后的剩余量可以低于最小下单量。
+- 解码结果与冻结的快照逐字段相等，包括各合约的近期订单号位图、挂单顺序、下一事件序号和全部未确认输入。清单水位取自验证过的正文。
+
+例如，订单簿执行到 #3，却把控制日志 #4 写成确认水位。即使字节能正常解码，也必须在替换 `snapshot.bin`、通知 OpenRaft 或发布 S3 之前失败。OpenRaft 将构建失败作为存储错误，停止该 Learner 上的对应组。投票节点保留上一个可用恢复点及其后的 WAL，仍可撮合和投递。排查错误后从可信快照和 WAL 恢复 Learner，下一份通过验证的快照才允许继续清理。
+
+这项验证能检查快照格式、内部约束和序列化往返一致性，无法独立证明全部历史成交正确。Leader 在线复用时只检查发布信息、字节完整性和本地 Raft 边界，无需完整解码或维护第二份订单簿。重启、安装与切主回退仍按实际恢复需要解码。
+
 #### 发布顺序
 
-1. Learner 固定同一日志位置的成员配置、确认订单簿和未确认输入。WAL 模式先持久化本地快照，再将不可变字节交给后台上传任务。撮合、投递、选举均不等待 S3 请求。
-2. 发布者读取 `<prefix>/market-<group_id>/latest.json`，跳过已发布或过期的索引，拒绝同索引不同日志标识或水位倒退的候选。正文包含组 ID、发布节点、确认水位、Raft 元数据和原始快照字节。
+1. Learner 验证成功后，在 WAL 模式先持久化本地快照，再将不可变字节交给后台上传任务。单进程通道也只在同一校验成功后通知。撮合、投递、选举均不等待 S3 请求。
+2. 发布者读取 `<prefix>/market-<group_id>/latest.json`，跳过已验证或过期的索引，拒绝同索引不同日志标识或水位倒退的候选。相同日志标识的旧清单缺少验证标记时，Learner 可以在验证后重新发布。正文包含组 ID、发布节点、确认水位、Raft 元数据和原始快照字节。
 3. 计算正文的 SHA-256，以 `If-None-Match: *` 创建 `<prefix>/market-<group_id>/<index>-<sha256>.bin`。若上次已写完正文但未能发布清单，重试时先校验已有对象。
 4. 正文写入成功后才更新清单。首次创建使用 `If-None-Match: *`，后续更新用先前读到的 ETag 发起 `If-Match` 条件写。竞争失败时重新读取清单，迟到的上传不能覆盖较新的恢复点。详见 [S3 条件写入](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)。
 5. 失败后后台任务持续重试，等待期间可以合并到最新的完整快照。Learner 重启时重新发布本地持久化的恢复点，无需等到下一笔订单。该合并策略仅用于自包含的快照，Relay 仍须逐批按序投递。
@@ -248,11 +262,13 @@ node.add_contract_group(opts, downstream, market_data).await?;
 | 清单字段 | 消费方用途 |
 |---|---|
 | `version`、`group_id`、`source` | 核对格式、组 ID 及发布节点身份 |
+| `learner_verified` | 受信任的 Snapshot Learner 已通过完整校验。缺失或为 `false` 时禁止在线复用和推进清理。 |
 | `last_log_id`、`confirmed_watermark` | 分别表示覆盖的 Raft 日志和已确认的业务批次 |
 | `key`、`size`、`sha256` | 校验集群前缀、对象名、长度与内容完整性。ETag 用于并发控制 |
 
 #### 投票节点的复用条件
 
+- 只有受信任的 Snapshot Learner 可以写入清单和对象。`learner_verified` 标记依赖发布者和写权限。旧版 v2 清单缺少标记时，在线节点保留现有恢复点。若 WAL 已清理且本地快照丢失，启动恢复仍可读取旧清单，执行完整解码、正文水位和本地 WAL 校验。
 - 后台任务默认每 5 秒检查一次进度，可用 `with_poll_interval` 调整。在本地有更新日志且存在非投票成员时才读取清单。候选快照须比本地恢复点新，且本地已应用到 S。
 - 下载后验证对象大小、SHA-256、组 ID、配置摘要、完整 `LogId` 和成员配置。发布者必须是该配置中的非投票节点。W 不得超过本地已应用的确认水位。复用不会替换实时簿、变更水位或生成下游事件。
 - WAL 模式先将快照写入临时文件并刷盘，原子替换 `snapshot.bin` 后同步目录。完成本地保存后才向 OpenRaft 登记该快照，允许清理对应的日志前缀。内存模式的恢复点仅在进程内有效。
@@ -280,26 +296,27 @@ node.add_contract_group(opts, downstream, market_data).await?;
 用例集中在 `crates/match-bench/tests/`。执行以下命令即可运行所有 E2E 用例。
 
 ```bash
-cargo test -p match-bench --test '*'
+cargo test --locked -p match-bench --test '*'
 ```
 
 用例通过 `MultiRaftNode` 启动 OpenRaft 节点，从下单入口提交指令。MQ 由可独立控制各发送节点成败的内存接收器模拟。默认 S3 用例使用回环地址上的 HTTP 服务，检查请求签名头和条件写入，并注入 503、清单写入失败、并发覆盖及下载损坏。测试使用固定的模拟凭据，无需 AWS 账号。设置 `MATCH_E2E_MOTO_PORT` 后，跨进程、远端恢复和双切主用例可连接独立的 [Moto 模拟服务](https://docs.getmoto.org/en/latest/docs/server_mode.html)，具体步骤见 [README](./README.md#run-against-moto)。
 
 | 用例 | 操作与预期结果 |
 |---|---|
-| `bench_report.rs` | 从 CLI 运行 TCP 和 WAL，检查逐笔采样、每组批量与同步计数、复制追踪、独立组和共享组的定速输入。五节点 Demo 直接重发已成交市价单，验证重复拒绝与下游序号。 |
+| `bench_report.rs` | 从 CLI 运行 TCP 和 WAL，检查逐笔采样、每组批量与同步计数、复制追踪、独立组和共享组的定速输入。开启和关闭追踪时都核对全局及每组的 `commit_to_apply_ns` 样本。五节点 Demo 直接重发已成交市价单，验证重复拒绝与下游序号。 |
 | `cluster/matching.rs` | 核对价时优先、撤单归属、PostOnly、FOK、受保护 IOC、买卖取整、低价档、步长、名义额、批内逐条拒绝原因、超大深度重复和过期订单，以及先撤、先成交、部分成交再撤的数量守恒。 |
 | `cluster/partial_commit.rs` | 三个 WAL 投票节点收同一轮两条业务日志。仅复制第一条到一个副本，丢弃应答并隔离旧主。选出新主后重试同号订单，第一条重复拒绝，第二条仅成交一次，旧主重新加入后核对全部订单簿。 |
-| `cluster/groups.rs` | 同一市价单并发重发 32 次只成交一次，另一个合约能独立使用相同的 64 位订单号。WAL 重启后，两份订单簿都能识别重发。还覆盖交错合约、调用取消、共享队列背压、超前时间戳和未知字段拒绝。两个合约使用相同订单号和事件序号，阻塞组内队头，断开 S3 和 Learner，由落后节点安装快照并切主。检查已确认及待确认的重试均不重复成交。还覆盖缺少下游、冲突路由、配置不一致、两种 Learner 的初始化与提升限制、无标记目录与错误配置重启。 |
+| `cluster/groups.rs` | 同一市价单并发重发 32 次只成交一次，另一个合约能独立使用相同的 64 位订单号。WAL 重启后，两份订单簿都能识别重发。还覆盖交错合约、调用取消、共享队列背压、超前时间戳和未知字段拒绝。两个合约使用相同订单号和事件序号，阻塞组内队头，断开 S3 和 Learner，由落后节点安装快照并切主。检查已确认及待确认的重试均不重复成交。旧主三批共六条业务日志采样六次，新主重放两条待确认输入时不增加计数，后续六条新日志各计一次。还覆盖缺少下游、冲突路由、配置不一致、两种 Learner 的初始化与提升限制、无标记目录与错误配置重启。 |
 | `rpc_correlation.rs` | 回环 TCP 代理延迟、逆序、拆分响应及断线。检查同组和跨组超时、半帧取消、同连接并发与重连。 |
 | `cluster/relay.rs` | 单线程运行时阻塞 MQ 超过选举超时，检查心跳、任期和下单。阻塞队头并填满通道，确认后续批次无法越过失败批次。停止下单后，成功前缀仍按时回写，失败尾批持续重试。模拟 MQ 已写入但 ACK 丢失，检查重投内容一致、订单不二次成交。 |
 | `cluster/process.rs` | 通过 TCP 连接独立的 Snapshot Learner 进程。强制终止后验证回报完整且投票节点清理位置不变。用原 WAL 重启后确认 S3 快照发布和清理恢复。 |
+| `cluster/snapshot.rs` | 先保存有效快照，再通过底层 Raft 接口注入指向控制日志的错误水位。验证 Learner 拒绝生成、原文件与 S3 发布数不变、双方清理边界不变。继续下单，重启投票节点，从上个快照和 WAL 恢复相同哈希，Learner 恢复后才继续清理。另测清单缺失验证标记时不复用。 |
 | `cluster/snapshot.rs` | S3 不可用期间继续撮合和确认。恢复后先返回损坏数据，直到验证成功才允许清理日志。正文已上传、清单更新失败时，重启 Learner 后无需新订单即可重新发布。 |
 | `cluster/snapshot.rs` | 两个 Learner 竞争更新清单，旧请求迟到时应被拒绝。清理日志后分别测试 S3 离线时的本地重启，以及本地快照丢失后从 v2 清单及其字段别名恢复，检查未确认成交与 WAL 尾部事件。 |
 | `cluster/election.rs` | Leader 与 Follower 从 S3 获取相同字节。落后节点通过 Raft 安装转发的快照。分别在 S3 可用和中断时连续切主两次，验证所有副本的哈希和完整回报。 |
 | `learner_snapshot.rs`、`failover_watermark.rs`、`multi_contract.rs` | 验证行情节点隔离、增加落后 Learner、切主时的回报连续性，以及四个合约的 TCP 复制和回报中的合约 ID。 |
 
-**本轮验证**　共 43 个 E2E，包含 40 个集群、撮合与网络用例和 3 个 CLI 用例。默认使用内置 S3 模拟服务。五节点 Demo 提交三笔限价单和一笔市价单，市价单成交两笔后原样重发。检查重复拒绝、剩余盘口、各副本状态哈希和连续的下游事件序号。第 11 条为重复下单的拒绝事件。
+**本轮验证**　共 45 个 E2E，包含 42 个集群、撮合与网络用例和 3 个 CLI 用例。Debug 和 Release 全量通过。默认使用内置 S3 模拟服务。另在 Moto 5.2.7 下运行 33 个集群用例和五节点 Demo，需要注入错误的用例仍使用内置服务。新增的两个快照用例各重复 8 轮。五节点 Demo 提交三笔限价单和一笔市价单，市价单成交两笔后原样重发。检查重复拒绝、剩余盘口、各副本状态哈希和连续的下游事件序号。第 11 条为重复下单的拒绝事件。
 
 **验收边界**　E2E 覆盖模拟下游、回环 TCP、进程重启和可注入异常的 S3 兼容接口。真实 MQ 的持久确认语义、跨主机网络与磁盘故障、真实存储权限、长时间积压恢复、旧数据迁移、容量及尾延迟目标仍需在部署环境验证。
 
@@ -493,7 +510,7 @@ pub enum MatchCommand {
 
 ## 4. Rust 高性能与内存管理最佳实践
 
-1. **全局内存分配器替换**：通过 `#[global_allocator]` 与 Cargo features 支持 `mimalloc`（默认跨平台）、`tikv-jemallocator`（Linux 可选 `--features alloc-jemalloc`）与 `system`（`--no-default-features --features alloc-system`）一键 A/B 压测，消除多线程跨线程释放时的 arena 锁争用。
+1. **全局内存分配器**默认使用 `mimalloc`。在 Linux 上可用 `--no-default-features --features alloc-jemalloc` 选择 `tikv-jemallocator`，或用 `--no-default-features --features alloc-system` 选择系统分配器，比较跨线程释放内存的开销。
 2. **撮合内存复用**　`OrderPool` 预分配槽位，`OrderBook::execute` 跨批次复用事件缓冲区。新增价位、去重桶扩容、订单池扩容或缓冲区增长仍可能分配内存。`cargo bench -p match-core --bench allocations` 通过 `dhat` 报告预热后挂单、撮合和撤单的堆分配次数与订单池扩容次数。
 3. **防伪共享与有界背压**：
    - 所有跨线程原子计数器使用 `crossbeam_utils::CachePadded<AtomicU64>`（128 字节对齐，适配 x86 64B 与 ARM/Apple Silicon 128B Cache Line）；
@@ -514,7 +531,9 @@ flowchart LR
     C --> E["向副本复制并等待回复"]
     D --> F["达到提交条件"]
     E --> F
-    F --> G["执行撮合，交给 Relay"]
+    F --> K["T4 进入 save_committed"]
+    K -->|保存提交位置、等待调度和读取日志| M["T5 Leader 开始应用该条业务日志"]
+    M --> G["执行撮合，交给 Relay"]
     G --> H["返回该条指令的结果"]
     G --> I["下游投递及确认"]
     I --> J["回写组水位"]
@@ -535,7 +554,10 @@ flowchart LR
 | `wal_by_group[group_id]` | 压测中聚合该组各副本的追加请求、写批、实际同步批次和字节数。一次同步可能覆盖多次追加，不能用回调数替代。线上可按节点调用 `wal_flush_summary()` 分别采集。 |
 | `wal_flush_ns` | 三个节点合并统计，从调用追加到收到同步完成回调。包含排队及写入。内存日志模式下只代表内存追加。 |
 | `repl_rpc_rtt_ns` | 带日志的复制 RPC 往返时间，包含对端处理。 |
+| `commit_to_apply_ns`、`telemetry.groups[group_id].commit_to_apply_ns` | 从 OpenRaft 进入本节点 `save_committed` 到 Leader 准备执行该条业务日志。每条业务日志一次，包含保存提交位置、状态机排队、读取日志及等待前序条目的时间。排除自身撮合、下游投递、Follower 和 Learner 执行、水位及成员等控制日志、快照安装、启动及切主重放。无需开启追踪。 |
 | `e2e_commit_apply_ns` | 仅开启追踪时，从批次打包完成后的追踪起点到 Leader 撮合结束。 |
+
+OpenRaft 0.10.2 的 `SaveCommittedAndApply` 先保存提交位置，再把该区间交给状态机。T4 取本地存储接口入口的单调时间，只有保存成功才登记，无法从这个接口观测更早的多数派投票时刻。每个投票节点的每个组各自按提交上界排队，按应用索引消费。同一次提交覆盖的多条日志共用起点，后面的条目还会等待前面的条目执行。队列最多保留 4096 个未消费区间，溢出时跳过被淘汰的样本，禁止用后一个区间的时间补齐。计时信息只驻留在本机内存里。
 
 闭环模式下每个并发任务独立记录逐笔直方图，计时结束后合并样本再计算分位数。组和合约直方图只按已配置的 ID 分配，使用两位有效数字并按需扩容。压测的共享遥测对象会合并所有副本，同一日志的多个 RPC 和刷盘回调会分别计数。按批次统计的延迟与逐笔统计权重不同，部分阶段还会重叠，不可将各阶段 P99 相加。
 
@@ -623,7 +645,7 @@ TMPDIR=/var/tmp cargo run --release -p match-bench -- bench \
 
 ### 双轨采集与分析闭环
 - **常驻统计轨（默认开启）**：基于 `HdrHistogram`（全局 3 位、组和合约 2 位有效精度）+ `CachePadded<AtomicU64>` 记录各阶段 P50 / P90 / P99 / P99.9、`batch_size`、WAL `FlushMetrics`（`appends`/`writes`/`syncs`/`syncs per append`）、订单池水位与扩容次数、`getrusage` CPU/RSS。
-- **精细 Trace 轨（`--trace` 按需开启）**：预分配内存缓冲记录每个 `(node_id, group_id, phase, first_index, last_index, start_ns, end_ns)`，`client_write` 与 `match_exec` 带 `contract_id` 和条目追踪 ID。复制阶段 `replication_rpc`、`replication_rpc_error` 记录目标 `peer_id`。通过同组日志索引和时间范围关联请求，遇到切主及重试需核对节点和实际条目。计时使用 `CLOCK_MONOTONIC_RAW`，压测结束导出 `trace.jsonl`（单机多节点可做跨节点 Hop 差值；跨机器部署仅对同节点内分段做差）。
+- **精细追踪**通过 `--trace` 开启。预分配内存缓冲记录每个 `(node_id, group_id, phase, first_index, last_index, start_ns, end_ns)`，`client_write`、`commit_to_apply` 与 `match_exec` 带 `contract_id` 和条目追踪 ID。复制阶段 `replication_rpc`、`replication_rpc_error` 记录目标 `peer_id`。通过同组日志索引和时间范围关联请求，遇到切主及重试需核对节点和实际条目。计时使用 `CLOCK_MONOTONIC_RAW`，压测结束导出 `trace.jsonl`。同机可比较不同节点的时间戳，跨机器部署只在同一节点内计算时间差。
 - **自动瀑布报告与 A/B Diff**：`match-bench bench` 结束自动打印分阶段延迟瀑布表并落盘 `summary.json`；`match-bench compare base.json cand.json` 自动输出优化前后吞吐与各阶段 P99 变化百分比。
 
 ---
