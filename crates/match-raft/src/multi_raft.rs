@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::batcher::{BatcherConfig, BatcherError, CommandBatcher};
 use crate::config::{GroupId, MatchRaft, NodeId, TypeConfig};
-use crate::network::tcp::{DispatchTable, DispatchTarget};
+use crate::network::grpc::{DispatchTable, DispatchTarget};
 use crate::network::{GroupNetworkFactory, GroupRouter, ReplicationObserver};
 use crate::relay::{DownstreamSink, RelayConfig, spawn_relay};
 use crate::state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};

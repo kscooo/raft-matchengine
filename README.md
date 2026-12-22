@@ -13,7 +13,7 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
   - Canonical snapshots and deterministic SHA-256 state hashing across replicas.
   - The `allocations` benchmark reports heap allocations and pool growth after warm-up.
 - **Multi-Raft Consensus & Role Separation (`match-raft`)**:
-  - One or more contracts per Raft group. The TCP transport matches out-of-order replies by request and group, with dedicated heartbeat and snapshot connections. The in-memory router supports fault injection.
+  - One or more contracts per Raft group. Nodes talk over gRPC (`tonic`), with dedicated heartbeat and snapshot connections shared by all groups. The in-memory router supports fault injection.
   - Per-contract tick and quantity rules, exact recent-order deduplication with a 64-bit Roaring bitmap, and `u128` aggregate depth. Market orders execute as protected IOC orders.
   - **Append-only segmented WAL** powered by `raft-log` (`0.4.8`) with configurable group commit (`flush_batch_wait`), plus an in-memory log baseline (`MemLogStore`) for A/B comparison.
   - **Ordered, at-least-once delivery**. The Relay retries a failed batch before reading the next one. A new Leader replays unconfirmed inputs in order. Downstream consumers must deduplicate by `(contract_id, seq)`.
@@ -84,7 +84,7 @@ The default `GroupOptions.snapshot_schedule` triggers after 32 MiB of new WAL wr
 
 Tune the thresholds using measured recovery times and per-group WAL growth. These thresholds bound the WAL replayed on restart. Leadership changes do not replay the WAL. A demoted Leader keeps its book and the events awaiting acknowledgement, and resends those events if it is elected again. Snapshot construction, publication and adoption can extend the WAL beyond the trigger. The default snapshot RPC timeout is 5,000 ms, configurable through `install_snapshot_timeout_ms`. It covers the entire transfer, rebuild and durable installation.
 
-WAL groups map immutable snapshot files read-only. Give each node exclusive use of its directory. Never truncate or edit a live snapshot in place. Allow space for incoming data and old generations still in use. Every snapshot travels in a checksummed TCP stream with frames of up to 1 MiB and an 8 GiB transfer limit.
+WAL groups map immutable snapshot files read-only. Give each node exclusive use of its directory. Never truncate or edit a live snapshot in place. Allow space for incoming data and old generations still in use. Every snapshot travels in a checksummed gRPC stream with chunks of up to 1 MiB and an 8 GiB transfer limit.
 
 Set `GroupOptions.s3_snapshots` on every replica to use the same bucket and a prefix dedicated to this cluster. Keep the WAL and `snapshot.bin` local to each node. With S3 enabled, only the Snapshot Learner uploads objects. The Leader and Followers fetch the published bytes in the background. A single-process demo can leave this option unset to exchange snapshots through its router.
 
@@ -174,7 +174,7 @@ To exercise group batching, submit to four contracts in the same group. The work
 
 ```bash
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
-  --storage wal --transport tcp --contracts 4 --contracts-per-group 4 \
+  --storage wal --transport grpc --contracts 4 --contracts-per-group 4 \
   --concurrency 256 --batch-size 128 --depth 8 --duration-secs 5 \
   --out bench_results/shared.json
 ```
@@ -183,24 +183,24 @@ To measure three dedicated and four shared contracts with fixed arrival rates, u
 
 ```bash
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
-  --storage wal --transport tcp --contracts 7 --dedicated-contracts 3 \
+  --storage wal --transport grpc --contracts 7 --dedicated-contracts 3 \
   --contracts-per-group 4 --rates 5000,5000,5000,50,50,50,50 \
   --duration-secs 5 --concurrency 256 --out bench_results/mixed.json
 ```
 
 ```bash
 cargo run --locked --release -p match-bench -- bench \
-  --tag mem-tcp-4c --storage mem --transport tcp --contracts 4 \
+  --tag mem-grpc-4c --storage mem --transport grpc --contracts 4 \
   --duration-secs 5 --concurrency 64 --batch-size 128 \
-  --out bench_results/mem_tcp_4c.json
+  --out bench_results/mem_grpc_4c.json
 
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
-  --tag wal-tcp-4c --storage wal --wal-flush-wait-us 200 --transport tcp --contracts 4 \
+  --tag wal-grpc-4c --storage wal --wal-flush-wait-us 200 --transport grpc --contracts 4 \
   --duration-secs 5 --concurrency 64 --batch-size 128 \
-  --trace --out bench_results/wal_tcp_4c.json --trace-out bench_results/wal_tcp_4c_trace.jsonl
+  --trace --out bench_results/wal_grpc_4c.json --trace-out bench_results/wal_grpc_4c_trace.jsonl
 
 cargo run --locked --release -p match-bench -- compare \
-  bench_results/mem_tcp_4c.json bench_results/wal_tcp_4c.json
+  bench_results/mem_grpc_4c.json bench_results/wal_grpc_4c.json
 ```
 
 ### 4. Pure OrderBook Microbenchmark
@@ -218,5 +218,5 @@ CRITERION_HOME="$PWD/target/criterion" cargo bench --locked -p match-core \
 |---|---|
 | `crates/match-telemetry` | Monotonic clock, `HdrHistogram` phase metrics, pre-allocated `WriteTrace`, `getrusage`, waterfall & A/B diff reporting |
 | `crates/match-core` | Pure synchronous, deterministic order book (`BTreeMap` + 64B `OrderPool` + `FxHashMap`), snapshots, SHA-256 state hash |
-| `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `TcpRouter` |
-| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`, `snapshot_tcp_install`) |
+| `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `GrpcRouter` |
+| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `grpc_transport`, `learner_snapshot`, `multi_contract`, `snapshot_tcp_install`) |

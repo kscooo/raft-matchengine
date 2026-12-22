@@ -35,6 +35,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+bytes.workspace = true
 object_store.workspace = true
+rmp-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tonic.workspace = true

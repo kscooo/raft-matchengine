@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package matchengine.raft.v1;
+
+service RaftTransport {
+  rpc PeerInfo(RaftRequest) returns (RaftReply);
+  rpc AppendEntries(RaftRequest) returns (RaftReply);
+  rpc Vote(RaftRequest) returns (RaftReply);
+  rpc PreVote(RaftRequest) returns (RaftReply);
+  rpc TransferLeader(RaftRequest) returns (RaftReply);
+  rpc InstallSnapshot(stream SnapshotPart) returns (RaftReply);
+}
+
+message RaftRequest {
+  uint32 group_id = 1;
+  bytes payload = 2;
+}
+
+message RaftReply {
+  bytes payload = 1;
+}
+
+message SnapshotHeader {
+  uint32 group_id = 1;
+  uint64 len = 2;
+  bytes payload = 3;
+}
+
+message SnapshotPart {
+  oneof part {
+    SnapshotHeader header = 1;
+    bytes chunk = 2;
+    bytes sha256 = 3;
+  }
+}

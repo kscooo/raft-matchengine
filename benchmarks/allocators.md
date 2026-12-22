@@ -61,6 +61,8 @@
 
 前四项按固定并发闭环运行。最后一项按每秒 `5000,5000,5000,50,50,50,50` 条的计划发送，每轮共 76,000 条。试跑时 256 条在途上限导致 16 条未发出，试跑不计入统计。正式测试将两边的在途上限统一提高到 1,024，保持原发送计划。定速 TPS 受发送计划限制，不能用来估算吞吐上限。
 
+数据在改用 gRPC 传输之前采集，当时节点间使用自有 TCP 协议。新旧传输的对照见[设计文档](../DESIGN.md#16-节点间-grpc-传输)。
+
 单机回环 TCP，三个投票节点，NVMe ext4 上的同步 WAL。使用混合下单和撤单负载，`--cross-pct 5 --batch-wait-us 0 --wal-flush-wait-us 0`，关闭追踪。每次启动新进程，持续提交 5 秒后等待在途请求结束。先用单币对各预热 2 秒。正式测试轮换场景起点，每个场景交替先跑 jemalloc 和 mimalloc，各先跑 3 次。两侧串行运行。
 
 ### 空闲检查与样本核对
@@ -94,7 +96,7 @@ done
 ```bash
 for alloc in jemalloc mimalloc; do
   TMPDIR=/var/tmp RUST_LOG=warn "./ab-run-$alloc" bench \
-    --tag "mixed16-32k-$alloc" --storage wal --transport tcp --duration-secs 5 \
+    --tag "mixed16-32k-$alloc" --storage wal --transport grpc --duration-secs 5 \
     --contracts 16 --dedicated-contracts 3 --contracts-per-group 13 \
     --concurrency 32768 --batch-size 16384 --depth 8 --cross-pct 5 \
     --batch-wait-us 0 --wal-flush-wait-us 0 --out "mixed16-32k-$alloc.json"

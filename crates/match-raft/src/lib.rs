@@ -12,8 +12,8 @@ pub use multi_raft::{
     ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, StorageMode,
     wait_for_leader, wait_until_this_node_is_leader,
 };
+pub use network::grpc::{GrpcRouter, spawn_grpc_server};
 pub use network::memory::InMemoryRouter;
-pub use network::tcp::{TcpRouter, spawn_tcp_server};
 pub use relay::{DownstreamSink, MemoryDownstream, NoopDownstream, RelayConfig, spawn_relay};
 pub use state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};
 pub use storage::{FlushObserver, MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};

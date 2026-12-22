@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use match_core::{ContractId, MatchCommand, Side, TimeInForce};
 use match_raft::{
-    BatcherConfig, GroupOptions, MemoryDownstream, MultiRaftNode, NodeId, NodeRole, RelayConfig,
-    StorageMode, TcpRouter, spawn_tcp_server, wait_for_leader,
+    BatcherConfig, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, NodeId, NodeRole,
+    RelayConfig, StorageMode, spawn_grpc_server, wait_for_leader,
 };
 use match_telemetry::{Telemetry, WriteTrace};
 use openraft::BasicNode;
@@ -26,7 +26,7 @@ async fn multi_raft_four_contracts_converge_over_tcp() {
         flush_batch_wait: Duration::ZERO,
     };
 
-    let tcp_router = TcpRouter::new(HashMap::new(), telemetry.clone());
+    let tcp_router = GrpcRouter::new(HashMap::new(), telemetry.clone());
     let mut peers: HashMap<NodeId, SocketAddr> = HashMap::new();
     let mut nodes = Vec::new();
     let mut servers = Vec::new();
@@ -35,7 +35,7 @@ async fn multi_raft_four_contracts_converge_over_tcp() {
         let mut node =
             MultiRaftNode::new(nid, tcp_router.clone(), telemetry.clone(), trace.clone());
         let (addr, srv) =
-            spawn_tcp_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
+            spawn_grpc_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
                 .await
                 .unwrap();
         peers.insert(nid, addr);

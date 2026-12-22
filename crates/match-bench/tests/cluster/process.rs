@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use match_raft::{TcpRouter, spawn_tcp_server};
+use match_raft::{GrpcRouter, spawn_grpc_server};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -33,7 +33,7 @@ async fn serve_learner(root: &Path) {
         .unwrap();
     let through: u64 = std::env::var("MATCH_E2E_TARGET").unwrap().parse().unwrap();
     let telemetry = Telemetry::new();
-    let router = TcpRouter::new(Default::default(), telemetry.clone());
+    let router = GrpcRouter::new(Default::default(), telemetry.clone());
     let mut learner = MultiRaftNode::new(2, router, telemetry, WriteTrace::disabled());
     learner
         .add_contract_group(
@@ -45,7 +45,7 @@ async fn serve_learner(root: &Path) {
         .unwrap();
     let g = learner.group(1).unwrap();
     assert_eq!(g.state_machine.confirmed_watermark().await, previous);
-    let (addr, _server) = spawn_tcp_server(
+    let (addr, _server) = spawn_grpc_server(
         "127.0.0.1:0".parse().unwrap(),
         learner.dispatch_table.clone(),
     )
@@ -59,7 +59,7 @@ async fn serve_learner(root: &Path) {
 
 async fn launch(
     root: &Path,
-    router: &TcpRouter,
+    router: &GrpcRouter,
     endpoint: &s3::Endpoint,
     previous: u64,
     through: u64,
@@ -100,7 +100,7 @@ async fn learner_crash_over_tcp() {
     let endpoint = s3::Endpoint::compatible().await;
     let sink = MemoryDownstream::new();
     let telemetry = Telemetry::new();
-    let router = TcpRouter::new(Default::default(), telemetry.clone());
+    let router = GrpcRouter::new(Default::default(), telemetry.clone());
     let mut voter = MultiRaftNode::new(1, router.clone(), telemetry, WriteTrace::disabled());
     voter
         .add_contract_group(

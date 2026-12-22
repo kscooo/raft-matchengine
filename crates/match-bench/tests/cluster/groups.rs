@@ -1,6 +1,6 @@
 use super::*;
 use match_core::{ContractRules, RejectReason};
-use match_raft::{BatcherError, TcpRouter, spawn_tcp_server};
+use match_raft::{BatcherError, GrpcRouter, spawn_grpc_server};
 
 pub(super) fn contracts() -> BTreeMap<u32, ContractRules> {
     BTreeMap::from([
@@ -313,12 +313,12 @@ async fn tcp_dedicated_learners_cannot_bootstrap_or_promote_and_voter_keeps_deli
     ] {
         let mut n = MultiRaftNode::new(
             id,
-            TcpRouter::new(Default::default(), Telemetry::new()),
+            GrpcRouter::new(Default::default(), Telemetry::new()),
             Telemetry::new(),
             WriteTrace::disabled(),
         );
         let (addr, srv) =
-            spawn_tcp_server("127.0.0.1:0".parse().unwrap(), n.dispatch_table.clone())
+            spawn_grpc_server("127.0.0.1:0".parse().unwrap(), n.dispatch_table.clone())
                 .await
                 .unwrap();
         servers.push(srv);

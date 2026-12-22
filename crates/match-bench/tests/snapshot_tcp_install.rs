@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use match_core::{MatchCommand, Side, TimeInForce};
 use match_raft::{
-    BatcherConfig, GroupOptions, MultiRaftNode, NodeId, NodeRole, NoopDownstream, StorageMode,
-    TcpRouter, spawn_tcp_server, wait_for_leader,
+    BatcherConfig, GroupOptions, GrpcRouter, MultiRaftNode, NodeId, NodeRole, NoopDownstream,
+    StorageMode, spawn_grpc_server, wait_for_leader,
 };
 use match_telemetry::{Telemetry, WriteTrace};
 use openraft::{BasicNode, async_runtime::WatchReceiver};
@@ -92,7 +92,7 @@ async fn lagging_node_installs_large_snapshot_over_tcp() {
         root_dir: dir.path().to_path_buf(),
         flush_batch_wait: Duration::ZERO,
     };
-    let router = TcpRouter::new(HashMap::new(), Telemetry::new());
+    let router = GrpcRouter::new(HashMap::new(), Telemetry::new());
     let mut peers: BTreeMap<NodeId, BasicNode> = BTreeMap::new();
     let mut nodes = Vec::new();
     let mut servers = Vec::new();
@@ -105,7 +105,7 @@ async fn lagging_node_installs_large_snapshot_over_tcp() {
         let mut node =
             MultiRaftNode::new(id, router.clone(), Telemetry::new(), WriteTrace::disabled());
         let (addr, server) =
-            spawn_tcp_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
+            spawn_grpc_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
                 .await
                 .unwrap();
         router.add_peer(id, addr);
@@ -231,14 +231,14 @@ async fn lagging_node_installs_large_snapshot_over_tcp() {
         leader.state_machine.confirmed_watermark().await == tail.applied_log_index
     ));
 
-    let isolated = TcpRouter::new(HashMap::new(), Telemetry::new());
+    let isolated = GrpcRouter::new(HashMap::new(), Telemetry::new());
     let mut joiner = MultiRaftNode::new(
         5,
         isolated.clone(),
         Telemetry::new(),
         WriteTrace::disabled(),
     );
-    let (addr, server) = spawn_tcp_server(
+    let (addr, server) = spawn_grpc_server(
         "127.0.0.1:0".parse().unwrap(),
         joiner.dispatch_table.clone(),
     )
@@ -377,7 +377,7 @@ async fn lagging_node_installs_large_snapshot_over_tcp() {
     assert_eq!(voter.state_machine.last_applied_index().await, stranded);
 
     let reconnected = Instant::now();
-    let (addr, server) = spawn_tcp_server(
+    let (addr, server) = spawn_grpc_server(
         "127.0.0.1:0".parse().unwrap(),
         nodes[2].dispatch_table.clone(),
     )

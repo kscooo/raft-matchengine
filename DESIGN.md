@@ -196,32 +196,42 @@ sequenceDiagram
 
 ---
 
-### 1.6 TCP 超时与回复匹配
+### 1.6 节点间 gRPC 传输
 
-同一源节点和目标节点之间，日志复制、心跳和快照各用一条按需建立的 TCP 连接。通过 OpenRaft 的 `new_heartbeat_client` 和 `new_snapshot_client` 选择连接。每条连接最多同时等待 128 个请求，帧上限为 256 MiB。多个组可以复用同一条连接。独立读写任务负责完整帧，调用方取消仅撤销等待登记，断线时所有未完成请求返回错误，下一次请求重连。
+节点间请求通过 `tonic` 走 gRPC，协议见 [raft_transport.proto](./crates/match-raft/proto/raft_transport.proto)。OpenRaft 只定义网络接口，不带传输实现。请求与回复匹配、多组复用、取消和流控由 HTTP/2 负责，本仓库只处理 Raft 消息编解码和快照流校验。
 
-建组时将 Raft 句柄和快照目录一起注册。读到请求头时就确定目标，收帧无需排队访问状态机。若该组尚未注册，接收端逐块读完并校验快照流，丢弃正文，只向该请求返回组不存在的错误。期间即使注册完成也不会把空正文交给新组。帧长度错误、传输中断或校验失败仍会断开连接。
+每次调用携带组号和一段 MessagePack 编码的 Raft 消息，不逐个转换成 protobuf 类型。编码随 Raft 类型变化，同一集群的节点须使用同一版本，也不能与改用 gRPC 之前的节点互通。
 
-`GroupOptions.install_snapshot_timeout_ms` 默认 5,000 ms，覆盖一次 RPC 的排队、传输、对端解码、订单簿重建、刷盘和应答。可按组根据实测调整，心跳和选举超时保持独立。所有快照先发送包含总长度的 `SnapshotStream`，再连续发送 1 MiB 数据帧，尾帧可缩短。一次入队涵盖一个快照，防止同一连接的多个组交错写入。接收端限制单份流为 8 GiB，逐帧校验长度，将请求头与全部正文的 SHA-256 与尾部摘要比对通过后才交给 Raft 安装。失败后从头重传，超时覆盖整次安装。
+同一源节点和目标节点之间，日志复制、心跳和快照各用一条按需建立的连接，通过 OpenRaft 的 `new_heartbeat_client` 和 `new_snapshot_client` 选择，避免快照占用心跳连接。多个组共用这些连接。每个组对每个副本同一时刻只有一个未完成的复制请求，尚未使用双向流式复制。
 
-```mermaid
-sequenceDiagram
-    participant A as 组 7
-    participant B as 组 8
-    participant C as TCP 连接
-    participant P as 对端
-    A->>C: 请求 101
-    C->>P: 101，组 7
-    B->>C: 请求 102
-    C->>P: 102，组 8
-    A-->>C: 请求 101 超时，移除登记
-    P-->>C: 迟到回复 101，组 7
-    Note over C: 无等待者，丢弃 101
-    P-->>C: 回复 102，组 8
-    C-->>B: 仅唤醒等待 102 的调用
-```
+| 情况 | 处理 |
+|---|---|
+| 调用超时或取消 | 只重置这次请求的 HTTP/2 流，同连接的其他请求继续。对端可能已经处理了该请求 |
+| 组未注册 | 返回 `NOT_FOUND`。快照在读到流头时就拒绝，发送端随即停止上传 |
+| 连接断开 | 未完成的请求返回错误，后续请求自动重连。断开瞬间发出的请求可能再失败一次，由 OpenRaft 重试 |
+| 网络中断但连接未关闭 | 两端每 1 秒发送 HTTP/2 PING，3 秒无应答就关闭连接，之后重连 |
+| 停止服务端 | 立即停止监听，已有连接处理完在途请求后关闭 |
 
-旧连接按读到的先后顺序分配响应，超时后可能把 101 的回复当成 102 的结果。同一组连续发两个请求也会遇到这个问题。现在按连接内唯一的 `request_id` 寻址，再校验组号和响应类型。请求 102 可以先完成。请求号只负责本次网络往返，业务重试仍须携带原订单号。
+建立连接的超时为 1 秒。服务端单条消息上限为 256 MiB（`tonic` 默认 4 MiB），单流和单连接的接收窗口分别为 8 MiB 和 32 MiB。
+
+快照使用客户端流式调用，依次发送流头、不超过 1 MiB 的数据块和 SHA-256 摘要。流头包含组号、正文长度、投票和快照元数据。接收端边收边写入临时文件，单份上限为 8 GiB，长度和摘要都符合后才交给 Raft 安装。校验失败只影响这次调用，连接继续可用，下次从头重传。
+
+`GroupOptions.install_snapshot_timeout_ms` 默认 5,000 ms，覆盖一次 RPC 的连接、传输、对端解码、订单簿重建、刷盘和应答。可按组根据实测调整，心跳和选举超时保持独立。
+
+连接为明文，没有节点身份认证，只能部署在隔离的内网。`tonic` 支持 mTLS，当前未启用。
+
+**与旧传输的对照**　2026-12-22 在同一台 Linux 开发机上比较改动前的提交 `048e548` 和 gRPC 版。单机三投票节点、回环网络，WAL 位于 NVMe，每轮 3 秒，两版交替先跑。表中为各轮中位数，箭头左侧是旧版。
+
+| 场景 | 轮数 | 成功 TPS | P50 ms | P99 ms | P99.9 ms | 进程 CPU 毫秒/轮 |
+|---|---:|---:|---:|---:|---:|---:|
+| WAL，单合约，64 并发 | 9 | 23,249 → 22,375 | 2.57 → 2.66 | 4.44 → 4.39 | 6.48 → 7.82 | 772 → 1,034 |
+| WAL，四组定速，共 2,100 条/秒 | 9 | 2,073 → 2,073 | 1.96 → 1.99 | 4.05 → 4.25 | 8.97 → 11.20 | 1,158 → 2,255 |
+| WAL，16 合约混合分组，32,768 并发 | 3 | 1,879,785 → 1,818,863 | 17.73 → 18.17 | 32.77 → 32.16 | 36.41 → 35.46 | 34,697 → 34,488 |
+| 内存日志，单合约，64 并发 | 3 | 733,327 → 399,380 | 0.080 → 0.147 | 0.206 → 0.378 | 0.377 → 0.612 | 10,921 → 10,817 |
+
+复制往返的中位数在内存日志下由 20 µs 增至 39 µs。WAL 模式的往返以刷盘为主，约 1.2 ms，因此 P99 基本不变，吞吐低 3% 至 4%。低负载时 CPU 开销明显增加，单合约和定速场景的 P99.9 也偏高。开发机有其他任务，P99.9 各轮波动较大。跨机网络尚未测量。
+
+本文其他章节和 [WAL 压测报告](./BENCHMARK.md) 的实测数据均采集于改用 gRPC 之前。
 
 ## 2. 共识层与 WAL 复用策略
 
@@ -342,7 +352,7 @@ cargo test --locked -p match-bench --test '*'
 
 | 用例 | 操作与预期结果 |
 |---|---|
-| `bench_report.rs` | 从 CLI 运行 TCP 和 WAL，检查逐笔采样、每组批量与同步计数、复制追踪、独立组和共享组的定速输入。开启和关闭追踪时都核对全局及每组的 `commit_to_apply_ns` 样本。五节点 Demo 直接重发已成交市价单，验证重复拒绝与下游序号。 |
+| `bench_report.rs` | 从 CLI 运行 gRPC 和 WAL，检查逐笔采样、每组批量与同步计数、复制追踪、独立组和共享组的定速输入。开启和关闭追踪时都核对全局及每组的 `commit_to_apply_ns` 样本。五节点 Demo 直接重发已成交市价单，验证重复拒绝与下游序号。 |
 | `cluster/matching.rs` | 核对价时优先、撤单归属、PostOnly、FOK、受保护 IOC、买卖取整、低价档、步长、名义额、批内逐条拒绝原因、超大深度重复和过期订单，以及先撤、先成交、部分成交再撤的数量守恒。 |
 | `cluster/stp.rs` | 核对两侧 FOK 排除自身挂单、PostOnly 拒单、连续撤挂单、保护价、撤单原因、WAL 重放和重试。 |
 | `cluster/maker_limit.rs` | 核对 FOK 预检上限、同档和跨档、临界成交、普通吃单超过 FOK 上限、配置冲突与 WAL 重放。 |
@@ -350,22 +360,22 @@ cargo test --locked -p match-bench --test '*'
 | `cluster/partial_commit.rs` | 三个 WAL 投票节点收同一轮两条业务日志。仅复制第一条到一个副本，丢弃应答并隔离旧主。选出新主后重试同号订单，第一条重复拒绝，第二条仅成交一次，旧主重新加入后核对全部订单簿。 |
 | `cluster/groups.rs` | 同一市价单并发重发 32 次只成交一次，另一个合约能独立使用相同的 64 位订单号。WAL 重启后，两份订单簿都能识别重发。还覆盖交错合约、调用取消、共享队列背压、超前时间戳和未知字段拒绝。两个合约使用相同订单号和事件序号，阻塞组内队头，断开 S3 和 Learner，由落后节点安装快照并切主。检查已确认及待确认的重试均不重复成交。旧主三批共六条业务日志采样六次，新主重放两条待确认输入时不增加计数，后续六条新日志各计一次。还覆盖缺少下游、冲突路由、配置不一致、两种 Learner 的初始化与提升限制、无标记目录与错误配置重启。 |
 | `cluster/retries.rs` | 检查入队前固定 5 秒的上限，以及中断两小时后同一合约的去重窗口。覆盖过期重试后原挂单仍可成交、零成交 IOC 只有撤销回报、乱序补单跨过分钟边界和同组不同合约互不影响。通过底层 Raft 写入一笔历史订单，验证 WAL 重启后入队检查拒绝原样重试，原挂单仍保留。 |
-| `rpc_correlation.rs` | 回环 TCP 代理延迟、逆序、拆分响应及断线。检查同组和跨组超时、半帧取消、同连接并发与重连。只允许建立一条快照连接，阻塞一个组的状态机，验证未注册组的流返回独立错误，原连接上的在途请求和下一份流仍能完成。另由代理改写快照流，分别使帧长度不符、正文翻转一位和中途断开，发送端均收到错误，重连后完整的流正常接收。 |
+| `grpc_transport.rs` | 在客户端和服务端之间放一个回环 TCP 代理，控制延迟、断线、静默中断和数据损坏。检查超时后的迟到回复不会答复同组或跨组的后续请求，阻塞一个组的状态机时同连接的其他组照常应答，向未注册的组发送 64 MiB 快照会提前结束。快照正文翻转一位、传输中途断开，以及缺少流头、长度不符、缺少摘要或摘要错误时，发送端均收到错误，随后完整的流正常接收。断线后重连，静默中断的连接在 8 秒内被替换，超过 4 MiB 的日志追加正常复制。 |
 | `cluster/relay.rs` | 单线程运行时阻塞 MQ 超过选举超时，检查心跳、任期和下单。阻塞队头并填满通道，确认后续批次无法越过失败批次。停摆期间排队超时的 IOC 和市价单被拒且不留回报，撤单和刚入队的 300 笔订单照常执行，原号重试可以成交。停止下单后，成功前缀仍按时回写，失败尾批持续重试。模拟 MQ 已写入但 ACK 丢失，检查重投内容一致、订单不二次成交。 |
-| `cluster/process.rs` | 通过 TCP 连接独立的 Snapshot Learner 进程。强制终止后验证回报完整且投票节点清理位置不变。用原 WAL 重启后确认 S3 快照发布和清理恢复。 |
+| `cluster/process.rs` | 通过 gRPC 连接独立的 Snapshot Learner 进程。强制终止后验证回报完整且投票节点清理位置不变。用原 WAL 重启后确认 S3 快照发布和清理恢复。 |
 | `cluster/snapshot.rs` | 先保存有效快照，再通过底层 Raft 接口注入指向控制日志的错误水位。验证 Learner 拒绝生成、原文件与 S3 发布数不变、双方清理边界不变。继续下单，重启投票节点，从上个快照和 WAL 恢复相同哈希，Learner 恢复后才继续清理。另测清单缺失验证标记时不复用。 |
 | `cluster/snapshot.rs` | S3 不可用期间继续撮合和确认。恢复后先返回损坏数据，直到验证成功才允许清理日志。正文已上传、清单更新失败时，重启 Learner 后无需新订单即可重新发布。 |
 | `cluster/snapshot.rs` | 两个 Learner 竞争更新清单，旧请求迟到时应被拒绝。清理日志后分别测试 S3 离线时的本地重启，以及本地快照丢失后从 V3 清单恢复，检查未确认成交与 WAL 尾部事件。 |
 | `cluster/election.rs` | 阻塞 MQ 后连续两次转移领导权，旧主卸任期间由新主继续成交。原 Leader 重新当选后按日志顺序补发保留的回报，再执行暂存批次。另测旧主作为 Follower 跟随确认水位。核对完整回报、无重复成交、各副本哈希，并确认每个节点每条指令只执行一次。 |
 | `cluster/election.rs` | Leader 与 Follower 从 S3 获取相同字节。落后节点通过 Raft 安装转发的快照。分别在 S3 可用和中断时连续切主两次，核对未确认批次中的自成交撤单、后续成交、各副本的哈希和完整回报。 |
-| `learner_snapshot.rs`、`failover_watermark.rs`、`multi_contract.rs` | 验证行情节点隔离、增加落后 Learner、切主时的回报连续性，以及四个合约的 TCP 复制和回报中的合约 ID。 |
+| `learner_snapshot.rs`、`failover_watermark.rs`、`multi_contract.rs` | 验证行情节点隔离、增加落后 Learner、切主时的回报连续性，以及四个合约的 gRPC 复制和回报中的合约 ID。 |
 | `cluster/snapshot.rs` | WAL 增量、时间兜底、紧急阈值、空闲跳过与 Voter 不构建。重启 Learner 后发布下一份 V3，验证清单推进且原文件的读者仍能读取先前的快照。 |
 | `cluster/snapshot.rs` | 分别从完整 WAL 和有快照的 WAL 尾部重启 Learner，验证没有新写入时仍能发布新快照，已覆盖时不重复构建。另测阻塞状态机时的关停和原目录立即重启。 |
 | `cluster/snapshot.rs` | 保留一笔未确认订单后转移领导权，核对旧 Leader 的订单簿保持不变。再转回原 Leader，记录首笔下单应答耗时。随后从原目录重启，核对确认水位处的订单簿哈希、业务位置和待确认批次数。 |
 | `cluster/snapshot.rs` | 快照发布后、投票节点复用前变更成员配置。先返回损坏正文，恢复后确认正文只再下载一次，之后只轮询清单。Learner 发布下一份快照后正常复用。 |
 | `cluster/snapshot.rs` | 2 万笔随机订单号的挂单跨三个分钟桶，生成超过 256 KiB 的快照。清理日志并删除本地快照后，在 S3 上依次换成版本号错误、缺少版本头、组 ID 错误、配置摘要错误、截断、末尾损坏和追加数据的正文，对象长度与 SHA-256 均同步更新。节点每次都拒绝启动，不落盘也不投递。换回原正文后恢复出相同的文件和哈希，快照之后的迟到订单原号重试仍被拒绝。 |
 | `cluster/snapshot.rs` | 四种非法的调度参数使 Learner 建组失败，且不创建任何文件。改回默认值后正常建组。 |
-| `snapshot_tcp_install.rs` | 三个投票节点和一个 Snapshot Learner 通过回环 TCP 下单。快照生成并清理日志后补写一笔业务，再加入一个独立路由且不读 S3 的空节点。要求一次 RPC 安装成功，20 秒内 Leader 确认进度且接收端追上尾部业务水位。随后关闭第三个投票节点的监听端口，再写入 64 笔并生成第二份快照，确认 Leader 已清理到该节点停留的位置之后，才在新端口恢复监听。要求该节点 20 秒内装上第二份快照，Leader 确认进度，状态哈希一致。最后重启空节点，核对挂单、未确认批次和状态哈希。默认 100 万笔合成挂单，见 [E2E 命令](README.md#1-run-the-e2e-tests)。 |
+| `snapshot_tcp_install.rs` | 三个投票节点和一个 Snapshot Learner 通过回环 gRPC 下单。快照生成并清理日志后补写一笔业务，再加入一个独立路由且不读 S3 的空节点。要求一次 RPC 安装成功，20 秒内 Leader 确认进度且接收端追上尾部业务水位。随后关闭第三个投票节点的监听端口，再写入 64 笔并生成第二份快照，确认 Leader 已清理到该节点停留的位置之后，才在新端口恢复监听。要求该节点 20 秒内装上第二份快照，Leader 确认进度，状态哈希一致。最后重启空节点，核对挂单、未确认批次和状态哈希。默认 100 万笔合成挂单，见 [E2E 命令](README.md#1-run-the-e2e-tests)。 |
 
 **挂单计数优化验证**　单独在原有撮合版本上应用计数槽改动，Debug 和 Release 各通过 66 个集成用例。与下述快照改动一起验证时，Debug 通过 72 个集成用例，其中包括 58 个集群用例。
 
@@ -735,7 +745,7 @@ Release 单机三投票节点，回环 TCP，共用一块 NVMe 的 ext4 分区�
 
 ```bash
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
-  --storage wal --transport tcp --contracts 7 --contracts-per-group 4 \
+  --storage wal --transport grpc --contracts 7 --contracts-per-group 4 \
   --dedicated-contracts 3 --rates 5000,5000,5000,50,50,50,50 \
   --concurrency 256 --duration-secs 5 --out bench_results/mixed.json
 ```
@@ -770,7 +780,7 @@ TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
 ```bash
 findmnt -T /var/tmp
 TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
-  --storage wal --transport tcp --contracts 4 --contracts-per-group 1 \
+  --storage wal --transport grpc --contracts 4 --contracts-per-group 1 \
   --concurrency 64 --duration-secs 7 --batch-size 128 --batch-wait-us 0 \
   --wal-flush-wait-us 0 --depth 500 --cross-pct 5 --out bench_results/wal.json
 ```
@@ -788,7 +798,8 @@ TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
 |---|---|---|
 | Raft 共识 | `openraft = "0.10.2"` | 异步流式复制、批处理、原生 Learner、异步 `IOFlushed` 回调 |
 | 分段顺序 WAL | `raft-log = "0.4.8"` + `rmp-serde = "1.3"` | 专用于 Raft 日志的分段顺序追加 WAL，支持 Group Commit 与整段 purge 回收 |
-| 异步运行时 | `tokio = "1"` | 多线程异步调度与 TCP 网络 I/O |
+| 异步运行时 | `tokio = "1"` | 多线程异步调度与网络 I/O |
+| 节点间通信 | `tonic = "0.14"`、`prost`、`protox` | gRPC 客户端与服务端，构建时编译协议文件，无需安装 `protoc` |
 | S3 快照 | `object_store` 的 `aws` 功能、`sha2`、`serde_json` | 签名请求、条件发布清单和快照校验 |
 | 序列化 | `bincode = "1.3"` / `rmp-serde = "1.3"` / `serde_json` | 内部 RPC 与快照用紧凑二进制，报表用 JSON |
 | 快照存储 | `zstd` / `memmap2` | 单流压缩与只读文件映射 |
@@ -803,6 +814,6 @@ TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
 | 模块 | 职责 |
 |---|---|
 | `match-core` | 订单池、确定性撮合、订单簿快照和状态哈希 |
-| `match-raft` | OpenRaft 适配、WAL、快照发布与恢复、状态机、Relay、入口攒批、内存和 TCP 传输 |
+| `match-raft` | OpenRaft 适配、WAL、快照发布与恢复、状态机、Relay、入口攒批、内存和 gRPC 传输 |
 | `match-telemetry` | 时钟、HdrHistogram、WriteTrace、CPU 与内存采样、压测报表 |
 | `match-bench` | 演示、压测、结果比较和集群 E2E 用例 |

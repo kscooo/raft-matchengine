@@ -12,9 +12,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use match_core::{ContractId, MatchCommand, RaftResponse, RejectReason, Side, TimeInForce};
 use match_raft::{
-    BatcherConfig, BatcherError, GroupOptions, InMemoryRouter, MarketDataSink, MemoryDownstream,
-    MultiRaftNode, NodeId, NodeRole, NoopDownstream, RelayConfig, S3Snapshots, StorageMode,
-    TcpRouter, spawn_tcp_server, wait_for_leader,
+    BatcherConfig, BatcherError, GroupOptions, GrpcRouter, InMemoryRouter, MarketDataSink,
+    MemoryDownstream, MultiRaftNode, NodeId, NodeRole, NoopDownstream, RelayConfig, S3Snapshots,
+    StorageMode, spawn_grpc_server, wait_for_leader,
 };
 use match_telemetry::{
     BenchSummary, LatencyHist, ResourceSnapshot, Telemetry, WalFlushSummary, WriteTrace,
@@ -58,7 +58,7 @@ enum StorageArg {
 #[derive(Clone, Copy, ValueEnum)]
 enum TransportArg {
     Mem,
-    Tcp,
+    Grpc,
 }
 
 #[derive(Subcommand)]
@@ -519,19 +519,19 @@ async fn run_bench(
             }
             (wal_sum, total, secs)
         }
-        TransportArg::Tcp => {
+        TransportArg::Grpc => {
             let mut peers: HashMap<NodeId, SocketAddr> = HashMap::new();
-            let tcp_router = TcpRouter::new(HashMap::new(), telemetry.clone());
+            let router = GrpcRouter::new(HashMap::new(), telemetry.clone());
             let mut nodes = Vec::new();
             let mut servers = Vec::new();
 
             for nid in 1..=3u64 {
                 let mut node =
-                    MultiRaftNode::new(nid, tcp_router.clone(), telemetry.clone(), trace.clone());
+                    MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
                 let (addr, srv) =
-                    spawn_tcp_server("127.0.0.1:0".parse()?, node.dispatch_table.clone()).await?;
+                    spawn_grpc_server("127.0.0.1:0".parse()?, node.dispatch_table.clone()).await?;
                 peers.insert(nid, addr);
-                tcp_router.add_peer(nid, addr);
+                router.add_peer(nid, addr);
                 servers.push(srv);
                 for ids in &parts {
                     let group_id = ids[0];
@@ -586,7 +586,7 @@ async fn run_bench(
         storage_mode: storage_label,
         transport_mode: match transport_arg {
             TransportArg::Mem => "mem".to_string(),
-            TransportArg::Tcp => "tcp".to_string(),
+            TransportArg::Grpc => "grpc".to_string(),
         },
         contracts,
         concurrency,

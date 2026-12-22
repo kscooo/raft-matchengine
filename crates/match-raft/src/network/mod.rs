@@ -1,5 +1,5 @@
+pub mod grpc;
 pub mod memory;
-pub mod tcp;
 
 use match_core::RaftPayload;
 use match_telemetry::{GroupMetrics, TraceRecord, WriteTrace, monotonic_ns};
@@ -17,9 +17,8 @@ use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use serde::{Deserialize, Serialize};
 
-use crate::config::{AppendReply, GroupId, NodeId, Snapshot, SnapshotMeta, TypeConfig, Vote};
+use crate::config::{GroupId, NodeId, Snapshot, TypeConfig, Vote};
 use crate::state_machine::NodeRole;
 use crate::storage::SnapshotHub;
 
@@ -31,60 +30,6 @@ pub enum Lane {
     Replication,
     Heartbeat,
     Snapshot,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum RaftWireRequest {
-    PeerInfo {
-        group_id: GroupId,
-    },
-    AppendEntries {
-        group_id: GroupId,
-        rpc: AppendEntriesRequest<TypeConfig>,
-    },
-    Vote {
-        group_id: GroupId,
-        rpc: VoteRequest<TypeConfig>,
-    },
-    PreVote {
-        group_id: GroupId,
-        rpc: VoteRequest<TypeConfig>,
-    },
-    TransferLeader {
-        group_id: GroupId,
-        req: TransferLeaderRequest<TypeConfig>,
-    },
-    SnapshotStream {
-        group_id: GroupId,
-        vote: Vote,
-        meta: SnapshotMeta,
-        len: u64,
-        #[serde(skip)]
-        data: bytes::Bytes,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum RaftWireResponse {
-    PeerInfo(Result<PeerInfo, String>),
-    AppendEntries(Result<AppendReply, String>),
-    Vote(Result<VoteResponse<TypeConfig>, String>),
-    PreVote(Result<VoteResponse<TypeConfig>, String>),
-    FullSnapshot(Result<SnapshotResponse<TypeConfig>, String>),
-    TransferLeader(Result<TransferLeaderResponse<TypeConfig>, String>),
-}
-
-impl RaftWireRequest {
-    fn group_id(&self) -> GroupId {
-        match self {
-            Self::PeerInfo { group_id }
-            | Self::AppendEntries { group_id, .. }
-            | Self::Vote { group_id, .. }
-            | Self::PreVote { group_id, .. }
-            | Self::SnapshotStream { group_id, .. }
-            | Self::TransferLeader { group_id, .. } => *group_id,
-        }
-    }
 }
 
 pub trait GroupRouter: Clone + Send + Sync + 'static {

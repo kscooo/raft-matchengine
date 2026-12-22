@@ -2,6 +2,8 @@
 
 ## 峰值和适用范围
 
+本报告的数据在改用 gRPC 传输之前采集，当时节点间使用自有 TCP 协议。新旧传输的对照见[设计文档](./DESIGN.md#16-节点间-grpc-传输)。
+
 本轮在 **Linux + jemalloc** 上运行，单机三个投票节点通过回环 TCP 复制，WAL 同步到 NVMe。当前版测试 20 个配置，每个配置独立运行三次，每次持续提交 5 秒。下表只统计混合下单与撤单，按成功 TPS 的三轮中位数选取各场景的峰值配置。另有 9 轮旧版对照。见[当前版逐轮数据](./benchmarks/wal.csv)、[旧版对照](./benchmarks/wal-baseline.csv)和[机器与复现方法](#方法和复现)。
 
 | 场景 | 总并发 | 批上限 | 成功 TPS | 回包 P99 ms | 提交到应用 P99 ms | 新单/秒 | 成交/秒 |
@@ -171,7 +173,7 @@ fastfetch -l none --pipe true --structure OS:Kernel:CPU:CPUCache:Memory:Disk --d
 findmnt -T /var/tmp
 cargo build --release --locked -p match-bench
 TMPDIR=/var/tmp target/release/match-bench bench \
-  --storage wal --transport tcp --contracts 16 --dedicated-contracts 3 \
+  --storage wal --transport grpc --contracts 16 --dedicated-contracts 3 \
   --contracts-per-group 13 --concurrency 32768 --batch-size 16384 \
   --depth 8 --cross-pct 5 --duration-secs 5 \
   --batch-wait-us 0 --wal-flush-wait-us 0 --out bench_results/mixed16.json
