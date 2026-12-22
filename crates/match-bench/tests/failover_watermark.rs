@@ -35,6 +35,7 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
             queue_capacity: 1024,
             max_batch_size: 1,
             max_batch_wait: Duration::ZERO,
+            ..Default::default()
         };
         opts.relay_config = RelayConfig {
             watermark_batch_interval: 1,

@@ -50,15 +50,17 @@ pub enum RaftWireRequest {
         group_id: GroupId,
         rpc: VoteRequest<TypeConfig>,
     },
-    FullSnapshot {
-        group_id: GroupId,
-        vote: Vote,
-        meta: SnapshotMeta,
-        data: Vec<u8>,
-    },
     TransferLeader {
         group_id: GroupId,
         req: TransferLeaderRequest<TypeConfig>,
+    },
+    SnapshotStream {
+        group_id: GroupId,
+        vote: Vote,
+        meta: SnapshotMeta,
+        len: u64,
+        #[serde(skip)]
+        data: bytes::Bytes,
     },
 }
 
@@ -79,7 +81,7 @@ impl RaftWireRequest {
             | Self::AppendEntries { group_id, .. }
             | Self::Vote { group_id, .. }
             | Self::PreVote { group_id, .. }
-            | Self::FullSnapshot { group_id, .. }
+            | Self::SnapshotStream { group_id, .. }
             | Self::TransferLeader { group_id, .. } => *group_id,
         }
     }
@@ -252,7 +254,9 @@ impl<R: GroupRouter> RaftNetworkV2<TypeConfig> for GroupNetworkAdapter<R> {
         cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        self.router
+        let started = monotonic_ns();
+        let result = self
+            .router
             .full_snapshot(
                 self.from,
                 self.target,
@@ -262,7 +266,18 @@ impl<R: GroupRouter> RaftNetworkV2<TypeConfig> for GroupNetworkAdapter<R> {
                 cancel,
                 option,
             )
-            .await
+            .await;
+        self.observer
+            .metrics
+            .snapshot_rpc_ns
+            .record(monotonic_ns().saturating_sub(started));
+        if result.is_err() {
+            self.observer
+                .metrics
+                .snapshot_rpc_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
     }
 
     async fn transfer_leader(

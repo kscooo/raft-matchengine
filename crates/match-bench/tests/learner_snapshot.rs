@@ -53,12 +53,17 @@ async fn learners_offload_snapshots_and_market_data_without_affecting_quorum() {
     for (nid, role) in specs {
         let mut node = MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
         let mut opts = GroupOptions::default_for(contract_id, role, storage.clone());
-        opts.snapshot_logs_since_last = 20;
+        opts.snapshot_schedule = Some(match_raft::SnapshotSchedule {
+            min_interval: Duration::ZERO,
+            wal_bytes: 1,
+            ..Default::default()
+        });
         opts.max_in_snapshot_log_to_keep = 5;
         opts.batcher_config = BatcherConfig {
             queue_capacity: 1024,
             max_batch_size: 1,
             max_batch_wait: Duration::ZERO,
+            ..Default::default()
         };
         opts.relay_config = RelayConfig {
             watermark_batch_interval: 5,

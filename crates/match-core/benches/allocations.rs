@@ -1,11 +1,43 @@
-#[global_allocator]
-static ALLOC: dhat::Alloc = dhat::Alloc;
+mod support;
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use match_core::{MatchCommand, OrderBook, Side, TimeInForce};
+use support::Allocator;
+
+struct CountingAllocator;
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn count(ptr: *mut u8) -> *mut u8 {
+    if !ptr.is_null() {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    ptr
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(unsafe { Allocator.alloc(layout) })
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(unsafe { Allocator.alloc_zeroed(layout) })
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count(unsafe { Allocator.realloc(ptr, layout, size) })
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { Allocator.dealloc(ptr, layout) }
+    }
+}
 
 fn main() {
-    let _profiler = dhat::Profiler::builder().testing().build();
-
     let mut book = OrderBook::new(1, 4096);
     let mut events = Vec::with_capacity(64);
 
@@ -31,7 +63,8 @@ fn main() {
         events.clear();
     }
 
-    let before = dhat::HeapStats::get();
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let growths = book.pool.grow_count();
 
     for round in 0..1000u64 {
         let base_id = 10_000 + round * 4;
@@ -87,10 +120,10 @@ fn main() {
         events.clear();
     }
 
-    let after = dhat::HeapStats::get();
-    let delta_blocks = after.total_blocks - before.total_blocks;
+    let delta_blocks = ALLOCATIONS.load(Ordering::Relaxed) - before;
     println!(
-        "steady_state_allocations={delta_blocks} pool_growths={}",
-        book.pool.grow_count()
+        "allocator={} steady_state_allocations={delta_blocks} pool_growths={}",
+        support::NAME,
+        book.pool.grow_count() - growths
     );
 }

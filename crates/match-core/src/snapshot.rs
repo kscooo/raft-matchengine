@@ -3,8 +3,9 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::book::{OpenOrders, OrderBook};
+use crate::book::{MinuteBucket, OpenOrders, OrderBook};
 use crate::types::{
     ContractId, ContractRules, INVALID_SLOT, OrderId, Price, Qty, SeqId, Side, TimeInForce, UserId,
 };
@@ -21,11 +22,10 @@ pub struct SnapshotOrder {
     pub timestamp_ns: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderBookSnapshot {
     pub rules: ContractRules,
-    pub recent: BTreeMap<u64, RoaringTreemap>,
-    #[serde(alias = "market_id")]
+    pub recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     pub contract_id: ContractId,
     pub next_seq: SeqId,
     pub orders: Vec<SnapshotOrder>,
@@ -50,7 +50,9 @@ impl OrderBookSnapshot {
                 || o.remaining > o.original_qty
                 || !o.remaining.is_multiple_of(self.rules.qty_step)
                 || !ids.insert(o.order_id)
-                || !open_orders.try_add(o.user_id, self.rules.max_open_orders_per_user)
+                || open_orders
+                    .try_add(o.user_id, self.rules.max_open_orders_per_user)
+                    .is_none()
             {
                 return false;
             }
@@ -102,7 +104,17 @@ impl OrderBook {
         }
         OrderBookSnapshot {
             rules: self.rules,
-            recent: self.recent.clone(),
+            recent: self
+                .recent
+                .iter()
+                .map(|(&minute, bucket)| {
+                    let ids = match bucket {
+                        MinuteBucket::Active(ids) => Arc::new(ids.clone()),
+                        MinuteBucket::Sealed(ids) => ids.clone(),
+                    };
+                    (minute, ids)
+                })
+                .collect(),
             contract_id: self.contract_id,
             next_seq: self.next_seq,
             orders,
@@ -122,7 +134,15 @@ impl OrderBook {
             .max(snap.orders.len().saturating_mul(2))
             .max(64);
         let mut book = Self::with_rules(snap.contract_id, cap, snap.rules);
-        book.recent = snap.recent.clone();
+        let newest = snap.recent.keys().next_back();
+        for (&minute, ids) in &snap.recent {
+            let bucket = if Some(&minute) == newest {
+                MinuteBucket::Active((**ids).clone())
+            } else {
+                MinuteBucket::Sealed(ids.clone())
+            };
+            book.recent.insert(minute, bucket);
+        }
         book.next_seq = snap.next_seq;
         for o in &snap.orders {
             book.insert_resting_silent(
@@ -155,7 +175,8 @@ impl OrderBook {
         hasher.update(self.rules.max_fok_makers.to_le_bytes());
         hasher.update(self.rules.max_open_orders_per_user.to_le_bytes());
         hasher.update((self.recent.len() as u64).to_le_bytes());
-        for (minute, ids) in &self.recent {
+        for (minute, bucket) in &self.recent {
+            let ids = bucket.ids();
             hasher.update(minute.to_le_bytes());
             hasher.update(ids.len().to_le_bytes());
             for id in ids {

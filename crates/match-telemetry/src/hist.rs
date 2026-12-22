@@ -94,8 +94,14 @@ pub struct GroupMetrics {
     pub replication_rpc_ns: LatencyHist,
     pub wal_flush_ns: LatencyHist,
     pub commit_to_apply_ns: LatencyHist,
+    pub snapshot_build_ns: LatencyHist,
+    pub snapshot_freeze_ns: LatencyHist,
+    pub snapshot_rpc_ns: LatencyHist,
+    pub snapshot_bytes_last: AtomicU64,
+    pub snapshot_rpc_errors: AtomicU64,
     pub write_errors: AtomicU64,
     pub future_timestamp_rejected: AtomicU64,
+    pub queue_timeout_rejected: AtomicU64,
     contracts: Mutex<BTreeMap<u32, Arc<LatencyHist>>>,
 }
 
@@ -109,8 +115,20 @@ pub struct GroupSnapshot {
     pub wal_flush_ns: HistStats,
     #[serde(default)]
     pub commit_to_apply_ns: HistStats,
+    #[serde(default)]
+    pub snapshot_build_ns: HistStats,
+    #[serde(default)]
+    pub snapshot_freeze_ns: HistStats,
+    #[serde(default)]
+    pub snapshot_rpc_ns: HistStats,
+    #[serde(default)]
+    pub snapshot_bytes_last: u64,
+    #[serde(default)]
+    pub snapshot_rpc_errors: u64,
     pub write_errors: u64,
     pub future_timestamp_rejected: u64,
+    #[serde(default)]
+    pub queue_timeout_rejected: u64,
     pub contract_submit_ns: BTreeMap<u32, HistStats>,
 }
 
@@ -124,8 +142,14 @@ impl Default for GroupMetrics {
             replication_rpc_ns: LatencyHist::compact(),
             wal_flush_ns: LatencyHist::compact(),
             commit_to_apply_ns: LatencyHist::compact(),
+            snapshot_build_ns: LatencyHist::compact(),
+            snapshot_freeze_ns: LatencyHist::compact(),
+            snapshot_rpc_ns: LatencyHist::compact(),
+            snapshot_bytes_last: AtomicU64::new(0),
+            snapshot_rpc_errors: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             future_timestamp_rejected: AtomicU64::new(0),
+            queue_timeout_rejected: AtomicU64::new(0),
             contracts: Mutex::default(),
         }
     }
@@ -149,8 +173,14 @@ impl GroupMetrics {
             replication_rpc_ns: self.replication_rpc_ns.snapshot(),
             wal_flush_ns: self.wal_flush_ns.snapshot(),
             commit_to_apply_ns: self.commit_to_apply_ns.snapshot(),
+            snapshot_build_ns: self.snapshot_build_ns.snapshot(),
+            snapshot_freeze_ns: self.snapshot_freeze_ns.snapshot(),
+            snapshot_rpc_ns: self.snapshot_rpc_ns.snapshot(),
+            snapshot_bytes_last: self.snapshot_bytes_last.load(Ordering::Relaxed),
+            snapshot_rpc_errors: self.snapshot_rpc_errors.load(Ordering::Relaxed),
             write_errors: self.write_errors.load(Ordering::Relaxed),
             future_timestamp_rejected: self.future_timestamp_rejected.load(Ordering::Relaxed),
+            queue_timeout_rejected: self.queue_timeout_rejected.load(Ordering::Relaxed),
             contract_submit_ns: self
                 .contracts
                 .lock()

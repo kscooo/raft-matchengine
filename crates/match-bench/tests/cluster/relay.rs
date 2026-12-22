@@ -1,4 +1,5 @@
 use super::*;
+use match_raft::BatcherError;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
@@ -52,6 +53,103 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     wait_until!(g.state_machine.confirmed_watermark().await == last);
     assert_eq!(sink.downstream.snapshot_events(), expected(&cmds));
     assert_eq!(sink.downstream.duplicate_event_count(), 0);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() {
+    let sink = Sink::new(MemoryDownstream::new());
+    let mut n = node(1, &InMemoryRouter::new(Telemetry::new()));
+    let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
+    opts.relay_channel_capacity = 1;
+    opts.batcher_config.max_queue_wait = Duration::from_secs(2);
+    n.add_contract_group(opts, Some(sink.clone()), None)
+        .await
+        .unwrap();
+    bootstrap(&n).await;
+    let g = n.group(1).unwrap();
+    let batcher = g.batcher(1).unwrap();
+    let send = |cmd| {
+        let batcher = batcher.clone();
+        tokio::spawn(async move { batcher.submit(cmd).await })
+    };
+    for id in [1, 2] {
+        submit(g, order(id, Side::Ask)).await;
+    }
+    let ready = submit(g, order(3, Side::Ask)).await;
+    wait_until!(g.state_machine.confirmed_watermark().await == ready);
+
+    sink.blocked.store(true, Ordering::SeqCst);
+    submit(g, order(4, Side::Ask)).await;
+    wait_until!(sink.attempts.lock().last() > Some(&ready));
+    let queued = submit(g, order(5, Side::Ask)).await;
+    let stalled = send(order(6, Side::Ask));
+    wait_until!(g.state_machine.book_applied_index().await > queued);
+
+    let ioc = limit(7, Side::Bid, 100, 1, TimeInForce::Ioc);
+    let market = MatchCommand::PlaceMarket {
+        order_id: 8,
+        user_id: 8,
+        side: Side::Bid,
+        qty: 1,
+        slippage_bps: 0,
+        price_limit: None,
+        timestamp_ns: 8,
+    };
+    let expired = [send(ioc), send(market)];
+    let cancel = send(MatchCommand::CancelOrder {
+        order_id: 1,
+        user_id: 1,
+    });
+    sleep(Duration::from_millis(2_200)).await;
+    let recent: Vec<_> = (100..400)
+        .map(|id| send(limit(id, Side::Ask, 200, 1, TimeInForce::Gtc)))
+        .collect();
+    wait_until!(n.telemetry.snapshot().commands_submitted == 309);
+    assert_eq!(g.state_machine.active_orders().await, 6);
+    sink.blocked.store(false, Ordering::SeqCst);
+
+    for reply in expired {
+        assert!(matches!(
+            timeout(WAIT, reply).await.unwrap().unwrap(),
+            Err(BatcherError::QueueTimeout)
+        ));
+    }
+    for reply in [stalled, cancel].into_iter().chain(recent) {
+        let r = timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
+        assert_eq!((r.rejection, r.trades_executed), (None, 0));
+    }
+    assert_eq!(g.state_machine.active_orders().await, 305);
+    let metrics = &n.telemetry.snapshot().groups[&1];
+    assert_eq!(metrics.queue_timeout_rejected, 2);
+    assert_eq!(metrics.write_errors, 0);
+    assert!(metrics.batch_size.max > 256);
+
+    for cmd in [ioc, market] {
+        let r = timeout(WAIT, g.submit(cmd)).await.unwrap().unwrap();
+        assert_eq!((r.rejection, r.trades_executed), (None, 1));
+    }
+    let last = submit(g, order(9, Side::Ask)).await;
+    wait_until!(g.state_machine.confirmed_watermark().await == last);
+    sink.downstream.assert_contiguous_no_gaps().unwrap();
+    let events = sink.downstream.snapshot_events();
+    let trades: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            MatchEvent::TradeExecuted {
+                maker_order_id,
+                taker_order_id,
+                ..
+            } => Some((*maker_order_id, *taker_order_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(trades, [(2, 7), (3, 8)]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MatchEvent::OrderRejected { .. }))
+    );
     n.shutdown().await;
 }
 
@@ -165,7 +263,7 @@ async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
         fn deliver(&self, batch: &DownstreamBatch) -> bool {
             self.attempts
                 .lock()
-                .push((batch.log_index, batch.events.clone()));
+                .push((batch.log_index, batch.events.to_vec()));
             self.mq.deliver(batch) && self.ack.load(Ordering::Acquire)
         }
     }

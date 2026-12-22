@@ -1,7 +1,13 @@
+mod support;
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use match_core::{MatchCommand, OrderBook, Side, TimeInForce};
 
+#[global_allocator]
+static GLOBAL: support::Allocator = support::Allocator;
+
 fn bench_orderbook(c: &mut Criterion) {
+    eprintln!("allocator={}", support::NAME);
     c.bench_function("orderbook_place_and_cancel_5000_depth", |b| {
         let mut book = OrderBook::new(1, 32_768);
         let mut events = Vec::with_capacity(64);

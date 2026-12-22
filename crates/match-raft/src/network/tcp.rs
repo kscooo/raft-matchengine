@@ -2,9 +2,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Cursor};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{Lane, PeerInfo};
+use crate::storage::snapshot::{CHUNK, SnapshotSpool};
+use bytes::Bytes;
 use futures::TryStreamExt;
 use match_telemetry::{Telemetry, monotonic_ns};
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -14,6 +17,7 @@ use openraft::raft::{
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +39,11 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io:
         ));
     }
     let len = payload.len() as u32;
+    if payload.len() >= 64 * 1024 {
+        w.write_all(&len.to_be_bytes()).await?;
+        w.write_all(payload).await?;
+        return w.flush().await;
+    }
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(payload);
@@ -57,6 +66,72 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+struct Outbound {
+    id: u64,
+    deadline: tokio::time::Instant,
+    frame: Vec<u8>,
+    body: Option<Bytes>,
+}
+
+impl Outbound {
+    async fn write(&self, writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
+        write_frame(writer, &self.frame).await?;
+        if let Some(body) = &self.body {
+            let mut digest = Sha256::new().chain_update(&self.frame);
+            for chunk in body.chunks(CHUNK) {
+                digest.update(chunk);
+                write_frame(writer, chunk).await?;
+            }
+            writer.write_all(&digest.finalize()).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+async fn receive_snapshot(
+    reader: &mut (impl AsyncReadExt + Unpin),
+    frame: &[u8],
+    mut left: u64,
+    mut spool: Option<SnapshotSpool>,
+) -> io::Result<Bytes> {
+    if left == 0 || left > (8u64 << 30) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot size",
+        ));
+    }
+    let mut digest = Sha256::new().chain_update(frame);
+    let mut buf = vec![0; left.min(CHUNK as u64) as usize];
+    while left != 0 {
+        let n = left.min(CHUNK as u64) as usize;
+        if reader.read_u32().await? as usize != n {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong snapshot chunk length",
+            ));
+        }
+        reader.read_exact(&mut buf[..n]).await?;
+        digest.update(&buf[..n]);
+        if let Some(spool) = &mut spool {
+            spool.append(&buf[..n]).await?;
+        }
+        left -= n as u64;
+    }
+    let mut checksum = [0; 32];
+    reader.read_exact(&mut checksum).await?;
+    if checksum[..] != digest.finalize()[..] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot transfer checksum mismatch",
+        ));
+    }
+    match spool {
+        Some(spool) => spool.finish().await,
+        None => Ok(Bytes::new()),
+    }
+}
+
 type Pending = Arc<parking_lot::Mutex<HashMap<u64, (GroupId, oneshot::Sender<RaftWireResponse>)>>>;
 type Slots = HashMap<(NodeId, NodeId, Lane), Arc<Mutex<Option<Arc<Connection>>>>>;
 
@@ -72,7 +147,7 @@ impl Drop for InFlight<'_> {
 }
 
 struct Connection {
-    outbound: mpsc::Sender<(u64, tokio::time::Instant, Vec<u8>)>,
+    outbound: mpsc::Sender<Outbound>,
     pending: Pending,
     next: AtomicU64,
     capacity: Semaphore,
@@ -83,8 +158,7 @@ impl Connection {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = stream.into_split();
-        let (outbound, mut queue) =
-            mpsc::channel::<(u64, tokio::time::Instant, Vec<u8>)>(MAX_IN_FLIGHT);
+        let (outbound, mut queue) = mpsc::channel::<Outbound>(MAX_IN_FLIGHT);
         let pending: Pending = Default::default();
         let calls = pending.clone();
         tokio::spawn(async move {
@@ -104,12 +178,12 @@ impl Connection {
                 }
             };
             let write = async {
-                while let Some((id, deadline, bytes)) = queue.recv().await {
-                    if !calls.lock().contains_key(&id) {
+                while let Some(call) = queue.recv().await {
+                    if !calls.lock().contains_key(&call.id) {
                         continue;
                     }
                     if !matches!(
-                        tokio::time::timeout_at(deadline, write_frame(&mut writer, &bytes)).await,
+                        tokio::time::timeout_at(call.deadline, call.write(&mut writer)).await,
                         Ok(Ok(()))
                     ) {
                         break;
@@ -135,7 +209,11 @@ impl Connection {
     ) -> io::Result<RaftWireResponse> {
         let _permit = self.capacity.acquire().await.map_err(io::Error::other)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let bytes = rmp_serde::to_vec(&(id, req)).map_err(io::Error::other)?;
+        let frame = rmp_serde::to_vec(&(id, req)).map_err(io::Error::other)?;
+        let body = match req {
+            RaftWireRequest::SnapshotStream { data, .. } => Some(data.clone()),
+            _ => None,
+        };
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, (req.group_id(), tx));
         let _guard = InFlight {
@@ -143,7 +221,12 @@ impl Connection {
             pending: &self.pending,
         };
         self.outbound
-            .send((id, deadline, bytes))
+            .send(Outbound {
+                id,
+                deadline,
+                frame,
+                body,
+            })
             .await
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         rx.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
@@ -352,11 +435,13 @@ impl GroupRouter for TcpRouter {
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let req = RaftWireRequest::FullSnapshot {
+        let data = snapshot.snapshot.into_inner();
+        let req = RaftWireRequest::SnapshotStream {
             group_id,
             vote,
             meta: snapshot.meta,
-            data: snapshot.snapshot.into_inner().to_vec(),
+            len: data.len() as u64,
+            data,
         };
         let send = self.send_rpc(from, target, option, &req);
         let resp = tokio::select! {
@@ -404,9 +489,16 @@ impl GroupRouter for TcpRouter {
     }
 }
 
+pub struct DispatchTarget {
+    pub(crate) raft: MatchRaft,
+    pub(crate) snapshot_dir: Option<PathBuf>,
+}
+
+pub type DispatchTable = Arc<RwLock<HashMap<GroupId, Arc<DispatchTarget>>>>;
+
 pub async fn spawn_tcp_server(
     bind_addr: SocketAddr,
-    groups: Arc<RwLock<HashMap<GroupId, MatchRaft>>>,
+    groups: DispatchTable,
 ) -> io::Result<(SocketAddr, JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -427,27 +519,31 @@ pub async fn spawn_tcp_server(
     Ok((local_addr, handle))
 }
 
-async fn serve_connection(
-    stream: TcpStream,
-    groups: Arc<RwLock<HashMap<GroupId, MatchRaft>>>,
-) -> io::Result<()> {
+async fn serve_connection(stream: TcpStream, groups: DispatchTable) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (reader, mut writer) = stream.into_split();
-    let incoming = futures::stream::try_unfold(reader, |mut reader| async move {
-        let frame = read_frame(&mut reader).await?;
-        Ok::<_, io::Error>(Some((frame, reader)))
+    let incoming = futures::stream::try_unfold(reader, |mut reader| {
+        let groups = groups.clone();
+        async move {
+            let frame = read_frame(&mut reader).await?;
+            let (id, mut req): (u64, RaftWireRequest) =
+                rmp_serde::from_slice(&frame).map_err(io::Error::other)?;
+            let target = groups.read().get(&req.group_id()).cloned();
+            if let RaftWireRequest::SnapshotStream { len, data, .. } = &mut req {
+                let spool = match &target {
+                    Some(group) => Some(SnapshotSpool::new(group.snapshot_dir.clone()).await?),
+                    None => None,
+                };
+                *data = receive_snapshot(&mut reader, &frame, *len, spool).await?;
+            }
+            Ok::<_, io::Error>(Some(((id, target, req), reader)))
+        }
     });
     let replies = incoming
-        .map_ok(|frame| {
-            let groups = groups.clone();
-            async move {
-                let (id, req): (u64, RaftWireRequest) =
-                    rmp_serde::from_slice(&frame).map_err(io::Error::other)?;
-                drop(frame);
-                let group = req.group_id();
-                let reply = dispatch_wire_request(&groups, req).await;
-                rmp_serde::to_vec(&(id, group, reply)).map_err(io::Error::other)
-            }
+        .map_ok(|(id, target, req)| async move {
+            let group = req.group_id();
+            let reply = dispatch_wire_request(target.as_ref().map(|g| &g.raft), req).await;
+            rmp_serde::to_vec(&(id, group, reply)).map_err(io::Error::other)
         })
         .try_buffer_unordered(MAX_IN_FLIGHT);
     tokio::pin!(replies);
@@ -458,12 +554,11 @@ async fn serve_connection(
 }
 
 async fn dispatch_wire_request(
-    groups: &Arc<RwLock<HashMap<GroupId, MatchRaft>>>,
+    target: Option<&MatchRaft>,
     req: RaftWireRequest,
 ) -> RaftWireResponse {
     match req {
         RaftWireRequest::PeerInfo { group_id } => {
-            let target = groups.read().get(&group_id).cloned();
             let info = match target {
                 Some(raft) => raft
                     .with_state_machine(|sm| Box::pin(async move { sm.peer_info() }))
@@ -473,68 +568,52 @@ async fn dispatch_wire_request(
             };
             RaftWireResponse::PeerInfo(info)
         }
-        RaftWireRequest::AppendEntries { group_id, rpc } => {
-            let maybe = groups.read().get(&group_id).cloned();
-            match maybe {
-                Some(raft) => match raft.append_entries(rpc).await {
-                    Ok(r) => RaftWireResponse::AppendEntries(Ok(AppendReply::from(r))),
-                    Err(e) => RaftWireResponse::AppendEntries(Err(e.to_string())),
-                },
-                None => RaftWireResponse::AppendEntries(Err(format!("group {group_id} not found"))),
-            }
-        }
-        RaftWireRequest::Vote { group_id, rpc } => {
-            let maybe = groups.read().get(&group_id).cloned();
-            match maybe {
-                Some(raft) => match raft.vote(rpc).await {
-                    Ok(r) => RaftWireResponse::Vote(Ok(r)),
-                    Err(e) => RaftWireResponse::Vote(Err(e.to_string())),
-                },
-                None => RaftWireResponse::Vote(Err(format!("group {group_id} not found"))),
-            }
-        }
-        RaftWireRequest::PreVote { group_id, rpc } => {
-            let maybe = groups.read().get(&group_id).cloned();
-            match maybe {
-                Some(raft) => match raft.pre_vote(rpc).await {
-                    Ok(r) => RaftWireResponse::PreVote(Ok(r)),
-                    Err(e) => RaftWireResponse::PreVote(Err(e.to_string())),
-                },
-                None => RaftWireResponse::PreVote(Err(format!("group {group_id} not found"))),
-            }
-        }
-        RaftWireRequest::FullSnapshot {
+        RaftWireRequest::AppendEntries { group_id, rpc } => match target {
+            Some(raft) => match raft.append_entries(rpc).await {
+                Ok(r) => RaftWireResponse::AppendEntries(Ok(AppendReply::from(r))),
+                Err(e) => RaftWireResponse::AppendEntries(Err(e.to_string())),
+            },
+            None => RaftWireResponse::AppendEntries(Err(format!("group {group_id} not found"))),
+        },
+        RaftWireRequest::Vote { group_id, rpc } => match target {
+            Some(raft) => match raft.vote(rpc).await {
+                Ok(r) => RaftWireResponse::Vote(Ok(r)),
+                Err(e) => RaftWireResponse::Vote(Err(e.to_string())),
+            },
+            None => RaftWireResponse::Vote(Err(format!("group {group_id} not found"))),
+        },
+        RaftWireRequest::PreVote { group_id, rpc } => match target {
+            Some(raft) => match raft.pre_vote(rpc).await {
+                Ok(r) => RaftWireResponse::PreVote(Ok(r)),
+                Err(e) => RaftWireResponse::PreVote(Err(e.to_string())),
+            },
+            None => RaftWireResponse::PreVote(Err(format!("group {group_id} not found"))),
+        },
+        RaftWireRequest::SnapshotStream {
             group_id,
             vote,
             meta,
             data,
-        } => {
-            let maybe = groups.read().get(&group_id).cloned();
-            match maybe {
-                Some(raft) => {
-                    let snap = Snapshot {
-                        meta,
-                        snapshot: Cursor::new(data.into()),
-                    };
-                    match raft.install_full_snapshot(vote, snap).await {
-                        Ok(r) => RaftWireResponse::FullSnapshot(Ok(r)),
-                        Err(e) => RaftWireResponse::FullSnapshot(Err(e.to_string())),
-                    }
-                }
-                None => RaftWireResponse::FullSnapshot(Err(format!("group {group_id} not found"))),
-            }
-        }
-        RaftWireRequest::TransferLeader { group_id, req } => {
-            let maybe = groups.read().get(&group_id).cloned();
-            match maybe {
-                Some(raft) => match raft.handle_transfer_leader(req).await {
-                    Ok(r) => RaftWireResponse::TransferLeader(Ok(r)),
-                    Err(e) => RaftWireResponse::TransferLeader(Err(e.to_string())),
-                },
-                None => {
-                    RaftWireResponse::TransferLeader(Err(format!("group {group_id} not found")))
+            ..
+        } => match target {
+            Some(raft) => {
+                let snap = Snapshot {
+                    meta,
+                    snapshot: Cursor::new(data),
+                };
+                match raft.install_full_snapshot(vote, snap).await {
+                    Ok(r) => RaftWireResponse::FullSnapshot(Ok(r)),
+                    Err(e) => RaftWireResponse::FullSnapshot(Err(e.to_string())),
                 }
             }
-        }
+            None => RaftWireResponse::FullSnapshot(Err(format!("group {group_id} not found"))),
+        },
+        RaftWireRequest::TransferLeader { group_id, req } => match target {
+            Some(raft) => match raft.handle_transfer_leader(req).await {
+                Ok(r) => RaftWireResponse::TransferLeader(Ok(r)),
+                Err(e) => RaftWireResponse::TransferLeader(Err(e.to_string())),
+            },
+            None => RaftWireResponse::TransferLeader(Err(format!("group {group_id} not found"))),
+        },
     }
 }

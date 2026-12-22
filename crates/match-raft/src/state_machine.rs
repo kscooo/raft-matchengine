@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bincode::Options;
 use futures::{Stream, TryStreamExt};
 use match_core::{
     ContractId, ContractRules, Depth, MatchCommand, MatchEvent, OrderBook, OrderBookSnapshot,
@@ -29,6 +28,7 @@ use crate::storage::snapshot::{SnapshotChannel, StoredSnapshot};
 use crate::storage::traced_log::CommitTimes;
 use crate::storage::{S3Snapshots, WalLogStore};
 
+mod codec;
 mod exchange;
 
 const GROUP_CONFIG_VERSION: u32 = 5;
@@ -46,13 +46,20 @@ pub struct DownstreamBatch {
     pub log_index: u64,
     pub contract_id: ContractId,
     pub trace_batch_id: u64,
-    pub events: Vec<MatchEvent>,
+    pub events: Arc<[MatchEvent]>,
+}
+
+struct PendingBatch {
+    index: u64,
+    contract_id: ContractId,
+    commands: Vec<MatchCommand>,
+    events: Option<Arc<[MatchEvent]>>,
 }
 
 pub type MarketDataSink = Arc<dyn Fn(u64, &[PublicMarketEvent]) + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateMachineSnapshot {
+#[derive(Debug, PartialEq, Eq)]
+struct StateMachineSnapshot {
     pub group_id: GroupId,
     pub config_id: [u8; 32],
     pub books: BTreeMap<ContractId, OrderBookSnapshot>,
@@ -68,7 +75,7 @@ struct StateMachineInner {
     books: BTreeMap<ContractId, OrderBook>,
     book_applied_index: u64,
     confirmed_watermark: u64,
-    pending: VecDeque<(u64, ContractId, Vec<MatchCommand>)>,
+    pending: VecDeque<PendingBatch>,
     event_buf: Vec<MatchEvent>,
     public_buf: Vec<PublicMarketEvent>,
     current_snapshot: Option<Arc<StoredSnapshot>>,
@@ -156,6 +163,7 @@ impl MatchStateMachine {
         s3: Option<&S3Snapshots>,
     ) -> anyhow::Result<()> {
         let path = Arc::new(path);
+        self.snapshot_file = Some(path.clone());
         let local = StoredSnapshot::load(path.clone()).await;
         let purged = wal.get_log_state().await?.last_purged_log_id;
         let current = match (local, purged, s3) {
@@ -167,15 +175,13 @@ impl MatchStateMachine {
                     .await?
                     .map_or(id.index, |c| c.index.max(id.index));
                 let recovered = self.recover_from_s3(remote, id, committed).await?;
-                recovered.persist(Some(path.clone())).await?;
-                Some(recovered)
+                Some(self.persist_snapshot(recovered).await?)
             }
             (local, _, _) => local?,
         };
         let mut inner = self.inner.lock();
         inner.current_snapshot = current;
         inner.replaying_wal = true;
-        self.snapshot_file = Some(path);
         Ok(())
     }
 
@@ -183,6 +189,36 @@ impl MatchStateMachine {
         let mut inner = self.inner.lock();
         inner.metrics_rx = Some(rx);
         inner.replaying_wal = false;
+    }
+
+    async fn persist_snapshot(
+        &self,
+        snapshot: Arc<StoredSnapshot>,
+    ) -> io::Result<Arc<StoredSnapshot>> {
+        let Some(path) = self.snapshot_file.clone() else {
+            return Ok(snapshot);
+        };
+        let owner = self.recovery_log.clone();
+        tokio::task::spawn_blocking(move || {
+            let _owner = owner;
+            snapshot.persist(&path)
+        })
+        .await?
+    }
+
+    pub(crate) fn snapshot_dir(&self) -> Option<PathBuf> {
+        self.snapshot_file.as_ref()?.parent().map(PathBuf::from)
+    }
+
+    pub(crate) fn snapshot_progress(&self) -> (Option<LogId>, Option<LogId>) {
+        let inner = self.inner.lock();
+        (
+            inner.last_applied_log,
+            inner
+                .current_snapshot
+                .as_ref()
+                .and_then(|s| s.meta.last_log_id),
+        )
     }
 
     pub fn role(&self) -> NodeRole {
@@ -444,88 +480,13 @@ impl MatchStateMachine {
                 log_index,
                 contract_id,
                 trace_batch_id,
-                events: inner.event_buf.clone(),
+                events: inner.event_buf.as_slice().into(),
             })
         } else {
             None
         };
 
         (responses, downstream)
-    }
-
-    async fn restore_confirmed_book(&self) -> io::Result<()> {
-        let _stable_prefix = self.snapshot_lock.lock().await;
-        let (snapshot, watermark) = {
-            let inner = self.inner.lock();
-            (inner.current_snapshot.clone(), inner.confirmed_watermark)
-        };
-        let mut scratch = Vec::new();
-        let (mut books, mut applied, mut first) = if let Some(snapshot) = snapshot {
-            let snap = self.decode_snapshot(&snapshot.meta, &snapshot.data)?;
-            if snap.confirmed_watermark > watermark {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "snapshot ahead of local ACK",
-                ));
-            }
-            let mut books = self.load_books(&snap)?;
-            let mut applied = snap.book_applied_index;
-            for (index, contract, commands) in snap.pending {
-                if index > watermark {
-                    break;
-                }
-                scratch.clear();
-                for cmd in commands {
-                    books
-                        .get_mut(&contract)
-                        .expect("validated contract")
-                        .execute(cmd, &mut scratch);
-                }
-                applied = index;
-            }
-            (books, applied, snapshot.index() + 1)
-        } else {
-            (Self::empty_books(&self.rules, self.min_pool_capacity), 0, 1)
-        };
-
-        while first <= watermark {
-            let log = self
-                .recovery_log
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing recovery log"))?;
-            let last = first.saturating_add(255).min(watermark);
-            for entry in log.entries(first, last).await? {
-                let index = entry.index();
-                if let EntryPayload::Normal(RaftPayload::Batch {
-                    contract_id: contract,
-                    config_id,
-                    commands,
-                    ..
-                }) = entry.payload
-                {
-                    self.check_batch(contract, config_id)?;
-                    scratch.clear();
-                    for cmd in commands {
-                        books
-                            .get_mut(&contract)
-                            .expect("validated contract")
-                            .execute(cmd, &mut scratch);
-                    }
-                    applied = index;
-                }
-            }
-            first = last + 1;
-        }
-        if applied != watermark {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incomplete confirmed prefix",
-            ));
-        }
-        let mut inner = self.inner.lock();
-        inner.books = books;
-        inner.book_applied_index = applied;
-        Ok(())
     }
 
     fn transition(&self, inner: &mut StateMachineInner, term: Option<u64>) -> Vec<DownstreamBatch> {
@@ -541,14 +502,31 @@ impl MatchStateMachine {
         }
 
         let start_ns = monotonic_ns();
-        let pending = std::mem::take(&mut inner.pending);
+        let mut pending = std::mem::take(&mut inner.pending);
         let mut batches = Vec::with_capacity(pending.len());
         let mut drained_cmds = 0;
-        for (idx, contract, cmds) in &pending {
-            drained_cmds += cmds.len() as u64;
-            let (_, batch) = self.execute_batch(inner, *idx, *contract, 0, cmds, Some(term), false);
-            if let Some(batch) = batch {
-                batches.push(batch);
+        for p in &mut pending {
+            drained_cmds += p.commands.len() as u64;
+            if p.index > inner.book_applied_index {
+                let (_, batch) = self.execute_batch(
+                    inner,
+                    p.index,
+                    p.contract_id,
+                    0,
+                    &p.commands,
+                    Some(term),
+                    false,
+                );
+                p.events = batch.map(|b| b.events);
+            }
+            if let Some(events) = &p.events {
+                batches.push(DownstreamBatch {
+                    leader_term: term,
+                    log_index: p.index,
+                    contract_id: p.contract_id,
+                    trace_batch_id: 0,
+                    events: events.clone(),
+                });
             }
         }
         inner.pending = pending;
@@ -565,25 +543,47 @@ impl MatchStateMachine {
         while inner
             .pending
             .front()
-            .is_some_and(|(idx, _, _)| *idx <= inner.confirmed_watermark)
+            .is_some_and(|p| p.index <= inner.confirmed_watermark)
         {
-            let (idx, contract, cmds) = inner.pending.pop_front().expect("front exists");
+            let p = inner.pending.pop_front().expect("front exists");
             if inner.leader_term.is_none() {
-                self.execute_batch(inner, idx, contract, 0, &cmds, None, false);
+                self.execute_batch(inner, p.index, p.contract_id, 0, &p.commands, None, false);
             }
         }
     }
 
+    fn freeze_snapshot(&self) -> (SnapshotMeta, StateMachineSnapshot) {
+        let inner = self.inner.lock();
+        let freeze = monotonic_ns();
+        let meta = SnapshotMeta {
+            last_log_id: inner.last_applied_log,
+            last_membership: inner.last_membership.clone(),
+        };
+        let snapshot = StateMachineSnapshot {
+            group_id: self.group_id,
+            config_id: self.config_id,
+            books: inner
+                .books
+                .iter()
+                .map(|(&id, b)| (id, b.to_snapshot()))
+                .collect(),
+            book_applied_index: inner.book_applied_index,
+            confirmed_watermark: inner.confirmed_watermark,
+            pending: inner
+                .pending
+                .iter()
+                .map(|p| (p.index, p.contract_id, p.commands.clone()))
+                .collect(),
+        };
+        drop(inner);
+        self.group_metrics
+            .snapshot_freeze_ns
+            .record(monotonic_ns().saturating_sub(freeze));
+        (meta, snapshot)
+    }
+
     fn check_header(&self, data: &[u8]) -> io::Result<()> {
-        let (group, config): (GroupId, [u8; 32]) = bincode::deserialize_from(data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if group != self.group_id || config != self.config_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "wrong snapshot group or configuration",
-            ));
-        }
-        Ok(())
+        codec::check_header(data, self.group_id, self.config_id).map(|_| ())
     }
 
     fn decode_snapshot(
@@ -591,12 +591,7 @@ impl MatchStateMachine {
         meta: &SnapshotMeta,
         data: &[u8],
     ) -> io::Result<StateMachineSnapshot> {
-        self.check_header(data)?;
-        let snap: StateMachineSnapshot = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .reject_trailing_bytes()
-            .deserialize(data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let snap = codec::decode(data, self.group_id, self.config_id)?;
         let last = meta.last_log_id.map_or(0, |id| id.index);
         let mut previous = snap.confirmed_watermark;
         if snap.books.len() != self.rules.len()
@@ -643,47 +638,34 @@ impl RaftSnapshotBuilder<TypeConfig> for MatchStateMachine {
         }
         let start_ns = monotonic_ns();
         let _publish = self.snapshot_lock.lock().await;
-        let (meta, sm_snap) = {
-            let inner = self.inner.lock();
-            let meta = SnapshotMeta {
-                last_log_id: inner.last_applied_log,
-                last_membership: inner.last_membership.clone(),
-            };
-            let snapshot = StateMachineSnapshot {
-                group_id: self.group_id,
-                config_id: self.config_id,
-                books: inner
-                    .books
-                    .iter()
-                    .map(|(&id, b)| (id, b.to_snapshot()))
-                    .collect(),
-                book_applied_index: inner.book_applied_index,
-                confirmed_watermark: inner.confirmed_watermark,
-                pending: inner.pending.iter().cloned().collect(),
-            };
-            (meta, snapshot)
-        };
         let sm = self.clone();
         let (stored, watermark) = tokio::task::spawn_blocking(move || {
-            let data = bytes::Bytes::from(bincode::serialize(&sm_snap).map_err(io::Error::other)?);
-            let decoded = sm.decode_snapshot(&meta, &data)?;
-            if decoded != sm_snap {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "snapshot round-trip mismatch",
-                ));
-            }
-            Ok((
-                Arc::new(StoredSnapshot { meta, data }),
-                decoded.confirmed_watermark,
-            ))
+            let (meta, sm_snap) = sm.freeze_snapshot();
+            let stored = StoredSnapshot::build(
+                meta,
+                sm.snapshot_file.as_deref().map(PathBuf::as_path),
+                |w| codec::encode(w, &sm_snap),
+                |meta, data| {
+                    if sm.decode_snapshot(meta, data)? != sm_snap {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "snapshot round-trip mismatch",
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, io::Error>((stored, sm_snap.confirmed_watermark))
         })
         .await??;
-        stored.persist(self.snapshot_file.clone()).await?;
         self.inner.lock().current_snapshot = Some(stored.clone());
         self.announce(stored.clone(), watermark);
 
         let dur = monotonic_ns().saturating_sub(start_ns);
+        self.group_metrics.snapshot_build_ns.record(dur);
+        self.group_metrics
+            .snapshot_bytes_last
+            .store(stored.data.len() as u64, Ordering::Relaxed);
         self.telemetry.snapshot_build_ns.record(dur);
         self.telemetry
             .snapshot_bytes_last
@@ -717,19 +699,9 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
                 .as_ref()
                 .and_then(|times| times.lock().applied(index));
 
-            let (leader_term, rollback) = {
-                let inner = self.inner.lock();
-                let term = self.leader_term(&inner, &log_id);
-                let rollback = inner.leader_term.is_some()
-                    && inner.leader_term != term
-                    && inner.book_applied_index > inner.confirmed_watermark;
-                (term, rollback)
-            };
-            if rollback {
-                self.restore_confirmed_book().await?;
-            }
             let (response, to_relay) = {
                 let mut inner = self.inner.lock();
+                let leader_term = self.leader_term(&inner, &log_id);
                 inner.last_applied_log = Some(log_id);
 
                 let mut relay_batches = self.transition(&mut inner, leader_term);
@@ -768,6 +740,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
                         self.check_batch(contract_id, config_id)?;
                         let market_data = self.role == NodeRole::MarketDataLearner;
                         let unconfirmed = index > inner.confirmed_watermark;
+                        let mut events = None;
                         if leader_term.is_some() || market_data || !unconfirmed {
                             let emit_market_data = market_data && !inner.replaying_wal;
                             if leader_term.is_some()
@@ -790,12 +763,18 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
                                 emit_market_data,
                             );
                             if let Some(batch) = batch {
+                                events = Some(batch.events.clone());
                                 relay_batches.push(batch);
                             }
                             resp = results;
                         }
                         if !market_data && unconfirmed {
-                            inner.pending.push_back((index, contract_id, commands));
+                            inner.pending.push_back(PendingBatch {
+                                index,
+                                contract_id,
+                                commands,
+                                events,
+                            });
                             if leader_term.is_none() {
                                 Telemetry::update_peak(
                                     &self.telemetry.follower_pending_peak,
@@ -830,57 +809,77 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let _publish = self.snapshot_lock.lock().await;
-        let data = snapshot.into_inner();
-        let sm_snap = self.decode_snapshot(meta, &data)?;
-        let market_data = self.role == NodeRole::MarketDataLearner;
-        let replaying_wal = {
-            let inner = self.inner.lock();
-            if sm_snap.confirmed_watermark < inner.confirmed_watermark
-                || meta.last_log_id < inner.last_applied_log
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stale recovery snapshot",
-                ));
-            }
-            inner.replaying_wal
-        };
-
-        let mut books = self.load_books(&sm_snap)?;
-        let mut book_applied_index = sm_snap.book_applied_index;
-        let mut pending: VecDeque<_> = sm_snap.pending.into();
-        if market_data {
-            let mut scratch = Vec::new();
-            for (idx, contract, cmds) in pending.drain(..) {
-                scratch.clear();
-                for cmd in cmds {
-                    books
-                        .get_mut(&contract)
-                        .expect("validated contract")
-                        .execute(cmd, &mut scratch);
-                }
-                book_applied_index = idx;
-            }
-        }
-
         let stored = Arc::new(StoredSnapshot {
             meta: meta.clone(),
-            data,
+            data: snapshot.into_inner(),
         });
-        if !replaying_wal {
-            stored.persist(self.snapshot_file.clone()).await?;
-        }
+        let sm = self.clone();
+        let source = stored.clone();
+        let (books, book_applied_index, watermark, pending, replaying_wal) =
+            tokio::task::spawn_blocking(move || {
+                let snap = sm.decode_snapshot(&source.meta, &source.data)?;
+                let replaying_wal = {
+                    let inner = sm.inner.lock();
+                    if snap.confirmed_watermark < inner.confirmed_watermark
+                        || source.meta.last_log_id < inner.last_applied_log
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stale recovery snapshot",
+                        ));
+                    }
+                    inner.replaying_wal
+                };
+                let mut books = sm.load_books(&snap)?;
+                let mut applied = snap.book_applied_index;
+                let mut pending = VecDeque::new();
+                if sm.role == NodeRole::MarketDataLearner {
+                    let mut scratch = Vec::new();
+                    for (idx, contract, cmds) in snap.pending {
+                        scratch.clear();
+                        for cmd in cmds {
+                            books
+                                .get_mut(&contract)
+                                .expect("validated contract")
+                                .execute(cmd, &mut scratch);
+                        }
+                        applied = idx;
+                    }
+                } else {
+                    pending.extend(snap.pending.into_iter().map(
+                        |(index, contract_id, commands)| PendingBatch {
+                            index,
+                            contract_id,
+                            commands,
+                            events: None,
+                        },
+                    ));
+                }
+                Ok((
+                    books,
+                    applied,
+                    snap.confirmed_watermark,
+                    pending,
+                    replaying_wal,
+                ))
+            })
+            .await??;
+        let stored = if replaying_wal {
+            stored
+        } else {
+            self.persist_snapshot(stored).await?
+        };
         let mut inner = self.inner.lock();
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.leader_term = None;
         inner.books = books;
         inner.book_applied_index = book_applied_index;
-        inner.confirmed_watermark = sm_snap.confirmed_watermark;
+        inner.confirmed_watermark = watermark;
         inner.pending = pending;
         inner.current_snapshot = Some(stored.clone());
         if replaying_wal && self.role == NodeRole::SnapshotLearner {
-            self.announce(stored, sm_snap.confirmed_watermark);
+            self.announce(stored, watermark);
         }
         Ok(())
     }

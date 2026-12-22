@@ -246,6 +246,8 @@ async fn restart_rebuilds_user_counts_from_snapshot_and_wal_tail() {
     let producer = l.group(1).unwrap();
     let ask = |id| by_user(1, order(id, Side::Ask));
     let first = submit(g, ask(1)).await;
+    let other = |id| by_user(u64::MAX, limit(id, Side::Ask, 99, 1, TimeInForce::Gtc));
+    submit(g, other(20)).await;
     let second = submit(g, ask(2)).await;
     wait_until!(producer.state_machine.confirmed_watermark().await == second);
     producer.raft.trigger().snapshot().await.unwrap();
@@ -282,10 +284,68 @@ async fn restart_rebuilds_user_counts_from_snapshot_and_wal_tail() {
         g.submit(ask(4)).await.unwrap().rejection,
         Some(RejectReason::OpenOrderLimitExceeded)
     );
+    assert_eq!(g.submit(other(21)).await.unwrap().rejection, None);
+    assert_eq!(
+        g.submit(other(22)).await.unwrap().rejection,
+        Some(RejectReason::OpenOrderLimitExceeded)
+    );
     assert_eq!(g.submit(cancel(2, 1)).await.unwrap().rejection, None);
     let r = g.submit(ask(5)).await.unwrap();
     assert_eq!(r.rejection, None);
     wait_until!(g.state_machine.confirmed_watermark().await == r.applied_log_index);
     assert_eq!(mq.assert_contiguous_no_gaps().unwrap(), r.last_seq);
     n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recycled_counters_isolate_returning_and_new_users_after_a_sweep() {
+    let (v, l, mq) = matching_pair(rules(2)).await;
+    let g = v.group(1).unwrap();
+    let ask = |id, user| by_user(user, order(id, Side::Ask));
+    let full = Some(RejectReason::OpenOrderLimitExceeded);
+    let owner = |i: u64| i.wrapping_mul(u64::MAX);
+    for i in 0..64 {
+        submit(g, ask(i + 1, owner(i))).await;
+    }
+    for i in 0..16 {
+        submit(g, ask(65 + i, owner(i))).await;
+    }
+    let r = g
+        .submit(by_user(7, limit(81, Side::Bid, 100, 64, TimeInForce::Fok)))
+        .await
+        .unwrap();
+    assert_eq!((r.rejection, r.trades_executed), (None, 64));
+    for i in 0..16 {
+        let returning = owner(16 + i);
+        let fresh = owner(64 + i);
+        let kept = owner(i);
+        let id = 100 + i * 10;
+        for (cmd, reason) in [
+            (ask(id, returning), None),
+            (ask(id + 1, fresh), None),
+            (ask(id + 2, kept), None),
+            (ask(id + 3, kept), full),
+            (ask(id + 4, returning), None),
+            (ask(id + 5, returning), full),
+            (cancel(id + 1, fresh), None),
+            (ask(id + 6, fresh), None),
+            (ask(id + 7, fresh), None),
+            (ask(id + 8, fresh), full),
+        ] {
+            let r = g.submit(cmd).await.unwrap();
+            assert_eq!(r.rejection, reason, "{cmd:?}");
+        }
+    }
+    let r = g
+        .submit(by_user(7, limit(300, Side::Bid, 100, 96, TimeInForce::Ioc)))
+        .await
+        .unwrap();
+    assert_eq!((r.rejection, r.trades_executed), (None, 96));
+    let f = &l.group(1).unwrap().state_machine;
+    wait_until!(f.confirmed_watermark().await == r.applied_log_index);
+    assert_eq!(f.active_orders().await, 0);
+    assert_eq!(f.state_hash().await, g.state_machine.state_hash().await);
+    assert_eq!(mq.assert_contiguous_no_gaps().unwrap(), r.last_seq);
+    v.shutdown().await;
+    l.shutdown().await;
 }

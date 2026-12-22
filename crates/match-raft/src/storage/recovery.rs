@@ -7,7 +7,7 @@ use openraft::RaftLogReader;
 use openraft::entry::RaftEntry;
 
 use super::{MemLogStore, WalLogStore};
-use crate::config::{Entry, LogId, TypeConfig};
+use crate::config::{LogId, TypeConfig};
 
 #[derive(Clone)]
 pub(crate) enum RecoveryLog {
@@ -16,28 +16,16 @@ pub(crate) enum RecoveryLog {
 }
 
 impl RecoveryLog {
-    pub async fn entries(&self, first: u64, last: u64) -> io::Result<Vec<Entry>> {
-        let entries = match self {
-            Self::Memory(store) => store.clone().try_get_log_entries(first..=last).await?,
-            Self::Wal(store) => store.clone().try_get_log_entries(first..=last).await?,
-        };
-        if entries.last().map(|e| e.index()) != Some(last)
-            || entries
-                .iter()
-                .zip(first..)
-                .any(|(entry, index)| entry.index() != index)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incomplete recovery log",
-            ));
-        }
-        Ok(entries)
-    }
-
     pub async fn contains(&self, id: LogId) -> io::Result<bool> {
-        let entries = self.entries(id.index, id.index).await?;
-        Ok(entries[0].log_id() == id)
+        let range = id.index..=id.index;
+        let entries = match self {
+            Self::Memory(store) => store.clone().try_get_log_entries(range).await?,
+            Self::Wal(store) => store.clone().try_get_log_entries(range).await?,
+        };
+        let entry = entries
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incomplete recovery log"))?;
+        Ok(entry.log_id() == id)
     }
 }
 

@@ -13,7 +13,8 @@ pub struct OrderNode {
     pub next: SlotIdx,
     pub side: Side,
     pub tif: TimeInForce,
-    pub _pad: [u8; 6],
+    pub _pad: [u8; 2],
+    pub user_slot: SlotIdx,
 }
 
 const _: () = assert!(std::mem::size_of::<OrderNode>() == 64);
@@ -32,7 +33,8 @@ impl OrderNode {
             next: next_free,
             side: Side::Bid,
             tif: TimeInForce::Gtc,
-            _pad: [0; 6],
+            _pad: [0; 2],
+            user_slot: INVALID_SLOT,
         }
     }
 }

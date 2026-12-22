@@ -22,8 +22,14 @@ impl MatchStateMachine {
         purged: LogId,
         committed: u64,
     ) -> anyhow::Result<Arc<StoredSnapshot>> {
-        let p = remote
-            .latest(self.group_id, purged.index..=committed, None)
+        let (_, p) = remote
+            .latest(
+                self.group_id,
+                purged.index..=committed,
+                None,
+                None,
+                self.snapshot_dir(),
+            )
             .await?
             .context("S3 snapshot does not cover the locally committed WAL prefix")?;
         let snapshot = p.snapshot;
@@ -41,9 +47,15 @@ impl MatchStateMachine {
                 .await?
         };
         ensure!(matches, "S3 snapshot conflicts with local WAL");
-        let decoded = self.decode_snapshot(&snapshot.meta, &snapshot.data)?;
+        let sm = self.clone();
+        let source = snapshot.clone();
+        let watermark = tokio::task::spawn_blocking(move || {
+            sm.decode_snapshot(&source.meta, &source.data)
+                .map(|s| s.confirmed_watermark)
+        })
+        .await??;
         ensure!(
-            decoded.confirmed_watermark == p.confirmed_watermark,
+            watermark == p.confirmed_watermark,
             "wrong S3 snapshot watermark"
         );
         Ok(snapshot)
@@ -86,12 +98,13 @@ impl MatchStateMachine {
             let remote = s3?;
             feed.mark_changed();
             let group_id = sm.group_id;
+            let dir = sm.snapshot_dir();
             return Some(tokio::spawn(async move {
                 while feed.changed().await.is_ok() {
                     loop {
                         let latest = feed.borrow_and_update().clone();
                         let Some(p) = latest else { break };
-                        match remote.publish(group_id, &p).await {
+                        match remote.publish(group_id, &p, dir.clone()).await {
                             Ok(()) => break,
                             Err(e) => {
                                 tracing::warn!(group_id, %e, "snapshot publication failed")
@@ -104,6 +117,7 @@ impl MatchStateMachine {
         }
         Some(tokio::spawn(async move {
             let metrics = raft.metrics();
+            let mut rejected: Option<String> = None;
             loop {
                 let current = sm
                     .inner
@@ -136,10 +150,16 @@ impl MatchStateMachine {
                         continue;
                     }
                     match remote
-                        .latest(sm.group_id, current + 1..=applied, Some(&learners))
+                        .latest(
+                            sm.group_id,
+                            current + 1..=applied,
+                            Some(&learners),
+                            rejected.as_deref(),
+                            sm.snapshot_dir(),
+                        )
                         .await
                     {
-                        Ok(v) => v,
+                        Ok(v) => v.map(|(key, p)| (Some(key), p)),
                         Err(e) => {
                             tracing::warn!(group_id = sm.group_id, %e, "cannot read learner snapshot");
                             sleep(Duration::from_secs(1)).await;
@@ -157,13 +177,19 @@ impl MatchStateMachine {
                         }
                         continue;
                     }
-                    latest
+                    latest.map(|p| (None, p))
                 };
-                if let Some(p) = candidate {
+                if let Some((key, p)) = candidate {
                     match sm.adopt(&p).await {
                         Ok(true) => (),
-                        Ok(false) => sleep(POLL).await,
+                        Ok(false) => {
+                            rejected = key;
+                            sleep(POLL).await;
+                        }
                         Err(e) => {
+                            if e.kind() == io::ErrorKind::InvalidData {
+                                rejected = key;
+                            }
                             tracing::warn!(group_id = sm.group_id, %e, "snapshot admission failed");
                             sleep(Duration::from_secs(1)).await;
                         }
@@ -209,8 +235,8 @@ impl MatchStateMachine {
                 "snapshot log identity mismatch",
             ));
         }
-        candidate.persist(self.snapshot_file.clone()).await?;
-        self.inner.lock().current_snapshot = Some(candidate.clone());
+        let stored = self.persist_snapshot(candidate.clone()).await?;
+        self.inner.lock().current_snapshot = Some(stored);
         Ok(true)
     }
 }

@@ -51,10 +51,9 @@ impl Endpoint {
 
 #[derive(Default)]
 pub struct Service {
-    objects: HashMap<String, (String, Bytes)>,
+    pub objects: HashMap<String, (String, Bytes)>,
     writes: u64,
     pub offline: bool,
-    pub legacy_manifest: bool,
     pub omit_verification: bool,
     pub unverified_reads: usize,
     pub block_manifest: bool,
@@ -66,13 +65,18 @@ pub struct Service {
     pub stale_manifests: usize,
     pub published: usize,
     pub bodies: usize,
+    pub manifest_reads: usize,
+    pub body_reads: usize,
 }
 
 pub async fn mock() -> (Endpoint, Arc<Mutex<Service>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let service = Arc::new(Mutex::new(Service::default()));
-    let router = Router::new().fallback(request).with_state(service.clone());
+    let router = Router::new()
+        .fallback(request)
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(service.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (
         Endpoint {
@@ -113,6 +117,11 @@ async fn request(
             let Some((etag, mut data)) = s.objects.get(path).cloned() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            if manifest {
+                s.manifest_reads += 1;
+            } else {
+                s.body_reads += 1;
+            }
             if manifest && s.omit_verification {
                 let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
                 assert_eq!(
@@ -138,7 +147,6 @@ async fn request(
                 .into_response()
         }
         Method::PUT => {
-            let mut body = body;
             if manifest && s.block_manifest {
                 s.failed_manifests += 1;
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -159,18 +167,14 @@ async fn request(
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             if manifest {
-                let mut json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                if json["group_id"] != 1 || json.get("market_id").is_some() {
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if json["group_id"] != 1 || json["version"] != 3 || json["learner_verified"] != true
+                {
                     return StatusCode::BAD_REQUEST.into_response();
                 }
                 let key = json["key"].as_str().unwrap();
                 if !s.objects.contains_key(&format!("/matching-e2e/{key}")) {
                     return StatusCode::CONFLICT.into_response();
-                }
-                if s.legacy_manifest {
-                    let id = json.as_object_mut().unwrap().remove("group_id").unwrap();
-                    json["market_id"] = id;
-                    body = serde_json::to_vec(&json).unwrap().into();
                 }
                 s.published += 1;
             } else {

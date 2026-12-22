@@ -14,12 +14,16 @@ use tokio::task::JoinHandle;
 
 use crate::batcher::{BatcherConfig, BatcherError, CommandBatcher};
 use crate::config::{GroupId, MatchRaft, NodeId, TypeConfig};
+use crate::network::tcp::{DispatchTable, DispatchTarget};
 use crate::network::{GroupNetworkFactory, GroupRouter, ReplicationObserver};
 use crate::relay::{DownstreamSink, RelayConfig, spawn_relay};
 use crate::state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};
 use crate::storage::recovery::RecoveryLog;
 use crate::storage::traced_log::AppendStartMap;
 use crate::storage::{MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};
+
+mod schedule;
+pub use schedule::SnapshotSchedule;
 
 #[derive(Debug, Clone)]
 pub enum StorageMode {
@@ -41,7 +45,8 @@ pub struct GroupOptions {
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub s3_snapshots: Option<S3Snapshots>,
-    pub snapshot_logs_since_last: u64,
+    pub install_snapshot_timeout_ms: u64,
+    pub snapshot_schedule: Option<SnapshotSchedule>,
     pub max_in_snapshot_log_to_keep: u64,
     pub relay_channel_capacity: usize,
     pub relay_config: RelayConfig,
@@ -74,7 +79,8 @@ impl GroupOptions {
             election_timeout_min_ms: 300,
             election_timeout_max_ms: 600,
             s3_snapshots: None,
-            snapshot_logs_since_last: 500,
+            install_snapshot_timeout_ms: 5_000,
+            snapshot_schedule: Some(SnapshotSchedule::default()),
             max_in_snapshot_log_to_keep: 100,
             relay_channel_capacity: 4096,
             relay_config: RelayConfig::default(),
@@ -137,6 +143,9 @@ impl ContractGroupHandle {
             let _ = h.await;
         }
         let _ = self.raft.shutdown().await;
+        if let Some(wal) = self.wal_store {
+            wal.wait_for_close().await;
+        }
     }
 }
 
@@ -147,7 +156,7 @@ pub struct MultiRaftNode<R: GroupRouter> {
     pub trace: Arc<WriteTrace>,
     pub groups: BTreeMap<GroupId, ContractGroupHandle>,
     routes: BTreeMap<ContractId, GroupId>,
-    pub dispatch_table: Arc<RwLock<HashMap<GroupId, MatchRaft>>>,
+    pub dispatch_table: DispatchTable,
 }
 
 impl<R: GroupRouter> MultiRaftNode<R> {
@@ -194,21 +203,29 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         anyhow::ensure!(
             opts.batcher_config.queue_capacity > 0
                 && opts.batcher_config.max_batch_size > 0
+                && opts.batcher_config.max_batch_wait < opts.batcher_config.max_queue_wait
                 && opts.relay_channel_capacity > 0
                 && !opts.relay_config.watermark_time_interval.is_zero(),
-            "invalid queue size or watermark interval"
+            "invalid queue limits or watermark interval"
         );
+        anyhow::ensure!(
+            opts.install_snapshot_timeout_ms > 0,
+            "invalid snapshot timeout"
+        );
+        let schedule = opts
+            .snapshot_schedule
+            .filter(|_| opts.role == NodeRole::SnapshotLearner);
+        if let Some(policy) = schedule {
+            policy.validate()?;
+        }
         let raft_cfg = Arc::new(
             Config {
                 cluster_name: format!("group-{group_id}"),
                 heartbeat_interval: opts.heartbeat_interval_ms,
                 election_timeout_min: opts.election_timeout_min_ms,
                 election_timeout_max: opts.election_timeout_max_ms,
-                snapshot_policy: if opts.role == NodeRole::SnapshotLearner {
-                    SnapshotPolicy::LogsSinceLast(opts.snapshot_logs_since_last)
-                } else {
-                    SnapshotPolicy::Never
-                },
+                install_snapshot_timeout: opts.install_snapshot_timeout_ms,
+                snapshot_policy: SnapshotPolicy::Never,
                 max_in_snapshot_log_to_keep: opts.max_in_snapshot_log_to_keep,
                 enable_elect: opts.role == NodeRole::Voter,
                 enable_pre_vote: Some(true),
@@ -328,9 +345,15 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             ));
         }
 
+        if let Some(policy) = schedule {
+            bg_tasks.push(policy.spawn(raft.clone(), wal_store_opt.clone(), &sm));
+        }
         raft.run();
         if let Some(exchange) = sm.start_exchange(raft.clone(), opts.s3_snapshots) {
             bg_tasks.push(exchange);
+        }
+        if wal_store_opt.is_some() {
+            sm.recovery_log = None;
         }
         let (batchers, batcher_task) = CommandBatcher::spawn_group(
             raft.clone(),
@@ -345,7 +368,13 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             self.routes.insert(contract_id, group_id);
         }
 
-        self.dispatch_table.write().insert(group_id, raft.clone());
+        self.dispatch_table.write().insert(
+            group_id,
+            Arc::new(DispatchTarget {
+                raft: raft.clone(),
+                snapshot_dir: sm.snapshot_dir(),
+            }),
+        );
         self.groups.insert(
             group_id,
             ContractGroupHandle {

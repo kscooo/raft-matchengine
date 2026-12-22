@@ -1,17 +1,19 @@
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::GroupId;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{Error, ObjectStore, PutMode, PutPayload, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::snapshot::{Publication, StoredSnapshot};
+use super::snapshot::{CHUNK, Publication, SnapshotSpool, StoredSnapshot};
 use crate::config::{LogId, NodeId, SnapshotMeta};
 
 #[derive(Clone, Debug)]
@@ -24,9 +26,7 @@ pub struct S3Snapshots {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
-    #[serde(default)]
     learner_verified: bool,
-    #[serde(alias = "market_id", alias = "contract_id")]
     group_id: GroupId,
     source: NodeId,
     last_log_id: LogId,
@@ -85,8 +85,8 @@ impl S3Snapshots {
         };
         let m: Manifest = serde_json::from_slice(&result.bytes().await?)?;
         ensure!(
-            m.version == 2 && m.group_id == group_id,
-            "wrong snapshot contract ID or format"
+            m.version == 3 && m.group_id == group_id && m.learner_verified,
+            "unexpected snapshot group, version or verification status"
         );
         ensure!(
             m.confirmed_watermark <= m.last_log_id.index,
@@ -104,7 +104,12 @@ impl S3Snapshots {
         Ok(Some((m, version)))
     }
 
-    pub(crate) async fn publish(&self, group_id: GroupId, p: &Publication) -> Result<()> {
+    pub(crate) async fn publish(
+        &self,
+        group_id: GroupId,
+        p: &Publication,
+        dir: Option<PathBuf>,
+    ) -> Result<()> {
         let id = p
             .snapshot
             .meta
@@ -119,9 +124,7 @@ impl S3Snapshots {
                         old.last_log_id.index != id.index || old.last_log_id == id,
                         "conflicting snapshot log id"
                     );
-                    if old.last_log_id.index > id.index || old.learner_verified {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 ensure!(
                     old.confirmed_watermark <= p.confirmed_watermark,
@@ -144,12 +147,16 @@ impl S3Snapshots {
                 .chain_update(&header)
                 .chain_update(&data)
                 .finalize();
-            (format!("{digest:x}"), PutPayload::from_iter([header, data]))
+            let chunks = (0..data.len())
+                .step_by(CHUNK)
+                .map(|i| data.slice(i..(i + CHUNK).min(data.len())));
+            let payload = PutPayload::from_iter(std::iter::once(header).chain(chunks));
+            (format!("{digest:x}"), payload)
         })
         .await?;
         let path = self.object_path(group_id, id.index, &sha256);
         let manifest = Manifest {
-            version: 2,
+            version: 3,
             learner_verified: true,
             group_id,
             source: p.source,
@@ -166,7 +173,7 @@ impl S3Snapshots {
         {
             Ok(_) => {}
             Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => {
-                self.download(&manifest).await?;
+                self.download(&manifest, dir).await?;
             }
             Err(err) => return Err(err.into()),
         }
@@ -182,32 +189,41 @@ impl S3Snapshots {
         group_id: GroupId,
         range: RangeInclusive<u64>,
         learners: Option<&[NodeId]>,
-    ) -> Result<Option<Publication>> {
+        rejected: Option<&str>,
+        dir: Option<PathBuf>,
+    ) -> Result<Option<(String, Publication)>> {
         let Some((manifest, _)) = self.manifest(group_id).await? else {
             return Ok(None);
         };
         if !range.contains(&manifest.last_log_id.index)
-            || learners
-                .is_some_and(|ids| !manifest.learner_verified || !ids.contains(&manifest.source))
+            || learners.is_some_and(|ids| !ids.contains(&manifest.source))
+            || rejected == Some(manifest.key.as_str())
         {
             return Ok(None);
         }
-        self.download(&manifest).await.map(Some)
+        let publication = self.download(&manifest, dir).await?;
+        Ok(Some((manifest.key, publication)))
     }
 
-    async fn download(&self, manifest: &Manifest) -> Result<Publication> {
+    async fn download(&self, manifest: &Manifest, dir: Option<PathBuf>) -> Result<Publication> {
         let object = self.client.get(&Path::parse(&manifest.key)?).await?;
         ensure!(object.meta.size == manifest.size, "wrong snapshot size");
-        let bytes = object.bytes().await?;
-        let hash = manifest.sha256.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
-            ensure!(
-                format!("{:x}", Sha256::digest(&bytes)) == hash,
-                "S3 snapshot checksum mismatch"
-            );
-            Ok::<_, anyhow::Error>(bytes)
-        })
-        .await??;
+        let mut stream = object.into_stream();
+        let mut spool = SnapshotSpool::new(dir).await?;
+        let mut digest = Sha256::new();
+        let mut left = manifest.size;
+        while let Some(chunk) = stream.try_next().await? {
+            left = left
+                .checked_sub(chunk.len() as u64)
+                .context("oversized S3 snapshot")?;
+            digest.update(&chunk);
+            spool.append(&chunk).await?;
+        }
+        ensure!(
+            left == 0 && format!("{:x}", digest.finalize()) == manifest.sha256,
+            "S3 snapshot checksum mismatch"
+        );
+        let bytes = spool.finish().await?;
         let mut data = bytes.as_ref();
         let (group_id, source, watermark, meta): (GroupId, NodeId, u64, SnapshotMeta) =
             bincode::deserialize_from(&mut data)?;

@@ -101,7 +101,7 @@ impl DownstreamSink for MemoryDownstream {
         }
         self.total_deliveries.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.events_by_seq.lock();
-        for &ev in &batch.events {
+        for &ev in batch.events.iter() {
             if guard.insert((batch.contract_id, ev.seq()), ev).is_some() {
                 self.duplicate_events.fetch_add(1, Ordering::Relaxed);
             }

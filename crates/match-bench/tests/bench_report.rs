@@ -50,6 +50,11 @@ async fn tcp_wal_cli_measures_each_accepted_command_and_separates_placements() {
     assert!(stdout.contains("T4->T5 commit_to_apply"));
     assert!(stdout.contains("commit-to-apply p99"));
     let r = BenchSummary::load_json(report).unwrap();
+    #[cfg(all(feature = "alloc-platform", target_os = "linux"))]
+    assert_eq!(r.allocator, "jemalloc");
+    #[cfg(all(feature = "alloc-platform", target_os = "macos"))]
+    assert_eq!(r.allocator, "mimalloc");
+    assert!(stdout.contains(&format!("Alloc: {}", r.allocator)));
     assert_eq!((r.contracts, r.groups, r.concurrency), (4, 2, 16));
     assert_eq!(r.submission_errors, 0);
     assert_eq!(r.business_rejections, 0);

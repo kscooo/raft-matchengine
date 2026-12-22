@@ -23,6 +23,8 @@ pub enum BatcherError {
     ClockUnavailable,
     #[error("ingress queue full (backpressure)")]
     Busy,
+    #[error("order waited in the ingress queue past the limit and was not executed")]
+    QueueTimeout,
     #[error("batcher channel closed")]
     Closed,
     #[error("raft write failed: {0}")]
@@ -34,14 +36,16 @@ pub struct BatcherConfig {
     pub queue_capacity: usize,
     pub max_batch_size: usize,
     pub max_batch_wait: Duration,
+    pub max_queue_wait: Duration,
 }
 
 impl Default for BatcherConfig {
     fn default() -> Self {
         Self {
             queue_capacity: 8192,
-            max_batch_size: 128,
+            max_batch_size: 4096,
             max_batch_wait: Duration::ZERO,
+            max_queue_wait: Duration::from_secs(5),
         }
     }
 }
@@ -62,6 +66,13 @@ pub struct CommandBatcher {
     telemetry: Arc<Telemetry>,
     group: Arc<GroupMetrics>,
     latency: Arc<LatencyHist>,
+}
+
+impl PendingCmd {
+    fn expired(&self, now_ns: u64, limit: Duration) -> bool {
+        !matches!(self.cmd, MatchCommand::CancelOrder { .. })
+            && Duration::from_nanos(now_ns.saturating_sub(self.enqueued_ns)) > limit
+    }
 }
 
 struct ContractBatch {
@@ -138,10 +149,20 @@ impl GroupWriter {
                     }
                 }
             }
-            let count = pending.len() as u64;
+            let now = monotonic_ns();
+            let mut count = 0;
             let mut slots = BTreeMap::new();
             let mut entries = Vec::new();
             for item in pending.drain(..) {
+                if item.expired(now, self.config.max_queue_wait) {
+                    self.observer
+                        .metrics
+                        .queue_timeout_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = item.reply.send(Err(BatcherError::QueueTimeout));
+                    continue;
+                }
+                count += 1;
                 let slot = *slots.entry(item.contract_id).or_insert_with(|| {
                     let slot = entries.len();
                     entries.push(ContractBatch {
@@ -156,9 +177,12 @@ impl GroupWriter {
                 batch.commands.push(item.cmd);
                 batch.replies.push(item.reply);
             }
+            if entries.is_empty() {
+                continue;
+            }
             self.telemetry
                 .ingest_batch_wait_ns
-                .record(monotonic_ns().saturating_sub(first));
+                .record(now.saturating_sub(first));
             self.telemetry.batch_size.record(count);
             self.observer.metrics.batch_size.record(count);
             self.observer

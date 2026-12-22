@@ -18,7 +18,7 @@ use raft_log::codeq::{Decode, Encode, OffsetWriter};
 use raft_log::{Config, FlushMetrics, RaftLog};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, oneshot, watch};
 
 #[derive(Clone)]
 pub struct FlushObserver {
@@ -185,6 +185,7 @@ where
 {
     inner: Arc<RwLock<RaftLog<WalTypes<C>>>>,
     flush_observer: Option<FlushObserver>,
+    lifetime: watch::Sender<()>,
 }
 
 impl<C> WalLogStore<C>
@@ -204,12 +205,19 @@ where
         Ok(Self {
             inner: Arc::new(RwLock::new(raft_log)),
             flush_observer: None,
+            lifetime: watch::channel(()).0,
         })
     }
 
     pub fn with_flush_observer(mut self, observer: FlushObserver) -> Self {
         self.flush_observer = Some(observer);
         self
+    }
+
+    pub(crate) async fn wait_for_close(self) {
+        let mut closed = self.lifetime.subscribe();
+        drop(self);
+        let _ = closed.changed().await;
     }
 
     pub async fn flush_metrics(&self) -> FlushMetrics {

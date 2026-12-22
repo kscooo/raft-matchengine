@@ -5,24 +5,30 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["alloc-mimalloc"]
+default = ["alloc-platform"]
+alloc-platform = ["alloc-jemalloc", "alloc-mimalloc"]
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
 alloc-system = []
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
 [dependencies]
 anyhow.workspace = true
+cfg-if.workspace = true
 clap.workspace = true
 futures.workspace = true
 match-core.workspace = true
 match-raft.workspace = true
 match-telemetry.workspace = true
-mimalloc = { workspace = true, optional = true }
 openraft.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 tempfile.workspace = true
-tikv-jemallocator = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -31,3 +37,4 @@ tracing-subscriber.workspace = true
 axum.workspace = true
 object_store.workspace = true
 serde_json.workspace = true
+sha2.workspace = true

@@ -9,8 +9,8 @@ pub mod storage;
 pub use batcher::{BatcherConfig, BatcherError, CommandBatcher};
 pub use config::{GroupId, MatchRaft, NodeId, TypeConfig};
 pub use multi_raft::{
-    ContractGroupHandle, GroupOptions, MultiRaftNode, StorageMode, wait_for_leader,
-    wait_until_this_node_is_leader,
+    ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, StorageMode,
+    wait_for_leader, wait_until_this_node_is_leader,
 };
 pub use network::memory::InMemoryRouter;
 pub use network::tcp::{TcpRouter, spawn_tcp_server};

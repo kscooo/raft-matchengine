@@ -1,5 +1,6 @@
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, hash_map::Entry};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
@@ -32,36 +33,103 @@ impl PriceLevel {
 const MINUTE_NS: u64 = 60_000_000_000;
 const RETENTION_MINUTES: u64 = 10;
 
-#[derive(Default)]
-pub(crate) struct OpenOrders(FxHashMap<UserId, u32>);
+pub(crate) enum MinuteBucket {
+    Active(RoaringTreemap),
+    Sealed(Arc<RoaringTreemap>),
+}
+
+impl MinuteBucket {
+    pub(crate) fn ids(&self) -> &RoaringTreemap {
+        match self {
+            Self::Active(ids) => ids,
+            Self::Sealed(ids) => ids,
+        }
+    }
+}
+
+pub(crate) struct OpenOrders {
+    by_user: FxHashMap<UserId, SlotIdx>,
+    counts: Vec<u32>,
+    retired: Vec<UserId>,
+    free_head: SlotIdx,
+}
+
+impl Default for OpenOrders {
+    fn default() -> Self {
+        Self {
+            by_user: FxHashMap::default(),
+            counts: Vec::new(),
+            retired: Vec::new(),
+            free_head: INVALID_SLOT,
+        }
+    }
+}
 
 impl OpenOrders {
     #[inline]
-    pub(crate) fn try_add(&mut self, user_id: UserId, limit: u32) -> bool {
-        let count = self.0.entry(user_id).or_default();
-        if *count >= limit {
-            return false;
+    pub(crate) fn try_add(&mut self, user_id: UserId, limit: u32) -> Option<SlotIdx> {
+        self.reclaim_one(user_id);
+        match self.by_user.entry(user_id) {
+            Entry::Occupied(entry) => {
+                let slot = *entry.get();
+                let count = &mut self.counts[slot as usize];
+                if *count >= limit {
+                    return None;
+                }
+                *count += 1;
+                Some(slot)
+            }
+            Entry::Vacant(entry) => {
+                let slot = if self.free_head == INVALID_SLOT {
+                    assert!(self.counts.len() < INVALID_SLOT as usize);
+                    let slot = self.counts.len() as SlotIdx;
+                    self.counts.push(1);
+                    if self.retired.capacity() < self.counts.len() {
+                        self.retired.reserve(self.counts.len() - self.retired.len());
+                    }
+                    slot
+                } else {
+                    let slot = self.free_head;
+                    self.free_head = self.counts[slot as usize];
+                    self.counts[slot as usize] = 1;
+                    slot
+                };
+                entry.insert(slot);
+                Some(slot)
+            }
         }
-        *count += 1;
-        true
     }
 
     #[inline]
-    fn remove(&mut self, user_id: UserId) {
-        let Entry::Occupied(mut entry) = self.0.entry(user_id) else {
-            unreachable!("missing resting order count");
-        };
-        if *entry.get() == 1 {
-            entry.remove();
-        } else {
-            *entry.get_mut() -= 1;
+    fn reclaim_one(&mut self, incoming: UserId) {
+        if let Some(retired) = self.retired.pop()
+            && retired != incoming
+            && let Entry::Occupied(entry) = self.by_user.entry(retired)
+        {
+            let slot = *entry.get();
+            if self.counts[slot as usize] == 0 {
+                entry.remove();
+                self.counts[slot as usize] = self.free_head;
+                self.free_head = slot;
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, user_id: UserId, slot: SlotIdx) {
+        debug_assert_eq!(self.by_user.get(&user_id), Some(&slot));
+        let count = &mut self.counts[slot as usize];
+        *count -= 1;
+        if *count == 0 {
+            debug_assert!(self.retired.len() < self.retired.capacity());
+            self.retired.push(user_id);
         }
     }
 }
 
 pub struct OrderBook {
     pub(crate) rules: ContractRules,
-    pub(crate) recent: BTreeMap<u64, RoaringTreemap>,
+    pub(crate) recent: BTreeMap<u64, MinuteBucket>,
     pub contract_id: ContractId,
     pub asks: BTreeMap<Price, PriceLevel>,
     pub bids: BTreeMap<Price, PriceLevel>,
@@ -138,10 +206,8 @@ impl OrderBook {
         } = cmd
         {
             let minute = timestamp_ns / MINUTE_NS;
-            let now = self
-                .recent
-                .last_key_value()
-                .map_or(minute, |(&last, _)| last.max(minute));
+            let last_minute = self.recent.last_key_value().map_or(0, |(&last, _)| last);
+            let now = last_minute.max(minute);
             let oldest = now.saturating_sub(RETENTION_MINUTES);
             if minute < oldest {
                 self.emit_reject(order_id, user_id, RejectReason::StaleOrder, out);
@@ -152,7 +218,7 @@ impl OrderBook {
                     .recent
                     .range(oldest..)
                     .rev()
-                    .any(|(_, ids)| ids.contains(order_id))
+                    .any(|(_, bucket)| bucket.ids().contains(order_id))
             {
                 self.emit_reject(order_id, user_id, RejectReason::DuplicateOrderId, out);
                 return 0;
@@ -164,7 +230,21 @@ impl OrderBook {
             {
                 self.recent.pop_first();
             }
-            self.recent.entry(now).or_default().insert(order_id);
+            if last_minute < now
+                && let Some(mut last) = self.recent.last_entry()
+                && let MinuteBucket::Active(ids) = last.get_mut()
+            {
+                let sealed = Arc::new(std::mem::take(ids));
+                *last.get_mut() = MinuteBucket::Sealed(sealed);
+            }
+            let MinuteBucket::Active(ids) = self
+                .recent
+                .entry(now)
+                .or_insert_with(|| MinuteBucket::Active(RoaringTreemap::new()))
+            else {
+                unreachable!("newest minute is active")
+            };
+            ids.insert(order_id);
         }
         match cmd {
             MatchCommand::PlaceLimit {
@@ -371,7 +451,7 @@ impl OrderBook {
         }
 
         self.order_index.remove(&order_id);
-        self.open_orders.remove(node.user_id);
+        self.open_orders.remove(node.user_id, node.user_slot);
         let (new_total, new_count, emptied) = self.unlink_from_level(node.side, node.price, slot);
         self.pool.free(slot);
 
@@ -549,7 +629,7 @@ impl OrderBook {
                 level.total_qty -= u128::from(removed);
                 if maker.remaining == 0 {
                     self.order_index.remove(&maker.order_id);
-                    self.open_orders.remove(maker.user_id);
+                    self.open_orders.remove(maker.user_id, maker.user_slot);
                     level.order_count -= 1;
                     level.head = maker.next;
                     if level.head != INVALID_SLOT {
@@ -663,12 +743,9 @@ impl OrderBook {
         tif: TimeInForce,
         timestamp_ns: u64,
     ) -> Option<(u128, u32)> {
-        if !self
+        let user_slot = self
             .open_orders
-            .try_add(user_id, self.rules.max_open_orders_per_user)
-        {
-            return None;
-        }
+            .try_add(user_id, self.rules.max_open_orders_per_user)?;
         let level_map = match side {
             Side::Bid => &mut self.bids,
             Side::Ask => &mut self.asks,
@@ -687,7 +764,8 @@ impl OrderBook {
             next: INVALID_SLOT,
             side,
             tif,
-            _pad: [0; 6],
+            _pad: [0; 2],
+            user_slot,
         });
 
         if prev_tail != INVALID_SLOT {

@@ -48,6 +48,7 @@ async fn multi_raft_four_contracts_converge_over_tcp() {
                 queue_capacity: 1024,
                 max_batch_size: 8,
                 max_batch_wait: Duration::from_micros(50),
+                ..Default::default()
             };
             opts.relay_config = RelayConfig {
                 watermark_batch_interval: 2,

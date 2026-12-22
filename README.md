@@ -23,8 +23,7 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 - **End-to-End Pipeline Telemetry (`match-telemetry`)**:
   - Stage-by-stage `HdrHistogram` waterfall (`T0→T8`: batch wait, Raft intake, WAL append/flush, replication RTT, commit→apply, per-command matching nanoseconds, relay deliver, watermark roundtrip), `getrusage` CPU/RSS, optional pre-allocated JSONL write-trace export, and `compare` A/B diff tool.
   - `commit_to_apply_ns` measures the interval from entry into `save_committed` until the Leader starts applying each business log entry. Both aggregate and per-group histograms work with tracing off. Control records and replay are excluded.
-- **Pluggable Global Allocators**:
-  - `mimalloc` (default), `tikv-jemallocator` (`--no-default-features --features alloc-jemalloc`), or system allocator (`--no-default-features --features alloc-system`).
+- **Benchmark allocators**. Run published benchmarks on Linux with **jemalloc** (`tikv-jemallocator`). The CLI and both order book benchmarks select it automatically. Local macOS builds of these tools use mimalloc. The engine libraries leave allocator selection to the executable.
 
 ## Contracts and groups
 
@@ -32,13 +31,13 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 
 Submit with `node.submit(contract_id, command)`. Inspect `response.rejection` for the individual business outcome. The group owns one log, one ordered Relay, one watermark and one snapshot. Each contract owns its book, sequence and recent order IDs. Reuse the original order ID and trusted timestamp on retries. The deduplication window covers the current minute plus ten preceding minutes of replicated order time.
 
-All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. The receiving node rejects limit and market orders more than five seconds ahead of its Unix clock with `FutureTimestamp` before enqueueing them. This limit is fixed. Replaying committed entries never checks the wall clock.
+All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. The receiving node rejects limit and market orders more than five seconds ahead of its Unix clock with `FutureTimestamp` before enqueueing them. This limit is fixed. A limit or market order that waits in the queue longer than `BatcherConfig::max_queue_wait`, five seconds by default, returns `QueueTimeout` before it reaches the log. That attempt did not execute and did not register its order ID. Cancels never expire. Replaying committed entries never checks the wall clock.
 
 Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. An MQ outage for any contract blocks subsequent deliveries in that group.
 
-**Upgrade boundary.** The TCP frames, log batches, snapshots and aggregate depth format have changed. Start a fresh test cluster with a separate WAL root and S3 prefix. Existing installations require a verified offline migration before switching. Mixing versions or reusing legacy files is unsupported. The node directory holds `group.meta`, `snapshot.bin` and a separate `wal/` for log segments. Startup checks the node, role, group and rules recorded in `group.meta`. It rejects unmarked non-empty directories and missing segment directories.
+Start each experiment with a fresh WAL root and, if used, a separate S3 prefix. The node directory holds `group.meta`, `snapshot.bin` and a separate `wal/` for log segments. Startup checks the node, role, group and rules recorded in `group.meta`. It rejects unmarked non-empty directories and missing segment directories.
 
-Group configuration version **5** covers the STP policy, the FOK preflight limit and the per-user open order limit. Older groups fail the configuration check before replay or snapshot installation. Preserve the original data and migrate offline before changing rules or versions.
+Group configuration version **5** covers the STP policy, the FOK preflight limit and the per-user open order limit. The configuration must match before replay or snapshot installation.
 
 ## Self-trade prevention and open orders
 
@@ -77,7 +76,15 @@ assert_eq!(retry.trades_executed, 0);
 
 When the outcome is uncertain, the caller must reconcile the complete event stream for the contract. A stale retry can leave a live order on the book. An unfilled IOC can emit only a cancellation. Retry the original command unchanged only if the caller still authorizes a first execution. Never refresh the timestamp or assign a new ID automatically. See [deduplication and recovery](./DESIGN.md#36-去重范围).
 
-## Snapshot deployment
+## Snapshot experiments
+
+The demo always reads and writes V3. A single zstd level 1 stream holds byte-shuffled orders, native Roaring bitmaps and named metadata. Local files and S3 manifests also use version 3.
+
+The default `GroupOptions.snapshot_schedule` triggers after 32 MiB of new WAL writes and at least 30 seconds, after 128 MiB regardless of age, or after five minutes with new applied logs. A restarted Snapshot Learner requests a snapshot on its first check if committed WAL replay advanced past the saved snapshot. Memory groups use the time trigger. Set `opts.snapshot_schedule = None` to trigger snapshots manually in a test.
+
+Tune the thresholds using measured recovery times and per-group WAL growth. These thresholds bound the WAL replayed on restart. Leadership changes do not replay the WAL. A demoted Leader keeps its book and the events awaiting acknowledgement, and resends those events if it is elected again. Snapshot construction, publication and adoption can extend the WAL beyond the trigger. The default snapshot RPC timeout is 5,000 ms, configurable through `install_snapshot_timeout_ms`. It covers the entire transfer, rebuild and durable installation.
+
+WAL groups map immutable snapshot files read-only. Give each node exclusive use of its directory. Never truncate or edit a live snapshot in place. Allow space for incoming data and old generations still in use. Every snapshot travels in a checksummed TCP stream with frames of up to 1 MiB and an 8 GiB transfer limit.
 
 Set `GroupOptions.s3_snapshots` on every replica to use the same bucket and a prefix dedicated to this cluster. Keep the WAL and `snapshot.bin` local to each node. With S3 enabled, only the Snapshot Learner uploads objects. The Leader and Followers fetch the published bytes in the background. A single-process demo can leave this option unset to exchange snapshots through its router.
 
@@ -90,7 +97,7 @@ Use an [IAM role with temporary credentials](https://docs.aws.amazon.com/IAM/lat
 
 If S3 or the Learner goes offline, matching and delivery continue while a quorum and storage remain available. Voters keep the WAL after their last verified recovery point. A node can restart from that local copy during an outage. If a purged WAL has lost its local snapshot, the node can recover from S3 only when the latest snapshot matches its committed log. Monitor disk space until publication resumes.
 
-An invalid snapshot stops the affected Learner's Raft group before it can replace the previous file or publish to S3. Investigate the failing group and restore the Learner from a known good snapshot and WAL. Online compaction requires a manifest with `learner_verified: true`. An older v2 manifest without the flag can still be checked in full during recovery of an already purged WAL. Only trusted Snapshot Learners should have write access to the prefix.
+An invalid snapshot stops the affected Learner's Raft group before it can replace the previous file or publish to S3. Investigate the failing group and restore the Learner from a known good snapshot and WAL. Online compaction requires a manifest with `learner_verified: true`. Startup recovery from S3 requires the same verification flag. Only trusted Snapshot Learners should have write access to the prefix.
 
 ## Quick Start
 
@@ -102,6 +109,23 @@ The default E2E suite runs a loopback HTTP service that emulates S3 GET, PUT, ET
 
 ```bash
 cargo test --locked -p match-bench --test '*'
+```
+
+For the million-order recovery check, use a release build. The test requires one successful installation RPC, Leader acknowledgement, replay of a later order and a matching state hash after restart. Set `MATCH_E2E_SNAPSHOT_ORDERS` to change the order count. To probe a shorter deadline, set `MATCH_E2E_INSTALL_TIMEOUT_MS=200`. A retry fails the check even if the receiver eventually catches up.
+
+```bash
+cargo test --locked --release -p match-bench --test snapshot_tcp_install -- --nocapture
+MATCH_E2E_SNAPSHOT_ORDERS=5000000 cargo test --locked --release -p match-bench --test snapshot_tcp_install -- --nocapture
+MATCH_E2E_SNAPSHOT_S3=1 cargo test --locked --release -p match-bench --test snapshot_tcp_install -- --nocapture
+```
+
+The S3 variant routes publication through the local emulator or the configured Moto endpoint. The new replica has neither S3 nor access to the shared in-process snapshot channel. The test also disconnects a voter, forces compaction beyond its last log, and checks that it installs a second snapshot after reconnecting.
+
+To measure the first reply after leadership returns to the old Leader and the time to reopen a group, set the initial V3 snapshot size in orders and the number of additional orders in the WAL. Set `MATCH_E2E_REPLAY_BASE=0` to run without a snapshot. The test holds back the final acknowledgement. It checks that the demoted Leader keeps its book, then compares the confirmed book and pending batch count after the restart.
+
+```bash
+MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 \
+  cargo test --locked --release -p match-bench --test cluster wal_tail_restores -- --nocapture
 ```
 
 #### Run against Moto
@@ -138,7 +162,9 @@ cargo run --release -p match-bench -- demo --s3-bucket matching-e2e
 
 ### 3. Run Benchmarks & A/B Compare
 
-For durable WAL measurements, point `TMPDIR` at a directory on the intended disk and verify its filesystem. The benchmark creates a temporary log root there. With Linux, `findmnt -T /var/tmp` shows the backing device. A tmpfs run measures memory-backed files.
+Run the following commands on Linux with the default features. Check for `Alloc: jemalloc` in the report and `"allocator": "jemalloc"` in the JSON. Reserve local macOS runs for smoke tests. Keep the CLI's optional system allocator (`--no-default-features --features alloc-system`) out of published results.
+
+For durable WAL measurements, point `TMPDIR` at a directory on the intended disk. The benchmark creates a temporary log root there. Check the backing device with `findmnt -T /var/tmp`. A tmpfs run measures memory-backed files. See the [benchmark host and run settings](./BENCHMARK.md#方法和复现).
 
 Each worker times successful calls from just before submission through the individual matching reply. The report merges the workers’ histograms before calculating percentiles. `submit_ok_ns` covers placements and cancellations. `place_ok_ns` covers placements only. Both include queueing. `wal_flush_ns` covers append through the sync callback across all replicas. The asynchronous MQ acknowledgement is outside the client latency metric.
 
@@ -156,31 +182,34 @@ TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
 To measure three dedicated and four shared contracts with fixed arrival rates, use the following command. The report includes per-group batch sizes, first replication request delay and actual WAL sync counts, plus per-contract reply percentiles. Check `load_shed` before comparing paced runs.
 
 ```bash
-TMPDIR=/var/tmp cargo run --release -p match-bench -- bench \
+TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
   --storage wal --transport tcp --contracts 7 --dedicated-contracts 3 \
   --contracts-per-group 4 --rates 5000,5000,5000,50,50,50,50 \
   --duration-secs 5 --concurrency 256 --out bench_results/mixed.json
 ```
 
 ```bash
-cargo run --release -p match-bench -- bench \
+cargo run --locked --release -p match-bench -- bench \
   --tag mem-tcp-4c --storage mem --transport tcp --contracts 4 \
   --duration-secs 5 --concurrency 64 --batch-size 128 \
   --out bench_results/mem_tcp_4c.json
 
-cargo run --release -p match-bench -- bench \
+TMPDIR=/var/tmp cargo run --locked --release -p match-bench -- bench \
   --tag wal-tcp-4c --storage wal --wal-flush-wait-us 200 --transport tcp --contracts 4 \
   --duration-secs 5 --concurrency 64 --batch-size 128 \
   --trace --out bench_results/wal_tcp_4c.json --trace-out bench_results/wal_tcp_4c_trace.jsonl
 
-cargo run --release -p match-bench -- compare \
+cargo run --locked --release -p match-bench -- compare \
   bench_results/mem_tcp_4c.json bench_results/wal_tcp_4c.json
 ```
 
 ### 4. Pure OrderBook Microbenchmark
 
+Run both benchmarks on the same Linux host and check for `allocator=jemalloc`. Criterion times a placement and cancellation pair. The separate allocation counter wraps the same allocator and measures successful allocations and reallocations after warm-up.
+
 ```bash
-cargo bench -p match-core
+CRITERION_HOME="$PWD/target/criterion" cargo bench --locked -p match-core \
+  --bench orderbook_bench --bench allocations
 ```
 
 ## Workspace Layout
@@ -190,4 +219,4 @@ cargo bench -p match-core
 | `crates/match-telemetry` | Monotonic clock, `HdrHistogram` phase metrics, pre-allocated `WriteTrace`, `getrusage`, waterfall & A/B diff reporting |
 | `crates/match-core` | Pure synchronous, deterministic order book (`BTreeMap` + 64B `OrderPool` + `FxHashMap`), snapshots, SHA-256 state hash |
 | `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `TcpRouter` |
-| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`) |
+| `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `learner_snapshot`, `multi_contract`, `rpc_correlation`, `snapshot_tcp_install`) |

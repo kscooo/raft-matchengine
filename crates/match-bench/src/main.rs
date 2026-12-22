@@ -23,26 +23,19 @@ use match_telemetry::{
 use openraft::BasicNode;
 use workload::ContractWorkload;
 
-#[cfg(feature = "alloc-mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-#[cfg(all(not(feature = "alloc-mimalloc"), feature = "alloc-jemalloc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-fn active_allocator_name() -> &'static str {
-    #[cfg(feature = "alloc-mimalloc")]
-    {
-        "mimalloc"
-    }
-    #[cfg(all(not(feature = "alloc-mimalloc"), feature = "alloc-jemalloc"))]
-    {
-        "jemalloc"
-    }
-    #[cfg(all(not(feature = "alloc-mimalloc"), not(feature = "alloc-jemalloc")))]
-    {
-        "system"
+cfg_if::cfg_if! {
+    if #[cfg(all(not(target_os = "macos"), feature = "alloc-jemalloc"))] {
+        #[global_allocator]
+        static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+        const ALLOCATOR: &str = "jemalloc";
+    } else if #[cfg(all(target_os = "macos", feature = "alloc-mimalloc"))] {
+        #[global_allocator]
+        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+        const ALLOCATOR: &str = "mimalloc";
+    } else if #[cfg(any(feature = "alloc-jemalloc", feature = "alloc-mimalloc"))] {
+        compile_error!("unsupported allocator for this target, use the default features");
+    } else {
+        const ALLOCATOR: &str = "system";
     }
 }
 
@@ -196,7 +189,7 @@ async fn main() -> Result<()> {
 async fn run_demo(s3_bucket: Option<String>) -> Result<()> {
     println!(
         "Starting 5-node cluster (3 Voters + 1 SnapshotLearner + 1 MarketDataLearner), allocator={}",
-        active_allocator_name()
+        ALLOCATOR
     );
     let telemetry = Telemetry::new();
     let trace = WriteTrace::enabled(16_384);
@@ -468,6 +461,7 @@ async fn run_bench(
         queue_capacity: (concurrency * 4).max(4096),
         max_batch_size: batch_size,
         max_batch_wait: Duration::from_micros(batch_wait_us),
+        ..Default::default()
     };
     let relay_cfg = RelayConfig {
         watermark_batch_interval: 32,
@@ -588,7 +582,7 @@ async fn run_bench(
     let res_after = ResourceSnapshot::capture();
     let summary = BenchSummary {
         tag,
-        allocator: active_allocator_name().to_string(),
+        allocator: ALLOCATOR.to_string(),
         storage_mode: storage_label,
         transport_mode: match transport_arg {
             TransportArg::Mem => "mem".to_string(),

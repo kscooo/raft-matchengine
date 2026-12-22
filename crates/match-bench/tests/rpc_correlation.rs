@@ -1,6 +1,8 @@
 use match_raft::{
-    GroupOptions, MultiRaftNode, NodeRole, StorageMode, TcpRouter, config::Vote,
-    network::GroupRouter, spawn_tcp_server,
+    GroupOptions, MultiRaftNode, NodeRole, StorageMode, TcpRouter,
+    config::{Snapshot, Vote},
+    network::{GroupRouter, Lane},
+    spawn_tcp_server,
 };
 use match_telemetry::{Telemetry, WriteTrace};
 use openraft::{network::RPCOption, raft::VoteRequest};
@@ -11,6 +13,7 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(4);
+const CHUNK: usize = 1 << 20;
 
 async fn forward(source: &mut TcpStream, destination: &mut TcpStream) {
     let len = source.read_u32().await.unwrap();
@@ -18,6 +21,27 @@ async fn forward(source: &mut TcpStream, destination: &mut TcpStream) {
     source.read_exact(&mut frame).await.unwrap();
     destination.write_u32(len).await.unwrap();
     destination.write_all(&frame).await.unwrap();
+}
+
+async fn stale_snapshot(router: &TcpRouter, group: u32) -> Result<Vote, String> {
+    let mut data = b"MATCH-SM\x03".to_vec();
+    data.resize(CHUNK + 13, 42);
+    router
+        .full_snapshot(
+            1,
+            2,
+            group,
+            Vote::new_committed(1, 1),
+            Snapshot {
+                meta: Default::default(),
+                snapshot: std::io::Cursor::new(data.into()),
+            },
+            std::future::pending(),
+            RPCOption::new(WAIT),
+        )
+        .await
+        .map(|r| r.vote)
+        .map_err(|e| e.to_string())
 }
 
 async fn scenario(second: u32, late: bool) {
@@ -118,6 +142,132 @@ async fn same_contract_after_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_contract_after_timeout() {
     scenario(8, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_snapshot_group_does_not_break_the_shared_connection() {
+    let mut node = MultiRaftNode::new(
+        2,
+        TcpRouter::new(Default::default(), Telemetry::new()),
+        Telemetry::new(),
+        WriteTrace::disabled(),
+    );
+    let group = node
+        .add_contract_group(
+            GroupOptions::default_for(7, NodeRole::Voter, StorageMode::Memory),
+            Some(match_raft::MemoryDownstream::new()),
+            None,
+        )
+        .await
+        .unwrap();
+    let vote = Vote::new(10, 1);
+    group.raft.vote(VoteRequest::new(vote, None)).await.unwrap();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (release, proceed) = tokio::sync::oneshot::channel();
+    group
+        .raft
+        .external_state_machine_request(move |_| {
+            Box::pin(async move {
+                let _ = entered.send(());
+                let _ = proceed.await;
+            })
+        })
+        .await
+        .unwrap();
+    timeout(WAIT, ready).await.unwrap().unwrap();
+
+    let (addr, server) =
+        spawn_tcp_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
+            .await
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = TcpRouter::new(
+        [(2, listener.local_addr().unwrap())].into_iter().collect(),
+        Telemetry::new(),
+    )
+    .lane(Lane::Snapshot);
+    let (sent, first_frame) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        forward(&mut client, &mut peer).await;
+        sent.send(()).unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut peer).await;
+    });
+    let pending = router.peer_info(1, 2, 7);
+    tokio::pin!(pending);
+    tokio::select! {
+        r = &mut pending => panic!("unexpected early reply {r:?}"),
+        r = timeout(WAIT, first_frame) => r.unwrap().unwrap(),
+    }
+    let err = stale_snapshot(&router, 8).await.unwrap_err();
+    assert!(err.contains("group 8 not found"), "{err}");
+    assert_eq!(stale_snapshot(&router, 7).await.unwrap(), vote);
+    release.send(()).unwrap();
+    assert_eq!(pending.await.unwrap().0, 2);
+    proxy.abort();
+    server.abort();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_snapshot_streams_are_rejected_until_an_intact_one_arrives() {
+    let mut node = MultiRaftNode::new(
+        2,
+        TcpRouter::new(Default::default(), Telemetry::new()),
+        Telemetry::new(),
+        WriteTrace::disabled(),
+    );
+    let group = node
+        .add_contract_group(
+            GroupOptions::default_for(7, NodeRole::Voter, StorageMode::Memory),
+            Some(match_raft::MemoryDownstream::new()),
+            None,
+        )
+        .await
+        .unwrap();
+    let vote = Vote::new(10, 1);
+    group.raft.vote(VoteRequest::new(vote, None)).await.unwrap();
+    let (addr, server) =
+        spawn_tcp_server("127.0.0.1:0".parse().unwrap(), node.dispatch_table.clone())
+            .await
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = TcpRouter::new(
+        [(2, listener.local_addr().unwrap())].into_iter().collect(),
+        Telemetry::new(),
+    )
+    .lane(Lane::Snapshot);
+    let damage = [
+        (CHUNK - 1, 0, CHUNK),
+        (CHUNK, 1, CHUNK),
+        (CHUNK, 0, CHUNK / 2),
+    ];
+    let proxy = tokio::spawn(async move {
+        for (length, flip, sent) in damage.into_iter().chain([(CHUNK, 0, CHUNK)]) {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut peer = TcpStream::connect(addr).await.unwrap();
+            forward(&mut client, &mut peer).await;
+            assert_eq!(client.read_u32().await.unwrap() as usize, CHUNK);
+            let mut chunk = vec![0; CHUNK];
+            client.read_exact(&mut chunk).await.unwrap();
+            chunk[CHUNK / 3] ^= flip;
+            peer.write_u32(length as u32).await.unwrap();
+            let _ = peer.write_all(&chunk[..sent]).await;
+            if sent == CHUNK {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut peer).await;
+            }
+        }
+    });
+    for case in damage {
+        let reply = timeout(WAIT / 2, stale_snapshot(&router, 7)).await;
+        assert!(reply.expect("connection stayed open").is_err(), "{case:?}");
+    }
+    assert_eq!(stale_snapshot(&router, 7).await.unwrap(), vote);
+    proxy.abort();
+    server.abort();
+    node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

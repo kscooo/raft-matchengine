@@ -12,8 +12,13 @@ sha2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-dhat.workspace = true
 rand.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+tikv-jemallocator.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mimalloc.workspace = true
 
 [[bench]]
 name = "orderbook_bench"

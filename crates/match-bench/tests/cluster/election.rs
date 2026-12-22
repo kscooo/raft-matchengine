@@ -226,3 +226,119 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
         n.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_elected_leader_resends_retained_events_without_executing_twice() {
+    let router = InMemoryRouter::new(Telemetry::new());
+    let downstream = MemoryDownstream::new();
+    let mut nodes = vec![];
+    let mut sinks = vec![];
+    for id in 1..=3 {
+        let mut n = node(id, &router);
+        let sink = Sink::new(downstream.clone());
+        let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
+        opts.relay_config.watermark_batch_interval = 1;
+        let g = n
+            .add_contract_group(opts, Some(sink.clone()), None)
+            .await
+            .unwrap();
+        g.raft.runtime_config().elect(id != 3);
+        router.register(id, 1, g.raft.clone());
+        nodes.push(n);
+        sinks.push(sink);
+    }
+    let voters = (1..=3)
+        .map(|id| (id, BasicNode::new(format!("n{id}"))))
+        .collect();
+    nodes[0]
+        .bootstrap_group(1, voters, BTreeMap::new())
+        .await
+        .unwrap();
+    let group = |id: usize| nodes[id - 1].group(1).unwrap();
+    let block = |blocked| {
+        for sink in &sinks {
+            sink.blocked.store(blocked, Ordering::SeqCst);
+        }
+    };
+    let transfer = async |from: usize, to: usize| {
+        let target = &group(to).raft;
+        group(from)
+            .raft
+            .trigger()
+            .transfer_leader(to as u64)
+            .await
+            .unwrap();
+        wait_until_this_node_is_leader(target, WAIT).await.unwrap();
+    };
+    let settled = async |last: u64| {
+        for id in 1..=3 {
+            let sm = &group(id).state_machine;
+            wait_until!(sm.confirmed_watermark().await == last && sm.pending_len().await == 0);
+            assert_eq!(sm.book_applied_index().await, last);
+            assert_eq!(
+                sm.state_hash().await,
+                group(1).state_machine.state_hash().await
+            );
+        }
+    };
+    let old = &group(1).state_machine;
+    let first = submit(group(1), order(1, Side::Ask)).await;
+    settled(first).await;
+
+    block(true);
+    let resting = submit(group(1), order(2, Side::Ask)).await;
+    let trade = submit(group(1), order(3, Side::Bid)).await;
+    wait_until!(sinks[0].attempts.lock().ends_with(&[resting, resting]));
+    let live = old.state_hash().await;
+    transfer(1, 2).await;
+    let third = submit(group(2), order(4, Side::Ask)).await;
+    let fourth = submit(group(2), order(5, Side::Bid)).await;
+    wait_until!(old.last_applied_index().await == fourth);
+    assert_eq!(old.confirmed_watermark().await, first);
+    assert_eq!(old.book_applied_index().await, trade);
+    assert_eq!(old.pending_len().await, 4);
+    assert_eq!(old.state_hash().await, live);
+
+    transfer(2, 1).await;
+    let fifth = submit(group(1), order(6, Side::Ask)).await;
+    assert_eq!(old.book_applied_index().await, fifth);
+    assert_eq!(old.pending_len().await, 5);
+    assert_eq!(
+        downstream.snapshot_events(),
+        expected(&[order(1, Side::Ask)])
+    );
+    block(false);
+    settled(fifth).await;
+    let mut attempts = sinks[0].attempts.lock().clone();
+    attempts.dedup();
+    assert_eq!(attempts, [first, resting, trade, third, fourth, fifth]);
+
+    block(true);
+    let sixth = submit(group(1), order(7, Side::Bid)).await;
+    assert_eq!(old.book_applied_index().await, sixth);
+    transfer(1, 2).await;
+    assert_eq!(old.book_applied_index().await, sixth);
+    block(false);
+    let last = submit(group(2), order(8, Side::Ask)).await;
+    settled(last).await;
+
+    let cmds: Vec<_> = (1..=8)
+        .map(|id| {
+            let side = if [3, 5, 7].contains(&id) {
+                Side::Bid
+            } else {
+                Side::Ask
+            };
+            order(id, side)
+        })
+        .collect();
+    assert_eq!(downstream.snapshot_events(), expected(&cmds));
+    assert_eq!(downstream.duplicate_event_count(), 0);
+    for n in nodes {
+        assert_eq!(
+            n.telemetry.commands_executed.load(Ordering::Relaxed),
+            cmds.len() as u64
+        );
+        n.shutdown().await;
+    }
+}
