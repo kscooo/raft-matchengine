@@ -1,287 +1,127 @@
-use super::matching::{market, matching_pair};
 use super::*;
-use match_core::{CancelReason, RejectReason};
 
 #[tokio::test]
 async fn fok_counts_only_other_users_within_the_limit_on_both_sides() {
-    for (maker, worse) in [(Side::Ask, 101), (Side::Bid, 99)] {
-        let (v, l, mq) = matching_pair(Default::default()).await;
-        let g = v.group(1).unwrap();
+    for (maker, worse) in [(Ask, 101), (Bid, 99)] {
+        let (nodes, mq) = pair(Default::default()).await;
+        let [g, f] = groups(&nodes);
         for (id, price, qty) in [(1, 100, 2), (2, 100, 9), (3, 100, 3), (4, worse, 1)] {
-            submit(g, limit(id, maker, price, qty, TimeInForce::Gtc)).await;
+            g.send(gtc(id, maker, price, qty)).await;
         }
-        let fok = |id, price| by_user(2, limit(id, maker.opposite(), price, 6, TimeInForce::Fok));
-        let before = g.state_machine.depth_for(1, 2).await;
-        let rejected = g.submit(fok(5, 100)).await.unwrap();
+        let fok = |id, price| by_user(2, place(id, maker.opposite(), price, 6, Fok));
+        let before = g.depth(1).await;
+        g.check(fok(5, 100), Some(FokInsufficientLiquidity), 0)
+            .await;
+        assert_eq!(g.depth(1).await, before);
+        g.check(fok(6, worse), None, 3).await;
+        g.settle(&nodes).await;
+        assert_eq!(f.active().await, 0);
         assert_eq!(
-            rejected.rejection,
-            Some(RejectReason::FokInsufficientLiquidity)
-        );
-        assert_eq!(rejected.trades_executed, 0);
-        assert_eq!(g.state_machine.depth_for(1, 2).await, before);
-
-        let filled = g.submit(fok(6, worse)).await.unwrap();
-        assert_eq!((filled.rejection, filled.trades_executed), (None, 3));
-        let follower = &l.group(1).unwrap().state_machine;
-        wait_until!(follower.confirmed_watermark().await == filled.applied_log_index);
-        assert_eq!(follower.active_orders().await, 0);
-        assert_eq!(
-            follower.state_hash().await,
-            g.state_machine.state_hash().await
-        );
-        assert_eq!(mq.assert_contiguous_no_gaps().unwrap(), filled.last_seq);
-        assert!(matches!(
-            &mq.snapshot_events()[8..],
+            trail(&mq)[8..],
             [
-                MatchEvent::OrderRejected { order_id: 5, .. },
-                MatchEvent::TradeExecuted {
-                    maker_order_id: 1,
-                    qty: 2,
-                    ..
-                },
-                MatchEvent::OrderCanceled {
-                    order_id: 2,
-                    canceled_qty: 9,
-                    reason: CancelReason::SelfTradePrevention,
-                    ..
-                },
-                MatchEvent::TradeExecuted {
-                    maker_order_id: 3,
-                    qty: 3,
-                    ..
-                },
-                MatchEvent::BookLevelDelta {
-                    price: 100,
-                    total_qty: 0,
-                    order_count: 0,
-                    ..
-                },
-                MatchEvent::TradeExecuted {
-                    maker_order_id: 4,
-                    qty: 1,
-                    ..
-                },
-                MatchEvent::BookLevelDelta {
-                    total_qty: 0,
-                    order_count: 0,
-                    ..
-                }
+                "reject 5 FokInsufficientLiquidity".into(),
+                "trade 6x1 2@100 left 0".into(),
+                "cancel 2 9 SelfTradePrevention".into(),
+                "trade 6x3 3@100 left 0".into(),
+                format!("{maker:?} 100 0/0"),
+                format!("trade 6x4 1@{worse} left 0"),
+                format!("{maker:?} {worse} 0/0"),
             ]
-        ));
-        v.shutdown().await;
-        l.shutdown().await;
+        );
+        finish(nodes, &mq).await;
     }
 }
 
 #[tokio::test]
 async fn post_only_leaves_own_maker_and_market_does_not_reprice_after_stp() {
-    let (v, l, mq) = matching_pair(Default::default()).await;
-    let g = v.group(1).unwrap();
-    submit(g, limit(1, Side::Ask, 100, 5, TimeInForce::Gtc)).await;
-    submit(g, limit(2, Side::Ask, 101, 4, TimeInForce::Gtc)).await;
-    submit(g, limit(3, Side::Bid, 100, 2, TimeInForce::Ioc)).await;
-    let post = by_user(1, limit(4, Side::Bid, 100, 1, TimeInForce::PostOnly));
+    let (nodes, mq) = pair(Default::default()).await;
+    let [g, f] = groups(&nodes);
+    g.send(gtc(1, Ask, 100, 5)).await;
+    g.send(gtc(2, Ask, 101, 4)).await;
+    g.send(gtc(3, Bid, 100, 2)).await;
+    let post = by_user(1, place(4, Bid, 100, 1, PostOnly));
+    g.check(post, Some(PostOnlyWouldCross), 0).await;
+    assert_eq!(g.depth(1).await.1, [(100, 3), (101, 4)]);
+    let own = by_user(1, market(5, Bid, 1, 0, None));
+    g.check(own, None, 0).await;
+    g.settle(&nodes).await;
+    assert_eq!(f.depth(1).await.1, [(101, 4)]);
     assert_eq!(
-        g.submit(post).await.unwrap().rejection,
-        Some(RejectReason::PostOnlyWouldCross)
-    );
-    assert_eq!(
-        g.state_machine.depth_for(1, 2).await.unwrap().1,
-        [(100, 3), (101, 4)]
-    );
-
-    let r = g
-        .submit(by_user(1, market(5, Side::Bid, 1, 0, None)))
-        .await
-        .unwrap();
-    assert_eq!((r.rejection, r.trades_executed), (None, 0));
-    let follower = &l.group(1).unwrap().state_machine;
-    wait_until!(follower.confirmed_watermark().await == r.applied_log_index);
-    assert_eq!(follower.depth_for(1, 2).await.unwrap().1, [(101, 4)]);
-    let events = mq.snapshot_events();
-    let tail = &events[7..];
-    assert!(matches!(
-        tail,
+        trail(&mq)[7..],
         [
-            MatchEvent::OrderCanceled {
-                order_id: 1,
-                user_id: 1,
-                canceled_qty: 3,
-                reason: CancelReason::SelfTradePrevention,
-                ..
-            },
-            MatchEvent::BookLevelDelta {
-                price: 100,
-                total_qty: 0,
-                order_count: 0,
-                ..
-            },
-            MatchEvent::OrderCanceled {
-                order_id: 5,
-                canceled_qty: 1,
-                reason: CancelReason::IocRemainder,
-                ..
-            }
+            "cancel 1 3 SelfTradePrevention",
+            "Ask 100 0/0",
+            "cancel 5 1 IocRemainder"
         ]
-    ));
-    assert_eq!(tail.iter().filter_map(MatchEvent::to_public).count(), 1);
-    assert_eq!(
-        g.submit(market(6, Side::Bid, 1, 0, None))
-            .await
-            .unwrap()
-            .trades_executed,
-        1
     );
-    v.shutdown().await;
-    l.shutdown().await;
+    let events = mq.snapshot_events();
+    let public = events[7..].iter().filter_map(MatchEvent::to_public);
+    assert_eq!(public.count(), 1);
+    g.check(market(6, Bid, 1, 0, None), None, 1).await;
+    stop(nodes).await;
 }
 
 #[tokio::test]
 async fn market_skips_own_quote_without_using_up_the_taker_quantity() {
-    for (cap, expected) in [
-        (None, vec![(101, 10), (102, 5)]),
-        (Some(101), vec![(101, 10)]),
-    ] {
-        let (v, l, mq) = matching_pair(Default::default()).await;
-        let g = v.group(1).unwrap();
+    let fills = ["trade 4x2 10@101 left 0", "trade 4x3 5@102 left 5"];
+    for (cap, count) in [(None, 2), (Some(101), 1)] {
+        let (nodes, mq) = pair(Default::default()).await;
+        let [g, _] = groups(&nodes);
         for (id, price) in [(1, 100), (2, 101), (3, 102)] {
-            submit(g, limit(id, Side::Ask, price, 10, TimeInForce::Gtc)).await;
+            g.send(gtc(id, Ask, price, 10)).await;
         }
-        let bid = by_user(1, market(4, Side::Bid, 15, 200, cap));
-        let r = g.submit(bid).await.unwrap();
-        assert_eq!(r.trades_executed as usize, expected.len());
-        wait_until!(g.state_machine.confirmed_watermark().await == r.applied_log_index);
-        let fills: Vec<_> = mq
-            .snapshot_events()
-            .into_iter()
-            .filter_map(|ev| match ev {
-                MatchEvent::TradeExecuted {
-                    maker_user_id,
-                    taker_user_id,
-                    price,
-                    qty,
-                    ..
-                } => {
-                    assert_ne!(maker_user_id, taker_user_id);
-                    Some((price, qty))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(fills, expected);
-        v.shutdown().await;
-        l.shutdown().await;
+        let bid = by_user(1, market(4, Bid, 15, 200, cap));
+        g.check(bid, None, count).await;
+        g.settle(&nodes).await;
+        assert_eq!(only("trade", &mq), fills[..count as usize]);
+        finish(nodes, &mq).await;
     }
 }
 
 #[tokio::test]
 async fn wal_replay_preserves_stp_fifo_and_deduplication() {
-    let dir = tempfile::tempdir().unwrap();
-    let router = InMemoryRouter::new(Telemetry::new());
+    let dir = tempdir().unwrap();
     let mq = MemoryDownstream::new();
-    let opts = wal(&dir, NodeRole::Voter);
-    let mut n = node(1, &router);
-    n.add_contract_group(opts.clone(), Some(mq.clone()), None)
-        .await
-        .unwrap();
-    bootstrap(&n).await;
-    let g = n.group(1).unwrap();
+    let (router, [n]) = start([Voter], |role| wal(&dir, role), |_| mq.clone()).await;
+    let g = group(&n);
     for (id, user) in [(1, 1), (2, 1), (3, 3), (4, 1)] {
-        submit(g, by_user(user, order(id, Side::Ask))).await;
+        g.send(by_user(user, order(id, Ask))).await;
     }
-    let bid = by_user(1, order(5, Side::Bid));
-    let r = g.submit(bid).await.unwrap();
-    assert_eq!(r.trades_executed, 1);
-    wait_until!(g.state_machine.confirmed_watermark().await == r.applied_log_index);
-    assert!(matches!(
-        &mq.snapshot_events()[8..],
-        [
-            MatchEvent::OrderCanceled {
-                order_id: 1,
-                reason: CancelReason::SelfTradePrevention,
-                ..
-            },
-            MatchEvent::OrderCanceled {
-                order_id: 2,
-                reason: CancelReason::SelfTradePrevention,
-                ..
-            },
-            MatchEvent::TradeExecuted {
-                maker_order_id: 3,
-                taker_order_id: 5,
-                ..
-            },
-            MatchEvent::BookLevelDelta {
-                total_qty: 1,
-                order_count: 1,
-                ..
-            }
-        ]
-    ));
-    let hash = g.state_machine.state_hash().await;
+    let bid = by_user(1, order(5, Bid));
+    let end = g.check(bid, None, 1).await;
+    g.confirm(end).await;
+    let hash = g.hash().await;
     g.raft.write_blank().await.unwrap();
-    n.shutdown().await;
+    leave(n).await;
 
-    let mut restarted = node(1, &router);
-    let g = restarted
-        .add_contract_group(opts, Some(mq.clone()), None)
-        .await
-        .unwrap();
-    wait_until_this_node_is_leader(&g.raft, WAIT).await.unwrap();
-    assert_eq!(g.state_machine.state_hash().await, hash);
-    for retry in [order(1, Side::Ask), bid] {
-        assert_eq!(
-            g.submit(retry).await.unwrap().rejection,
-            Some(RejectReason::DuplicateOrderId)
-        );
+    let n = open(1, &router, wal(&dir, Voter), mq.clone()).await;
+    let g = group(&n);
+    g.leads().await;
+    assert_eq!(g.hash().await, hash);
+    for retry in [order(1, Ask), bid] {
+        g.check(retry, Some(DuplicateOrderId), 0).await;
     }
-    let next = g.submit(by_user(1, order(6, Side::Bid))).await.unwrap();
-    assert_eq!(next.trades_executed, 0);
+    g.check(by_user(1, order(6, Bid)), None, 0).await;
+    assert_eq!(g.depth(1).await, (vec![(100, 1)], vec![]));
+    let last = g.on(1, cancel(6, 1)).await;
+    g.confirm(last.applied_log_index).await;
+    assert_eq!((g.active().await, mq.max_seq()), (0, last.last_seq));
     assert_eq!(
-        g.state_machine.depth_for(1, 1).await.unwrap(),
-        (vec![(100, 1)], vec![])
-    );
-    let last = g
-        .submit(MatchCommand::CancelOrder {
-            order_id: 6,
-            user_id: 1,
-        })
-        .await
-        .unwrap();
-    wait_until!(g.state_machine.confirmed_watermark().await == last.applied_log_index);
-    assert_eq!(g.state_machine.active_orders().await, 0);
-    assert_eq!(mq.duplicate_event_count(), 0);
-    assert_eq!(mq.assert_contiguous_no_gaps().unwrap(), last.last_seq);
-    assert!(matches!(
-        &mq.snapshot_events()[14..],
+        trail(&mq)[8..],
         [
-            MatchEvent::OrderCanceled {
-                order_id: 4,
-                reason: CancelReason::SelfTradePrevention,
-                ..
-            },
-            MatchEvent::BookLevelDelta {
-                side: Side::Ask,
-                total_qty: 0,
-                ..
-            },
-            MatchEvent::OrderAccepted { order_id: 6, .. },
-            MatchEvent::BookLevelDelta {
-                side: Side::Bid,
-                total_qty: 1,
-                ..
-            },
-            MatchEvent::OrderCanceled {
-                order_id: 6,
-                reason: CancelReason::UserRequest,
-                ..
-            },
-            MatchEvent::BookLevelDelta {
-                side: Side::Bid,
-                total_qty: 0,
-                ..
-            }
+            "cancel 1 1 SelfTradePrevention",
+            "cancel 2 1 SelfTradePrevention",
+            "trade 5x3 1@100 left 0",
+            "Ask 100 1/1",
+            "reject 1 DuplicateOrderId",
+            "reject 5 DuplicateOrderId",
+            "cancel 4 1 SelfTradePrevention",
+            "Ask 100 0/0",
+            "accept 6 1",
+            "Bid 100 1/1",
+            "cancel 6 1 UserRequest",
+            "Bid 100 0/0"
         ]
-    ));
-    restarted.shutdown().await;
+    );
+    finish([n], &mq).await;
 }

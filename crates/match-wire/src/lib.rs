@@ -32,17 +32,18 @@ pub struct EventBatch {
 impl EventBatch {
     pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
         let batch = proto::EventBatch::decode(payload)?;
-        let events = (batch.first_seq..)
-            .zip(batch.events)
-            .map(|(seq, event)| decode_event(seq, batch.contract_id, event))
-            .collect::<Result<_, _>>()?;
+        let events = (batch.first_seq..).zip(batch.events);
+        let events = events.map(|(seq, event)| {
+            let kind = event.kind.ok_or(DecodeError::Unknown("event"))?;
+            decode_event(seq, batch.contract_id, kind)
+        });
         Ok(Self {
             contract_id: batch.contract_id,
             first_seq: batch.first_seq,
             leader_term: batch.leader_term,
             first_log_index: batch.first_log_index,
             last_log_index: batch.last_log_index,
-            events,
+            events: events.collect::<Result<_, _>>()?,
         })
     }
 }
@@ -63,7 +64,8 @@ impl BatchEncoder {
     }
 
     pub fn push(&mut self, event: &MatchEvent) -> bool {
-        let event = encode_event(event);
+        let kind = Some(encode_event(*event));
+        let event = proto::Event { kind };
         let len = event.encoded_len();
         let bytes = self.bytes + 1 + encoded_len_varint(len as u64) + len;
         if bytes > self.limit && !self.events.is_empty() {
@@ -82,189 +84,113 @@ impl BatchEncoder {
         first_log_index: u64,
         last_log_index: u64,
     ) -> Bytes {
-        proto::EventBatch {
+        let batch = proto::EventBatch {
             contract_id,
             first_seq,
             leader_term,
             first_log_index,
             last_log_index,
             events: self.events,
-        }
-        .encode_to_vec()
-        .into()
+        };
+        batch.encode_to_vec().into()
     }
 }
 
+trait Wire<T>: Sized {
+    fn encode(self) -> T;
+    fn decode(value: T) -> Result<Self, DecodeError>;
+}
+
+macro_rules! wire_numbers {
+    ($($number:ty),+) => {$(
+        impl Wire<$number> for $number {
+            fn encode(self) -> $number {
+                self
+            }
+
+            fn decode(value: $number) -> Result<Self, DecodeError> {
+                Ok(value)
+            }
+        }
+    )+};
+}
+
 macro_rules! wire_enum {
-    ($encode:ident, $decode:ident, $name:ident, $($variant:ident),+ $(,)?) => {
-        fn $encode(value: $name) -> i32 {
-            match value {
-                $($name::$variant => proto::$name::$variant.into(),)+
+    ($name:ident: $($variant:ident),+ $(,)?) => {
+        impl Wire<i32> for $name {
+            fn encode(self) -> i32 {
+                match self {
+                    $(Self::$variant => proto::$name::$variant.into(),)+
+                }
             }
-        }
 
-        fn $decode(value: i32) -> Result<$name, DecodeError> {
-            match proto::$name::try_from(value) {
-                $(Ok(proto::$name::$variant) => Ok($name::$variant),)+
-                _ => Err(DecodeError::Unknown(stringify!($name))),
+            fn decode(value: i32) -> Result<Self, DecodeError> {
+                match proto::$name::try_from(value) {
+                    $(Ok(proto::$name::$variant) => Ok(Self::$variant),)+
+                    _ => Err(DecodeError::Unknown(stringify!($name))),
+                }
             }
         }
     };
 }
 
-wire_enum!(encode_side, decode_side, Side, Bid, Ask);
-wire_enum!(
-    encode_reject,
-    decode_reject,
-    RejectReason,
-    InvalidPrice,
-    InvalidQty,
-    DuplicateOrderId,
-    OrderNotFound,
-    UnauthorizedCancel,
-    PostOnlyWouldCross,
-    FokInsufficientLiquidity,
-    NoCounterpartyLiquidity,
-    InvalidSlippage,
-    NotionalTooSmall,
-    StaleOrder,
-    MakerLimitExceeded,
-    OpenOrderLimitExceeded,
-);
-wire_enum!(
-    encode_cancel,
-    decode_cancel,
-    CancelReason,
-    UserRequest,
-    IocRemainder,
-    SelfTradePrevention,
-    OpenOrderLimitExceeded,
-);
+macro_rules! wire_events {
+    ($($name:ident { $($field:ident),+ })+) => {
+        fn encode_event(event: MatchEvent) -> Kind {
+            match event {
+                $(MatchEvent::$name { $($field,)+ .. } => Kind::$name(proto::$name {
+                    $($field: Wire::encode($field),)+
+                }),)+
+                MatchEvent::BookLevelDelta { side, price, total_qty, order_count, .. } => {
+                    Kind::BookLevelDelta(proto::BookLevelDelta {
+                        side: Wire::encode(side),
+                        price,
+                        total_qty_low: total_qty as u64,
+                        total_qty_high: (total_qty >> 64) as u64,
+                        order_count,
+                    })
+                }
+            }
+        }
 
-fn encode_event(event: &MatchEvent) -> proto::Event {
-    let kind = match *event {
-        MatchEvent::OrderAccepted {
-            order_id,
-            user_id,
-            side,
-            price,
-            resting_qty,
-            ..
-        } => Kind::OrderAccepted(proto::OrderAccepted {
-            order_id,
-            user_id,
-            side: encode_side(side),
-            price,
-            resting_qty,
-        }),
-        MatchEvent::OrderRejected {
-            order_id,
-            user_id,
-            reason,
-            ..
-        } => Kind::OrderRejected(proto::OrderRejected {
-            order_id,
-            user_id,
-            reason: encode_reject(reason),
-        }),
-        MatchEvent::TradeExecuted {
-            maker_order_id,
-            maker_user_id,
-            taker_order_id,
-            taker_user_id,
-            taker_side,
-            price,
-            qty,
-            maker_remaining,
-            ..
-        } => Kind::TradeExecuted(proto::TradeExecuted {
-            maker_order_id,
-            maker_user_id,
-            taker_order_id,
-            taker_user_id,
-            taker_side: encode_side(taker_side),
-            price,
-            qty,
-            maker_remaining,
-        }),
-        MatchEvent::OrderCanceled {
-            order_id,
-            user_id,
-            canceled_qty,
-            reason,
-            ..
-        } => Kind::OrderCanceled(proto::OrderCanceled {
-            order_id,
-            user_id,
-            canceled_qty,
-            reason: encode_cancel(reason),
-        }),
-        MatchEvent::BookLevelDelta {
-            side,
-            price,
-            total_qty,
-            order_count,
-            ..
-        } => Kind::BookLevelDelta(proto::BookLevelDelta {
-            side: encode_side(side),
-            price,
-            total_qty_low: total_qty as u64,
-            total_qty_high: (total_qty >> 64) as u64,
-            order_count,
-        }),
+        fn decode_event(
+            seq: SeqId,
+            contract_id: ContractId,
+            kind: Kind,
+        ) -> Result<MatchEvent, DecodeError> {
+            Ok(match kind {
+                $(Kind::$name(e) => MatchEvent::$name {
+                    seq,
+                    contract_id,
+                    $($field: Wire::decode(e.$field)?,)+
+                },)+
+                Kind::BookLevelDelta(e) => MatchEvent::BookLevelDelta {
+                    seq,
+                    contract_id,
+                    side: Wire::decode(e.side)?,
+                    price: e.price,
+                    total_qty: u128::from(e.total_qty_high) << 64 | u128::from(e.total_qty_low),
+                    order_count: e.order_count,
+                },
+            })
+        }
     };
-    proto::Event { kind: Some(kind) }
 }
 
-fn decode_event(
-    seq: SeqId,
-    contract_id: ContractId,
-    event: proto::Event,
-) -> Result<MatchEvent, DecodeError> {
-    Ok(match event.kind.ok_or(DecodeError::Unknown("event"))? {
-        Kind::OrderAccepted(e) => MatchEvent::OrderAccepted {
-            seq,
-            contract_id,
-            order_id: e.order_id,
-            user_id: e.user_id,
-            side: decode_side(e.side)?,
-            price: e.price,
-            resting_qty: e.resting_qty,
-        },
-        Kind::OrderRejected(e) => MatchEvent::OrderRejected {
-            seq,
-            contract_id,
-            order_id: e.order_id,
-            user_id: e.user_id,
-            reason: decode_reject(e.reason)?,
-        },
-        Kind::TradeExecuted(e) => MatchEvent::TradeExecuted {
-            seq,
-            contract_id,
-            maker_order_id: e.maker_order_id,
-            maker_user_id: e.maker_user_id,
-            taker_order_id: e.taker_order_id,
-            taker_user_id: e.taker_user_id,
-            taker_side: decode_side(e.taker_side)?,
-            price: e.price,
-            qty: e.qty,
-            maker_remaining: e.maker_remaining,
-        },
-        Kind::OrderCanceled(e) => MatchEvent::OrderCanceled {
-            seq,
-            contract_id,
-            order_id: e.order_id,
-            user_id: e.user_id,
-            canceled_qty: e.canceled_qty,
-            reason: decode_cancel(e.reason)?,
-        },
-        Kind::BookLevelDelta(e) => MatchEvent::BookLevelDelta {
-            seq,
-            contract_id,
-            side: decode_side(e.side)?,
-            price: e.price,
-            total_qty: u128::from(e.total_qty_high) << 64 | u128::from(e.total_qty_low),
-            order_count: e.order_count,
-        },
-    })
+wire_numbers!(u64, i64);
+wire_enum!(Side: Bid, Ask);
+wire_enum!(CancelReason: UserRequest, IocRemainder, SelfTradePrevention, OpenOrderLimitExceeded);
+wire_enum!(
+    RejectReason: InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, UnauthorizedCancel,
+    PostOnlyWouldCross, FokInsufficientLiquidity, NoCounterpartyLiquidity, InvalidSlippage,
+    NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded,
+);
+wire_events! {
+    OrderAccepted { order_id, user_id, side, price, resting_qty }
+    OrderRejected { order_id, user_id, reason }
+    TradeExecuted {
+        maker_order_id, maker_user_id, taker_order_id, taker_user_id, taker_side, price, qty,
+        maker_remaining
+    }
+    OrderCanceled { order_id, user_id, canceled_qty, reason }
 }

@@ -66,15 +66,31 @@ impl ContractRules {
             && self.max_open_orders_per_user > 0
     }
 
-    pub(crate) fn accepts_qty(&self, qty: Qty, market: bool) -> bool {
-        let max = if market {
-            self.max_market_qty
-        } else {
-            self.max_limit_qty
-        };
-        qty >= self.min_qty && qty <= max && qty.is_multiple_of(self.qty_step)
+    pub(crate) fn accepts_qty(&self, qty: Qty, max: Qty) -> bool {
+        (self.min_qty..=max).contains(&qty) && qty.is_multiple_of(self.qty_step)
+    }
+
+    pub(crate) fn accepts_price(&self, price: Price) -> bool {
+        price > 0 && price % self.tick_size == 0
+    }
+
+    pub(crate) fn check_notional(&self, price: Price, qty: Qty) -> Result<(), RejectReason> {
+        ((price as u128) * u128::from(qty) >= self.min_notional)
+            .then_some(())
+            .ok_or(RejectReason::NotionalTooSmall)
+    }
+
+    pub(crate) fn check_limit(&self, price: Price, qty: Qty) -> Result<(), RejectReason> {
+        if !self.accepts_price(price) {
+            return Err(RejectReason::InvalidPrice);
+        }
+        if !self.accepts_qty(qty, self.max_limit_qty) {
+            return Err(RejectReason::InvalidQty);
+        }
+        self.check_notional(price, qty)
     }
 }
+
 pub type SlotIdx = u32;
 
 pub const INVALID_SLOT: SlotIdx = u32::MAX;
@@ -92,6 +108,14 @@ impl Side {
         match self {
             Side::Bid => Side::Ask,
             Side::Ask => Side::Bid,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn crosses(self, limit: Price, opposite: Price) -> bool {
+        match self {
+            Side::Bid => limit >= opposite,
+            Side::Ask => limit <= opposite,
         }
     }
 }

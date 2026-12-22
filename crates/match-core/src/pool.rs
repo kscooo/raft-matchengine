@@ -13,33 +13,27 @@ pub struct OrderNode {
     pub next: SlotIdx,
     pub side: Side,
     pub tif: TimeInForce,
-    pub _pad: [u8; 2],
     pub user_slot: SlotIdx,
 }
 
 const _: () = assert!(std::mem::size_of::<OrderNode>() == 64);
 
 impl OrderNode {
-    #[inline]
-    pub const fn empty_free(next_free: SlotIdx) -> Self {
-        Self {
-            order_id: 0,
-            user_id: 0,
-            price: 0,
-            remaining: 0,
-            original_qty: 0,
-            timestamp_ns: 0,
-            prev: INVALID_SLOT,
-            next: next_free,
-            side: Side::Bid,
-            tif: TimeInForce::Gtc,
-            _pad: [0; 2],
-            user_slot: INVALID_SLOT,
-        }
-    }
+    const VACANT: Self = Self {
+        order_id: 0,
+        user_id: 0,
+        price: 0,
+        remaining: 0,
+        original_qty: 0,
+        timestamp_ns: 0,
+        prev: INVALID_SLOT,
+        next: INVALID_SLOT,
+        side: Side::Bid,
+        tif: TimeInForce::Gtc,
+        user_slot: INVALID_SLOT,
+    };
 }
 
-#[derive(Debug, Clone)]
 pub struct OrderPool {
     slots: Vec<OrderNode>,
     free_head: SlotIdx,
@@ -49,121 +43,73 @@ pub struct OrderPool {
 }
 
 impl OrderPool {
-    pub fn with_capacity(initial_capacity: usize) -> Self {
-        let cap = initial_capacity.max(1);
-        let mut slots = Vec::with_capacity(cap);
-        for i in 0..cap {
-            let next_free = if i + 1 < cap {
-                (i + 1) as SlotIdx
-            } else {
-                INVALID_SLOT
-            };
-            slots.push(OrderNode::empty_free(next_free));
-        }
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut slots = vec![OrderNode::VACANT; capacity.max(1)];
+        slots.clear();
         Self {
             slots,
-            free_head: 0,
+            free_head: INVALID_SLOT,
             active_count: 0,
             peak_count: 0,
             grow_count: 0,
         }
     }
 
-    #[inline]
     pub fn active_count(&self) -> usize {
         self.active_count
     }
 
-    #[inline]
     pub fn peak_count(&self) -> usize {
         self.peak_count
     }
 
-    #[inline]
     pub fn grow_count(&self) -> u64 {
         self.grow_count
     }
 
     #[inline]
-    pub fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[inline]
-    pub fn alloc(&mut self, node: OrderNode) -> SlotIdx {
-        let idx = if self.free_head != INVALID_SLOT {
-            let idx = self.free_head;
-            self.free_head = self.slots[idx as usize].next;
-            self.slots[idx as usize] = node;
-            idx
-        } else {
-            self.grow_and_alloc(node)
-        };
+    pub(crate) fn alloc(&mut self, node: OrderNode) -> SlotIdx {
         self.active_count += 1;
-        if self.active_count > self.peak_count {
-            self.peak_count = self.active_count;
+        self.peak_count = self.peak_count.max(self.active_count);
+        let slot = self.free_head;
+        if slot != INVALID_SLOT {
+            self.free_head = std::mem::replace(self.get_mut(slot), node).next;
+            return slot;
         }
-        idx
+        if self.slots.len() == self.slots.capacity() {
+            self.grow();
+        }
+        self.slots.push(node);
+        self.slots.len() as SlotIdx - 1
     }
 
     #[cold]
-    fn grow_and_alloc(&mut self, node: OrderNode) -> SlotIdx {
-        let old_len = self.slots.len();
-        let add = old_len.max(1024);
-        assert!(
-            old_len + add < INVALID_SLOT as usize,
-            "OrderPool exceeded u32::MAX capacity"
-        );
+    fn grow(&mut self) {
+        let add = self.slots.len().max(1024);
+        assert!(self.slots.len() + add < INVALID_SLOT as usize);
         self.slots.reserve(add);
         self.grow_count += 1;
-
-        let new_idx = old_len as SlotIdx;
-        self.slots.push(node);
-
-        if add > 1 {
-            self.free_head = (old_len + 1) as SlotIdx;
-            for i in (old_len + 1)..(old_len + add) {
-                let next_free = if i + 1 < old_len + add {
-                    (i + 1) as SlotIdx
-                } else {
-                    INVALID_SLOT
-                };
-                self.slots.push(OrderNode::empty_free(next_free));
-            }
-        }
-        new_idx
     }
 
     #[inline]
-    pub fn free(&mut self, idx: SlotIdx) {
-        debug_assert!(idx != INVALID_SLOT && (idx as usize) < self.slots.len());
-        self.slots[idx as usize].next = self.free_head;
-        self.slots[idx as usize].prev = INVALID_SLOT;
-        self.free_head = idx;
+    pub(crate) fn free(&mut self, slot: SlotIdx) {
+        self.get_mut(slot).next = self.free_head;
+        self.free_head = slot;
         self.active_count -= 1;
     }
 
     #[inline]
-    pub fn get(&self, idx: SlotIdx) -> &OrderNode {
-        &self.slots[idx as usize]
+    pub(crate) fn get(&self, slot: SlotIdx) -> &OrderNode {
+        &self.slots[slot as usize]
     }
 
     #[inline]
-    pub fn get_mut(&mut self, idx: SlotIdx) -> &mut OrderNode {
-        &mut self.slots[idx as usize]
+    pub(crate) fn get_mut(&mut self, slot: SlotIdx) -> &mut OrderNode {
+        &mut self.slots[slot as usize]
     }
 
-    pub fn clear(&mut self) {
-        let cap = self.slots.len();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let next_free = if i + 1 < cap {
-                (i + 1) as SlotIdx
-            } else {
-                INVALID_SLOT
-            };
-            *slot = OrderNode::empty_free(next_free);
-        }
-        self.free_head = if cap > 0 { 0 } else { INVALID_SLOT };
-        self.active_count = 0;
+    pub(crate) fn queue(&self, head: SlotIdx) -> impl Iterator<Item = &OrderNode> {
+        let at = |slot: SlotIdx| self.slots.get(slot as usize);
+        std::iter::successors(at(head), move |node| at(node.next))
     }
 }

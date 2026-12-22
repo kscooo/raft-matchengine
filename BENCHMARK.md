@@ -1,205 +1,133 @@
-# WAL 压测报告
+# Benchmark report
 
-## 峰值和适用范围
+English | [简体中文](./BENCHMARK.zh-CN.md)
 
-本报告的数据在改用 gRPC 传输之前采集，当时节点间使用自有 TCP 协议。新旧传输的对照见[设计文档](./DESIGN.md#16-节点间-grpc-传输)。
+Three voters on one machine, with the WAL synced to NVMe, process about **1.96 million successful commands per second** across 16 contracts in mixed groups.
 
-本轮在 **Linux + jemalloc** 上运行，单机三个投票节点通过回环 TCP 复制，WAL 同步到 NVMe。当前版测试 20 个配置，每个配置独立运行三次，每次持续提交 5 秒。下表只统计混合下单与撤单，按成功 TPS 的三轮中位数选取各场景的峰值配置。另有 9 轮旧版对照。见[当前版逐轮数据](./benchmarks/wal.csv)、[旧版对照](./benchmarks/wal-baseline.csv)和[机器与复现方法](#方法和复现)。
-
-| 场景 | 总并发 | 批上限 | 成功 TPS | 回包 P99 ms | 提交到应用 P99 ms | 新单/秒 | 成交/秒 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 单币对单组 | 8,192 | 4,096 | 731,902 | 45.94 | 0.26 | 411,112 | 35,837 |
-| 16 个币对共享一组 | 32,768 | 16,384 | 1,332,017 | 28.98 | 5.08 | 788,545 | 68,693 |
-| 16 个币对混合分组 | 32,768 | 16,384 | 1,959,430 | 31.29 | 4.98 | 1,123,995 | 97,995 |
-
-一条成功的下单或撤单计为 1 TPS。新单可以没有成交，也可以产生多笔成交。测试包含排队、Raft 复制、WAL 同步和 Leader 撮合。发压任务直接调用进程内的撮合接口，计时不包含外部柜台、客户端网络、真实 MQ 确认和快照生成。短时峰值不能直接作为多机部署的持续容量。
-
-另见[同一份代码下的 jemalloc 与 mimalloc 对照](./benchmarks/allocators.md)。这组独立实验在 Linux 上做了 30 对测试，比较成功 TPS、回包 P99 和进程峰值 RSS。[逐轮数据](./benchmarks/allocators.csv)单独保存，未计入本文的 WAL 峰值。
-
-## 相同分配器下的版本对照
-
-三个固定配置各跑三轮，第一、三轮先跑旧版 `7057feb`，第二轮先跑当前版。两版都使用 jemalloc，关闭 JSONL 追踪。旧版构建时加 `--no-default-features --features alloc-jemalloc`，当前版直接使用默认配置。表中各列独立取三轮中位数。
-
-| 场景 | 总并发 | 旧版 TPS | 当前版 TPS | TPS 变化 | 旧版 P99 ms | 当前版 P99 ms |
+| Scenario | Concurrency | Batch limit | Successful TPS | Reply P99 ms | Placements/s | Trades/s |
 |---|---:|---:|---:|---:|---:|---:|
-| 单币对单组 | 8,192 | 736,719 | 731,902 | -0.65% | 15.88 | 45.94 |
-| 16 个币对共享一组 | 32,768 | 1,279,166 | 1,332,017 | +4.13% | 33.54 | 28.98 |
-| 16 个币对混合分组 | 32,768 | 1,913,778 | 1,959,430 | +2.39% | 31.75 | 31.29 |
+| 1 contract | 8,192 | 4,096 | 731,902 | 45.94 | 411,112 | 35,837 |
+| 16 contracts in one group | 32,768 | 16,384 | 1,332,017 | 28.98 | 788,545 | 68,693 |
+| 16 contracts, mixed groups | 32,768 | 16,384 | 1,959,430 | 31.29 | 1,123,995 | 97,995 |
 
-当前版包含提交到应用采样、防自成交以及单笔吃单最多处理 1,000 笔挂单等改动。这里比较两版整体表现，无法单独估算某项改动的开销，也无法据此判断 jemalloc 和 mimalloc 的性能差距。压测没有启动 Snapshot Learner。快照校验与 WAL 清理另由[故障 E2E](./DESIGN.md#23-e2e-验证)验证。
+**Read these points before using the numbers.**
 
-单币对 8,192 并发时，当前版三轮回包 P99 依次为 45.94、47.64 和 19.33 ms，同期 WAL 刷盘 P99 分别为 15.93、15.50 和 8.36 ms。该配置波动明显，解读版本差异时应同时查看各轮刷盘与复制数据。
+- One successful placement or cancel counts as 1 TPS. Rejected commands do not count.
+- Time runs from submission to reply. It covers queueing, replication, WAL sync and matching. It excludes the order management system, client network, MQ confirmation and snapshot builds.
+- All three replicas share one machine and one disk, and each run lasts 5 seconds. These are short peaks, not the sustained capacity of a real deployment.
+- The data was measured on 2026-12-21, when nodes used a custom TCP protocol and before the code was condensed. See [the effect of gRPC](#effect-of-grpc) below.
 
-### 单币对尾延迟复测
+Each configuration ran three times and the tables show medians. All 20 configurations are in [wal.csv](./benchmarks/wal.csv). For the effect of the allocator, see [jemalloc and mimalloc compared](./benchmarks/allocators.md).
 
-主测试结束后，使用原来的两份二进制，在 8,192 并发、批上限 4,096 下按原顺序各复测三轮。[这 6 轮数据](./benchmarks/wal-recheck.csv)单独统计，未替换上面的 69 轮。复测期间每半秒统计一次 `cargo`、`cargo-clippy` 和 `rustc` 进程数，各轮采样值均为 0。这项检查无法排除其他 CPU 和磁盘负载。
+## Choosing groups
 
-| 版本 | 成功 TPS | 三轮回包 P99 ms | 回包 P99 中位数 ms | WAL P99 ms | 复制 P99 ms |
-|---|---:|---|---:|---:|---:|
-| 旧版 | 797,743 | 13.66、13.66、13.77 | 13.66 | 1.98 | 5.36 |
-| 当前版 | 790,723 | 15.19、14.79、13.69 | 14.79 | 2.05 | 5.46 |
+One group submission writes several entries with a single `client_write_many` call, one entry per contract. Grouping decides the batch size and what can run in parallel.
 
-当前版回包 P99 中位数从主测试的 45.94 ms 降至复测的 14.79 ms，同期 WAL 刷盘 P99 中位数从 15.50 ms 降至 2.05 ms。两次使用相同的 jemalloc 配置。仅凭这些样本无法确定波动原因。
-
-### 每条业务日志的提交到应用时间
-
-当前版主测试 60 轮共记录 **491,828** 个 `commit_to_apply_ns` 样本。每组按 `entries_per_batch.count × entries_per_batch.mean` 还原业务日志条数并取整，再逐轮与全局和组内采样数核对，全部相等。旧版 9 轮的该字段均为 0 个样本。
-
-| 场景 | 总并发 | 样本/轮 | P50 μs | P99 μs | P99.9 μs |
+| Concurrency 256, batch limit 128 | Commands per call | Entries per call | Syncs per run, 3 replicas | Successful TPS | P99 ms |
 |---|---:|---:|---:|---:|---:|
-| 单币对单组 | 256 | 3,121 | 12.49 | 29.18 | 44.41 |
-| 4 个币对共享一组 | 256 | 13,138 | 30.94 | 84.86 | 125.25 |
-| 4 个币对各自独立 | 256 | 14,605 | 8.98 | 22.38 | 50.24 |
-| 16 个币对混合分组 | 256 | 41,649 | 23.54 | 88.51 | 136.96 |
-| 单币对单组 | 8,192 | 917 | 29.17 | 260.74 | 324.86 |
-| 16 个币对共享一组 | 32,768 | 6,705 | 2,201.60 | 5,083.14 | 6,684.67 |
-| 16 个币对混合分组 | 32,768 | 7,847 | 56.58 | 4,984.83 | 6,098.94 |
+| 1 contract | 128 | 1.0 | 10,084 | 78,026 | 4.76 |
+| 4 contracts in one group | 128 | 4.0 | 10,807 | 82,120 | 4.62 |
+| 4 contracts in 4 groups | 33 | 1.0 | 46,570 | 94,205 | 4.56 |
+| 16 contracts, mixed groups | 33 | 2.9 | 47,743 | 91,787 | 5.17 |
 
-起点是本节点进入 `save_committed`，终点是 Leader 开始执行该业务日志，包含保存提交位置、调度、日志读取和等待前序条目的时间。同组多条业务日志可能共用一个提交起点，但分别采样。回包延迟按成功指令计，提交到应用按业务日志计，两个 P99 不能直接相减。CSV 中该阶段的时间单位为微秒。
+Four separate groups raise TPS by 15% but need 4.3 times as many syncs as one shared group.
 
-## 一次组提交里有多少条日志
+**Separating hot and cold contracts.** Three hot contracts receive 5,000 commands/s each and four cold ones 50 commands/s each, at a fixed rate. Latency starts at the planned send time and shows the slowest contract of each kind.
 
-每组从自己的队列取出一批指令，按币对分开，每个出现的币对生成一条业务日志。组内用一次 `client_write_many` 提交这批日志。不同组各自提交。每个币对独立撮合、去重和回包。详见[组内攒批与部分提交](./DESIGN.md#组内攒批与部分提交)。
+| Grouping | Groups | Hot P99 ms | Cold P99 ms | CPU ms per run |
+|---|---:|---:|---:|---:|
+| All separate | 7 | 4.02 | 1.80 | 2,992 |
+| Hot separate, cold shared | 4 | 4.04 | 2.83 | 2,742 |
+| All shared | 1 | 4.06 | 4.27 | 1,223 |
 
-| 总并发 256，批上限 128 | 平均指令数/次 | 平均日志数/次 | 组提交次数/轮 | 三副本同步次数/轮 | 成功 TPS | P99 ms |
+Sharing saves CPU. Separate groups are faster for cold contracts. Each cold contract has only 250 samples per run, so treat its tail as indicative.
+
+## Concurrency and latency
+
+| Contracts / groups | Concurrency | Successful TPS | P50 ms | P99 ms | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| 1 / 1 | 64 | 23,378 | 2.48 | 4.30 | 0.2 GiB |
+| 1 / 1 | 256 | 78,026 | 3.04 | 4.76 | 0.4 GiB |
+| 1 / 1 | 8,192 | 731,902 | 10.35 | 45.94 | 4.5 GiB |
+| 4 / 4 | 16,384 | 1,599,541 | 9.84 | 17.07 | 9.2 GiB |
+| 16 / 4 mixed | 16,384 | 1,470,460 | 10.85 | 21.76 | 9.1 GiB |
+| 16 / 4 mixed | 32,768 | 1,959,430 | 16.74 | 31.29 | 17.0 GiB |
+
+- A single contract peaks near concurrency 8,192. At 16,384 it drops to 677,415 TPS.
+- P99 for a single contract at 8,192 varies widely. The three main runs gave 19 to 48 ms and a later [rerun](./benchmarks/wal-recheck.csv) gave 14 to 15 ms. WAL flush P99 fell from 15.5 ms to 2.1 ms over the same runs. The cause is not known.
+- From commit to the start of execution on the Leader, P99 stays below 0.1 ms at concurrency 256 and is about 5 ms with 16 contracts at 32,768.
+
+## Effect of gRPC
+
+The versions before and after the change ran alternately on the same machine on 2026-12-22, for 3 seconds per run. Custom TCP is left of the arrow and gRPC is right.
+
+| Scenario | Runs | Successful TPS | P50 ms | P99 ms | P99.9 ms | CPU ms per run |
 |---|---:|---:|---:|---:|---:|---:|
-| 单币对单组 | 127.96 | 1.00 | 3,121 | 10,084 | 78,026 | 4.76 |
-| 4 个币对共享一组 | 127.96 | 4.00 | 3,285 | 10,807 | 82,120 | 4.62 |
-| 4 个币对各自独立 | 33.00 | 1.00 | 14,605 | 46,570 | 94,205 | 4.56 |
-| 16 个币对混合分组 | 32.83 | 2.90 | 14,302 | 47,743 | 91,787 | 5.17 |
+| WAL, 1 contract, concurrency 64 | 9 | 23,249 → 22,375 | 2.57 → 2.66 | 4.44 → 4.39 | 6.48 → 7.82 | 772 → 1,034 |
+| WAL, 4 groups, fixed 2,100 commands/s | 9 | 2,073 → 2,073 | 1.96 → 1.99 | 4.05 → 4.25 | 8.97 → 11.20 | 1,158 → 2,255 |
+| WAL, 16 contracts mixed, concurrency 32,768 | 3 | 1,879,785 → 1,818,863 | 17.73 → 18.17 | 32.77 → 32.16 | 36.41 → 35.46 | 34,697 → 34,488 |
+| In-memory log, 1 contract, concurrency 64 | 3 | 733,327 → 399,380 | 0.080 → 0.147 | 0.206 → 0.378 | 0.377 → 0.612 | 10,921 → 10,817 |
 
-4 个币对共享一组时，一次组提交平均包含 127.96 条指令，分成约 4.00 条日志。拆成四组后，组间可以同时推进，成功 TPS 变化为 +14.72%，三副本同步次数约为共享组的 4.31 倍。一次组提交与一次刷盘没有一一对应关系。
+With a WAL, disk sync dominates the replication round trip. Throughput drops by 3% to 4% and P99 barely changes. CPU use rises clearly under light load. Networks between machines have not been measured.
 
-## 混合下单与撤单
+## Slow or interrupted MQ
 
-| 币对 / 组 | 总并发 | 批上限 | 成功 TPS | 新单/秒 | 成交/秒 | P50 ms | P99 ms | 新单 P99 ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 / 1 | 64 | 128 | 23,378 | 12,542 | 1,065 | 2.48 | 4.30 | 4.30 |
-| 4 / 1 | 64 | 128 | 27,936 | 14,938 | 1,227 | 2.41 | 4.36 | 4.36 |
-| 1 / 1 | 256 | 128 | 78,026 | 41,997 | 3,600 | 3.04 | 4.76 | 4.77 |
-| 4 / 1 | 256 | 128 | 82,120 | 44,198 | 3,792 | 2.85 | 4.62 | 4.63 |
-| 4 / 4 | 256 | 128 | 94,205 | 50,539 | 4,324 | 2.46 | 4.56 | 4.56 |
-| 16 / 4 混合 | 256 | 128 | 91,787 | 49,262 | 4,054 | 2.56 | 5.17 | 5.26 |
-| 1 / 1 | 8,192 | 4,096 | 731,902 | 411,112 | 35,837 | 10.35 | 45.94 | 45.71 |
-| 4 / 1 | 8,192 | 4,096 | 917,991 | 510,190 | 44,464 | 8.27 | 12.88 | 12.75 |
-| 16 / 1 | 8,192 | 4,096 | 966,005 | 535,470 | 46,409 | 8.21 | 11.04 | 11.02 |
-| 1 / 1 | 16,384 | 8,192 | 677,415 | 400,337 | 35,002 | 23.09 | 31.98 | 31.83 |
-| 4 / 1 | 16,384 | 8,192 | 999,600 | 573,904 | 49,990 | 15.66 | 28.02 | 27.71 |
-| 16 / 1 | 16,384 | 8,192 | 1,021,277 | 585,432 | 50,905 | 15.25 | 27.77 | 27.61 |
-| 4 / 4 | 16,384 | 8,192 | 1,599,541 | 894,585 | 78,030 | 9.84 | 17.07 | 17.04 |
-| 16 / 4 混合 | 16,384 | 8,192 | 1,470,460 | 824,500 | 71,958 | 10.85 | 21.76 | 21.71 |
-| 4 / 1 | 32,768 | 16,384 | 1,118,585 | 673,170 | 58,987 | 26.95 | 35.06 | 35.19 |
-| 16 / 1 | 32,768 | 16,384 | 1,332,017 | 788,545 | 68,693 | 23.77 | 28.98 | 29.18 |
-| 4 / 4 | 32,768 | 16,384 | 1,620,740 | 944,159 | 82,420 | 20.00 | 29.77 | 29.69 |
-| 16 / 4 混合 | 32,768 | 16,384 | 1,959,430 | 1,123,995 | 97,995 | 16.74 | 31.29 | 31.44 |
+Three voters in one process, gRPC with a WAL, only resting GTC orders, concurrency 1,024, one run each. The new version writes to one partition of a mock cluster through `match-kafka`. The old version delivered one batch at a time and waited for its confirmation, with a fixed delay and the old TCP transport.
 
-16 / 4 混合采用 3 个独立组和 1 个承载其余 13 个币对的共享组。各币对均分并发任务，每个任务收到回复后再提交下一条，实际流量随处理速度变化。这里没有指定冷热流量比例。固定速率对照见[历史定速实验](./DESIGN.md#组级合批-wal-对照)。
+| Confirmation delay | Version | Accepted, orders/s | Delivered, orders/s |
+|---|---|---:|---:|
+| 5 ms | Old | 298,000 | 119,000 |
+| 5 ms | New | 316,000 | 316,000 |
+| 465 ms | Old | 332,000 | 1,200 |
+| 465 ms | New, 900 KB messages | 349,000 | 260,000 |
+| 465 ms | New, 8 MB messages | 345,000 | 313,000 |
 
-16 币对混合分组从并发 16,384 增加到 32,768，批上限同步翻倍，吞吐变化为 +33.25%。回包 P99 从 21.76 ms 变到 31.29 ms，进程峰值内存从 9.11 GiB 变到 16.95 GiB。这里同时改变了批量和并发。
+With the mock broker down under full load, new orders were refused after about 12.9 seconds. By then 4.97 million orders had been accepted and the memory of the three replicas had grown by 2.8 GB in total. The P99 of cancels during the outage was 1.6 to 2.3 ms. After the broker returned, orders were accepted again within 1.4 to 1.9 seconds and the backlog was delivered within 2.3 seconds.
 
-## 只提交新单
+After a planned leadership transfer, the events of the new Leader's first order were confirmed in about 16 to 25 ms with a 5 ms confirmation delay and in about 0.41 seconds with 200 ms. These figures predate the condensed code, and no real broker was used.
 
-| 币对 / 组 | 总并发 | 批上限 | 成功新单/秒 | 成交/秒 | P99 ms |
-|---|---:|---:|---:|---:|---:|
-| 1 / 1 | 8,192 | 4,096 | 798,967 | 69,885 | 17.01 |
-| 4 / 1 | 8,192 | 4,096 | 946,941 | 82,541 | 18.15 |
+## Restart and leadership change
 
-纯下单把每个任务每侧的目标深度提高到 2,048，逐轮核对成功新单数等于成功指令总数，撤单和拒绝为零。该场景包含空簿启动与订单簿持续增长的开销。
+Three voters and one Snapshot Learner in one process, with the in-memory router and a WAL on NVMe. Each size ran once.
 
-## 各配置的波动和资源开销
+| Orders in snapshot | Orders after it | WAL MiB | Old Leader re-elected to first reply ms | Reopen group ms |
+|---:|---:|---:|---:|---:|
+| 0 | 1 million | 50 | 7.5 | 385 |
+| 0 | 5 million | 252 | 8.8 | 1,949 |
+| 1 million | 640,000 | 32 | 9.4 | 631 |
+| 1 million | 2.56 million | 129 | 8.1 | 1,317 |
+| 1 million | 5.12 million | 258 | 8.8 | 2,496 |
 
-场景名对应 CSV 的 `scenario`。TPS 范围取三轮最小值与最大值。最慢 P99 是三轮中最大的成功指令 P99。同步次数汇总每轮所有组和副本，包含水位写入。RSS 包括发压任务及其直方图、三个副本和所有订单簿。
+A leadership change does not replay the WAL, so its time does not depend on WAL size. Restart time grows with the WAL at about 130 MiB/s of replay. The snapshot thresholds are based on that rate. The two time columns come from different runs, [snapshot-resume.csv](./benchmarks/snapshot-resume.csv) and [snapshot-replay.csv](./benchmarks/snapshot-replay.csv).
 
-| 场景 | TPS 范围 | 最慢 P99 ms | 平均批量 | 同步次数 | WAL P99 ms | 复制 P99 ms | 撤单拒绝数 | RSS MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `single64` | 23,361–23,469 | 4.36 | 32.7 | 11,709 | 2.49 | 1.61 | 2,694 | 246 |
-| `share4-64` | 25,576–28,638 | 4.68 | 40.8 | 11,315 | 2.48 | 1.65 | 3,170 | 275 |
-| `single256` | 77,855–81,022 | 4.77 | 128.0 | 10,084 | 2.00 | 1.87 | 9,040 | 376 |
-| `share4-256` | 81,578–84,643 | 4.67 | 128.0 | 10,807 | 2.24 | 1.76 | 9,528 | 413 |
-| `split4-256` | 92,520–95,183 | 4.78 | 33.0 | 46,570 | 2.57 | 1.97 | 10,974 | 473 |
-| `mixed16-256` | 91,617–92,206 | 5.30 | 32.8 | 47,743 | 2.60 | 1.77 | 10,232 | 566 |
-| `single8k` | 693,123–735,178 | 47.64 | 4090.1 | 3,295 | 15.50 | 13.70 | 82,610 | 4,655 |
-| `share4-8k` | 881,608–942,381 | 16.43 | 4089.0 | 4,054 | 3.06 | 4.86 | 104,813 | 4,992 |
-| `share16-8k` | 954,635–968,552 | 11.63 | 4091.7 | 5,625 | 2.41 | 3.28 | 110,385 | 5,074 |
-| `single16k` | 640,693–711,288 | 40.86 | 8159.7 | 1,898 | 4.80 | 10.38 | 72,438 | 8,317 |
-| `share4-16k` | 991,359–1,024,831 | 28.62 | 8167.8 | 2,488 | 7.93 | 9.41 | 110,060 | 8,712 |
-| `share16-16k` | 849,155–1,065,283 | 35.29 | 8165.6 | 3,195 | 8.16 | 9.48 | 112,384 | 8,926 |
-| `split4-16k` | 1,558,350–1,645,035 | 17.84 | 2306.7 | 13,049 | 3.46 | 7.32 | 181,632 | 9,431 |
-| `mixed16-16k` | 1,428,344–1,663,330 | 29.33 | 1314.4 | 20,360 | 3.34 | 5.18 | 166,525 | 9,329 |
-| `share4-32k` | 1,078,855–1,178,274 | 47.05 | 16294.4 | 1,642 | 4.38 | 9.13 | 117,391 | 16,511 |
-| `share16-32k` | 1,156,555–1,338,063 | 42.99 | 16295.2 | 1,938 | 3.84 | 6.84 | 141,171 | 16,765 |
-| `split4-32k` | 1,600,183–1,627,492 | 30.10 | 4304.6 | 8,403 | 3.03 | 12.89 | 176,471 | 17,020 |
-| `mixed16-32k` | 1,649,887–1,965,241 | 41.45 | 2321.6 | 15,473 | 3.78 | 6.91 | 216,215 | 17,357 |
-| `orders1` | 798,826–800,053 | 18.19 | 4089.2 | 3,444 | 2.11 | 5.70 | 0 | 6,193 |
-| `orders4` | 915,164–989,544 | 19.56 | 4092.4 | 4,040 | 2.32 | 3.82 | 0 | 7,433 |
+**Snapshot install.** An empty node installs over loopback TCP. A voter is then disconnected and reconnected.
 
-## 订单簿微基准
+| Resting orders | Snapshot MB | Build ms | Install RPC ms | Voter catch-up after reconnect ms | Peak process RSS |
+|---:|---:|---:|---:|---:|---:|
+| 1 million | 12.07 | 320 | 256 | 444 | 1.3 GiB |
+| 5 million | 60.18 | 1,472 | 1,137 | 1,427 | 6.2 GiB |
 
-同一台 Linux 机器、同一份源码，两个基准均输出 `allocator=jemalloc`。微基准只运行撮合核心，单独计时，结果不计入 WAL 表。
+The data is in [snapshot-install.csv](./benchmarks/snapshot-install.csv). Larger books need a longer `install_snapshot_timeout_ms`. The default is 5 seconds.
 
-- **挂单后撤单**　预先放入双边各 5,000 笔订单。Criterion 预热 3 秒，采集 100 个样本。每次挂单再撤单的耗时估计为 **58.05 ns**，95% 置信区间为 57.84–58.26 ns。
-- **堆分配**　预热 200 笔后，执行 1,000 轮挂单、撤单、再挂单和 IOC 撮合，共记录 **4 次**成功的堆分配或重分配，订单池扩容 **0 次**。计数器仅用于这个基准。
+## Order book microbenchmark
+
+With 5,000 resting orders on each side, one placement plus cancel takes 58.05 ns, with a 95% confidence interval of 57.84–58.26 ns. After warm-up, 1,000 rounds of placing, canceling and matching made 4 heap allocations and never grew the order pool.
+
+## Method
+
+- Debian 13, Linux 6.12, Ryzen 9 9955HX (16 cores, 32 threads), 92 GiB of memory, ext4, Rust 1.100.1, jemalloc. The machine also ran other jobs.
+- About 5% of new orders are aggressive IOC and the rest are GTC. Each worker targets a depth of 8 per side and cancels once it gets there. The downstream is `NoopDownstream`.
+- Extra waits for batching and the WAL are 0, and every append requests a durable sync. Each group's queue holds 4 times the total concurrency.
+- The 60 runs completed 247 million commands with no submission errors, `Busy` replies or shed load. All business rejections were cancels of orders no longer on the book.
+- Adding self-trade prevention and the FOK limit changed TPS by -0.7% to +4.1% across three configurations. The older data is in [wal-baseline.csv](./benchmarks/wal-baseline.csv).
+- The source checksum is `aeeabb303ba27bbcd719aaf7179e95ecdc3991e183c9e358f5cedd0be96a29ba`.
+- These figures predate the condensed code. A comparison with 1 and 16 contracts showed about 2% lower throughput and about 20 ns more matching time per command. Two runs of the same old build differed by less than 1% in throughput.
+
+To reproduce one run of 16 contracts in mixed groups, use the command below. Take the parameters of other configurations from the CSV.
 
 ```bash
-CRITERION_HOME="$PWD/target/criterion" cargo bench --locked -p match-core \
-  --bench orderbook_bench --bench allocations
-```
-
-## 方法和复现
-
-2026-12-21 在 Linux 开发机上采集的 fastfetch 摘要如下。内存和磁盘用量是 WAL 测试开始前的整机读数。
-
-```text
-OS: Debian GNU/Linux 13 (trixie) x86_64
-Kernel: Linux 6.12.121+deb13-amd64
-CPU: AMD Ryzen 9 9955HX (32) @ 5.06 GHz
-CPU Cache (L1): 16x48.00 KiB (D), 16x32.00 KiB (I)
-CPU Cache (L2): 16x1.00 MiB (U)
-CPU Cache (L3): 2x32.00 MiB (U)
-Memory: 26.34 GiB / 92.00 GiB (29%)
-Disk (/): 53.03 GiB / 1.74 TiB (3%) - ext4
-```
-
-- 16 核 32 线程，Rust 1.100.1，Release，`tikv-jemallocator 0.6.1`。三个副本共享一块 NVMe 的 ext4 分区及一个 Tokio 运行时。开发机有其他任务，三轮短测会受调度和磁盘波动影响。
-- 每轮独立建簿，无额外预热。新单约 5% 为主动 IOC，其余为被动 GTC。混合流量中每个任务每侧的目标深度为 8，达到后才可能生成撤单。使用合约内连续的合成 `order_id`，不模拟外部柜台的实际发号分布。
-- 每个组的队列容量设为总并发的 4 倍，最低 4,096。组攒批、WAL 额外等待均为 0，追加仍请求持久同步。Relay 开启水位回写，下游为 `NoopDownstream`。
-- 从开始发压计时至最后一个在途请求返回。先合并各任务直方图再计算逐轮分位数。除明确标明的范围和极值外，各列独立取三轮中位数。`mean_batch` 用包含业务拒绝的全部提交指令数除以组提交次数。`mean_entries_per_batch` 按组提交次数加权，统计业务日志，排除水位日志。
-- 当前版主测试共成功 247,177,901 条指令，其中新单 152,851,573 笔。业务拒绝 4,856,746 次，均为撤销已不在簿上的订单（`OrderNotFound`）。成功 TPS 与延迟剔除这些拒绝。两版主测试共 69 轮，提交错误、Raft 写入错误、入口 Busy 和限流跳过均为 0。
-
-在 Linux 的仓库根目录运行以下命令，复现 16 币对混合分组的一轮。确认 `/var/tmp` 位于真实磁盘上，输出含 `Alloc: jemalloc`。其他配置按 CSV 调整币对数、分组、并发、批上限和目标深度。macOS 本地试跑使用 mimalloc，不纳入正式数据。
-
-```bash
-fastfetch -l none --pipe true --structure OS:Kernel:CPU:CPUCache:Memory:Disk --disk-folders /
-findmnt -T /var/tmp
-cargo build --release --locked -p match-bench
-TMPDIR=/var/tmp target/release/match-bench bench \
+TMPDIR=/var/tmp cargo run --release --locked -p match-bench -- bench \
   --storage wal --transport grpc --contracts 16 --dedicated-contracts 3 \
   --contracts-per-group 13 --concurrency 32768 --batch-size 16384 \
-  --depth 8 --cross-pct 5 --duration-secs 5 \
-  --batch-wait-us 0 --wal-flush-wait-us 0 --out bench_results/mixed16.json
+  --depth 8 --cross-pct 5 --duration-secs 5 --out bench_results/mixed16.json
 ```
-
-当前版源码校验值为 `aeeabb303ba27bbcd719aaf7179e95ecdc3991e183c9e358f5cedd0be96a29ba`，旧版为 `c199edc0eb67e01f5211d36d94809aea3a4348819ce41aaaa88bca926009ba1f`。以相对路径的各级目录和文件名逐级排序，对根目录 Cargo.toml、Cargo.lock 和 crates 目录中的全部 Cargo.toml 与 Rust 源文件，依次拼接路径、一个零字节和文件内容，计算 SHA-256。
-
-## 历史实验 · Snapshot Learner 独立恢复
-
-本节保留之前单独运行的 Release E2E，未随本轮 jemalloc 压测重跑。历史实验使用一个投票节点、一个 Snapshot Learner、进程内 Raft 通信、真实 WAL 和回环 Moto 5.2.7，不计入常规用例数。
-
-在同一合约的 1,000 个价格档位挂卖单，先放入 100,000 笔，再分九次各加 1,000 笔。每次等 Learner 追到确认水位后触发快照，等待投票节点复用和清理，再逐字节比对两份快照并核对订单簿哈希。
-
-| 挂单数 | 快照字节 | Learner 构建 ms | 触发至观察到清理 ms |
-|---:|---:|---:|---:|
-| 100,000 | 5,616,596 | 11.395 | 85.351 |
-| 101,000 | 5,672,596 | 12.386 | 159.054 |
-| 102,000 | 5,728,596 | 12.435 | 147.392 |
-| 103,000 | 5,784,596 | 11.993 | 159.514 |
-| 104,000 | 5,840,596 | 11.395 | 158.466 |
-| 105,000 | 5,896,596 | 10.682 | 151.816 |
-| 106,000 | 5,952,596 | 11.812 | 146.411 |
-| 107,000 | 6,008,596 | 10.133 | 157.985 |
-| 108,000 | 6,064,596 | 12.664 | 152.624 |
-| 109,000 | 6,120,596 | 11.591 | 162.007 |
-
-十次构建耗时中位数为 11.70 ms，包含冻结状态、序列化、完整校验及本地落盘。触发至观察到清理的中位数为 155.30 ms，包含模拟 S3、轮询和日志清理等待。Leader 生成快照的次数为 0。这里没有在构建时持续发压。
-
-最后关闭两节点，删除投票节点的本地快照，保留已清理前缀的 WAL。用模拟 S3 恢复 109,000 笔挂单，订单簿哈希一致，重复订单被拒。单次重新打开组耗时 46 ms，未计入后续等待选主和核对哈希的时间。

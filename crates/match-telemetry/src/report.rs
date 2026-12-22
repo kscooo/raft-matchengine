@@ -1,6 +1,6 @@
-use std::fs;
-use std::io;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::{fmt, fs, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,7 @@ pub struct BenchSummary {
     #[serde(default)]
     pub business_rejections: u64,
     #[serde(default)]
-    pub rejection_reasons: std::collections::BTreeMap<String, u64>,
+    pub rejection_reasons: BTreeMap<String, u64>,
     #[serde(default)]
     pub submission_errors: u64,
     #[serde(default)]
@@ -54,296 +54,211 @@ pub struct BenchSummary {
     pub telemetry: TelemetrySnapshot,
     pub wal_flush: Option<WalFlushSummary>,
     #[serde(default)]
-    pub wal_by_group: std::collections::BTreeMap<u32, WalFlushSummary>,
+    pub wal_by_group: BTreeMap<u32, WalFlushSummary>,
     #[serde(default)]
     pub rates: Vec<u32>,
     #[serde(default)]
     pub load_shed: u64,
     #[serde(default)]
-    pub scheduled_reply_ns: std::collections::BTreeMap<u32, HistStats>,
+    pub scheduled_reply_ns: BTreeMap<u32, HistStats>,
     pub resources: ResourceDelta,
 }
 
 impl BenchSummary {
     pub fn save_json(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        if let Some(parent) = path.as_ref().parent()
-            && !parent.as_os_str().is_empty()
-        {
+        if let Some(parent) = path.as_ref().parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, body)
+        fs::write(path, serde_json::to_string_pretty(self)?)
     }
 
     pub fn load_json(path: impl AsRef<Path>) -> io::Result<Self> {
-        let body = fs::read_to_string(path)?;
-        serde_json::from_str(&body).map_err(io::Error::other)
+        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
     }
+}
 
-    pub fn format_waterfall(&self) -> String {
-        let mut out = String::new();
-        out.push_str(
-            "\n==================== Raft MatchEngine Benchmark Report ====================\n",
-        );
-        out.push_str(&format!(
-            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Contracts: {} | Groups: {} | Workers: {}\n",
+impl fmt::Display for BenchSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (t, usage) = (&self.telemetry, &self.resources);
+        let title = " Raft MatchEngine Benchmark Report ";
+        writeln!(f, "\n{title:=^75}")?;
+        writeln!(
+            f,
+            "Tag: {} | Alloc: {} | Storage: {} | Transport: {} | Contracts: {} | Groups: {} | Workers: {}",
             self.tag,
             self.allocator,
             self.storage_mode,
             self.transport_mode,
             self.contracts,
-            self.groups, self.concurrency
-        ));
-        out.push_str(&format!(
-            "Duration: {:.2}s | Accepted: {} | Rejected: {} | Errors: {} | Throughput: {:.0} ops/s | Trades: {} | Busy: {}\n",
+            self.groups,
+            self.concurrency
+        )?;
+        writeln!(
+            f,
+            "Duration: {:.2}s | Accepted: {} | Rejected: {} | Errors: {} | Throughput: {:.0} ops/s | Trades: {} | Busy: {}",
             self.duration_secs,
-            self.total_commands,self.business_rejections,self.submission_errors,
+            self.total_commands,
+            self.business_rejections,
+            self.submission_errors,
             self.throughput_ops_sec,
             self.executed_trades,
-            self.telemetry.busy_rejected,
-        ));
+            t.busy_rejected
+        )?;
         if !self.rejection_reasons.is_empty() {
-            out.push_str(&format!(
-                "Rejections by reason: {:?}\n",
-                self.rejection_reasons
-            ));
+            writeln!(f, "Rejections by reason: {:?}", self.rejection_reasons)?;
         }
-        out.push_str(&format!(
-            "CPU: user={:.1}ms sys={:.1}ms total={:.1}ms | Peak RSS: {:.1} MB | Pool peak={} grow={}\n",
-            self.resources.cpu_user_ms,
-            self.resources.cpu_sys_ms,
-            self.resources.cpu_total_ms,
-            self.resources.max_rss_mb,
-            self.telemetry.pool_peak_orders,
-            self.telemetry.pool_grow_count,
-        ));
+        writeln!(
+            f,
+            "CPU: user={:.1}ms sys={:.1}ms total={:.1}ms | Peak RSS: {:.1} MB | Pool peak={} grow={}",
+            usage.cpu_user_ms,
+            usage.cpu_sys_ms,
+            usage.cpu_total_ms,
+            usage.max_rss_mb,
+            t.pool_peak_orders,
+            t.pool_grow_count
+        )?;
         if let Some(w) = &self.wal_flush {
-            let syncs_per_append = if w.append_count > 0 {
-                w.sync_count as f64 / w.append_count as f64
-            } else {
-                0.0
-            };
-            out.push_str(&format!(
-                "WAL Flush: appends={} writes={} syncs={} ({:.2} syncs/append) bytes={:.2} MB\n",
+            writeln!(
+                f,
+                "WAL Flush: appends={} writes={} syncs={} ({:.2} syncs/append) bytes={:.2} MB",
                 w.append_count,
                 w.write_count,
                 w.sync_count,
-                syncs_per_append,
-                w.write_bytes as f64 / (1024.0 * 1024.0),
-            ));
+                w.sync_count as f64 / w.append_count.max(1) as f64,
+                w.write_bytes as f64 / (1024.0 * 1024.0)
+            )?;
         }
-
         if !self.rates.is_empty() {
-            out.push_str(&format!(
-                "Target commands/s {:?} | Skipped at concurrency limit {}\n",
-                self.rates, self.load_shed
-            ));
+            let (rates, skipped) = (&self.rates, self.load_shed);
+            writeln!(
+                f,
+                "Target commands/s {rates:?} | Skipped at concurrency limit {skipped}"
+            )?;
         }
-        for (id, group) in &self.telemetry.groups {
-            let wal = self
-                .wal_by_group
-                .get(id)
-                .map_or_else(|| "n/a".to_owned(), |w| w.sync_count.to_string());
-            out.push_str(&format!("Group {id} | batches {} | mean cmds {:.2} | mean entries {:.2} | write p99 {} | first RPC p99 {} | RPC p99 {} | WAL syncs {} | WAL flush p99 {} | commit-to-apply p99 {} | write errors {} | future timestamps {} | queue timeouts {} | downstream lagging {} | downstream backlog peak {:.1} MB | downstream session failures {}\n",
-                group.batch_size.count,group.batch_size.mean,group.entries_per_batch.mean,fmt_ns(group.raft_write_ns.p99),fmt_ns(group.submit_to_first_rpc_ns.p99),fmt_ns(group.replication_rpc_ns.p99),wal,fmt_ns(group.wal_flush_ns.p99),fmt_ns(group.commit_to_apply_ns.p99),group.write_errors,group.future_timestamp_rejected,group.queue_timeout_rejected,group.downstream_lagging_rejected,group.downstream_backlog_peak_bytes as f64 / (1024.0 * 1024.0),group.downstream_session_failures));
-            for (contract, h) in &group.contract_submit_ns {
-                out.push_str(&format!(
-                    "  Contract {contract} | replies {} | submit p99 {}",
-                    h.count,
-                    fmt_ns(h.p99)
-                ));
+        for (id, g) in &t.groups {
+            let wal = self.wal_by_group.get(id);
+            writeln!(
+                f,
+                "Group {id} | batches {} | mean cmds {:.2} | mean entries {:.2} | write p99 {} | first RPC p99 {} | RPC p99 {} | WAL syncs {} | WAL flush p99 {} | commit-to-apply p99 {} | write errors {} | future timestamps {} | queue timeouts {} | downstream lagging {} | downstream backlog peak {:.1} MB | downstream session failures {}",
+                g.batch_size.count,
+                g.batch_size.mean,
+                g.entries_per_batch.mean,
+                fmt_ns(g.raft_write_ns.p99),
+                fmt_ns(g.submit_to_first_rpc_ns.p99),
+                fmt_ns(g.replication_rpc_ns.p99),
+                wal.map_or("n/a".to_owned(), |w| w.sync_count.to_string()),
+                fmt_ns(g.wal_flush_ns.p99),
+                fmt_ns(g.commit_to_apply_ns.p99),
+                g.write_errors,
+                g.future_timestamp_rejected,
+                g.queue_timeout_rejected,
+                g.downstream_lagging_rejected,
+                g.downstream_backlog_peak_bytes as f64 / (1024.0 * 1024.0),
+                g.downstream_session_failures
+            )?;
+            for (contract, h) in &g.contract_submit_ns {
+                let (count, p99) = (h.count, fmt_ns(h.p99));
+                write!(
+                    f,
+                    "  Contract {contract} | replies {count} | submit p99 {p99}"
+                )?;
                 if let Some(elapsed) = self.scheduled_reply_ns.get(contract) {
-                    out.push_str(&format!(" | scheduled p99 {}", fmt_ns(elapsed.p99)));
+                    write!(f, " | scheduled p99 {}", fmt_ns(elapsed.p99))?;
                 }
-                out.push('\n');
+                writeln!(f)?;
             }
         }
-        out.push_str(
-            "---------------------------------------------------------------------------\n",
-        );
-        out.push_str(&format!(
-            "{:<26} {:>9} {:>10} {:>10} {:>10} {:>10}\n",
+
+        let rule = "-".repeat(75);
+        writeln!(
+            f,
+            "{rule}\n{:<26} {:>9} {:>10} {:>10} {:>10} {:>10}\n{rule}",
             "Phase", "Count", "p50", "p90", "p99", "p99.9"
-        ));
-        out.push_str(
-            "---------------------------------------------------------------------------\n",
-        );
-
-        let rows: [(&str, &HistStats, bool); 15] = [
-            ("Submit -> reply (ok)", &self.submit_ok_ns, true),
-            ("Place -> reply (ok)", &self.place_ok_ns, true),
-            (
-                "T0->T1 batch_wait",
-                &self.telemetry.ingest_batch_wait_ns,
-                true,
-            ),
-            ("batch_size (cmds)", &self.telemetry.batch_size, false),
-            ("T1->T2 raft_intake", &self.telemetry.raft_intake_ns, true),
-            ("T2->T3a wal_append", &self.telemetry.wal_append_ns, true),
-            ("T2->T3b wal_flush", &self.telemetry.wal_flush_ns, true),
-            ("T2->T4 repl_rpc_rtt", &self.telemetry.repl_rpc_rtt_ns, true),
-            (
-                "T4->T5 commit_to_apply",
-                &self.telemetry.commit_to_apply_ns,
-                true,
-            ),
-            ("T5->T6 match_batch", &self.telemetry.match_batch_ns, true),
-            ("T5->T6 match_cmd", &self.telemetry.match_cmd_ns, true),
-            (
-                "T0->T6 e2e_apply",
-                &self.telemetry.e2e_commit_apply_ns,
-                true,
-            ),
-            (
-                "T6->T7 relay_deliver",
-                &self.telemetry.relay_deliver_ns,
-                true,
-            ),
-            ("T7->T8 watermark_rt", &self.telemetry.watermark_rt_ns, true),
-            ("md_learner_e2e", &self.telemetry.md_learner_e2e_ns, true),
-        ];
-
-        for (label, s, is_time) in rows {
-            if s.count == 0 {
-                continue;
-            }
-            if is_time {
-                out.push_str(&format!(
-                    "{:<26} {:>9} {:>10} {:>10} {:>10} {:>10}\n",
-                    label,
-                    s.count,
-                    fmt_ns(s.p50),
-                    fmt_ns(s.p90),
-                    fmt_ns(s.p99),
-                    fmt_ns(s.p999),
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{:<26} {:>9} {:>10} {:>10} {:>10} {:>10}\n",
-                    label, s.count, s.p50, s.p90, s.p99, s.p999,
-                ));
+        )?;
+        for (label, h) in [
+            ("Submit -> reply (ok)", &self.submit_ok_ns),
+            ("Place -> reply (ok)", &self.place_ok_ns),
+            ("T0->T1 batch_wait", &t.ingest_batch_wait_ns),
+            ("batch_size (cmds)", &t.batch_size),
+            ("T1->T2 raft_intake", &t.raft_intake_ns),
+            ("T2->T3a wal_append", &t.wal_append_ns),
+            ("T2->T3b wal_flush", &t.wal_flush_ns),
+            ("T2->T4 repl_rpc_rtt", &t.repl_rpc_rtt_ns),
+            ("T4->T5 commit_to_apply", &t.commit_to_apply_ns),
+            ("T5->T6 match_batch", &t.match_batch_ns),
+            ("T5->T6 match_cmd", &t.match_cmd_ns),
+            ("T0->T6 e2e_apply", &t.e2e_commit_apply_ns),
+            ("T6->T7 relay_deliver", &t.relay_deliver_ns),
+            ("T7->T8 watermark_rt", &t.watermark_rt_ns),
+            ("md_learner_e2e", &t.md_learner_e2e_ns),
+        ] {
+            if h.count > 0 {
+                let is_size = label.starts_with("batch_size");
+                let [p50, p90, p99, p999] = [h.p50, h.p90, h.p99, h.p999]
+                    .map(|v| if is_size { v.to_string() } else { fmt_ns(v) });
+                let count = h.count;
+                writeln!(
+                    f,
+                    "{label:<26} {count:>9} {p50:>10} {p90:>10} {p99:>10} {p999:>10}"
+                )?;
             }
         }
-        out.push_str(
-            "===========================================================================\n",
-        );
-        out
+        writeln!(f, "{:=<75}", "")
     }
 }
+
+type Metric = fn(&BenchSummary) -> u64;
 
 pub fn compare_summaries(base: &BenchSummary, cand: &BenchSummary) -> String {
-    let mut out = String::new();
-    out.push_str("\n==================== A/B Benchmark Diff ====================\n");
-    out.push_str(&format!(
-        "Baseline : {} ({}, {}, {} contracts)\n",
-        base.tag, base.allocator, base.storage_mode, base.contracts
-    ));
-    out.push_str(&format!(
-        "Candidate: {} ({}, {}, {} contracts)\n",
-        cand.tag, cand.allocator, cand.storage_mode, cand.contracts
-    ));
-    out.push_str("------------------------------------------------------------\n");
-    out.push_str(&format!(
-        "{:<26} {:>12} {:>12} {:>10}\n",
+    let delta = |a: f64, b: f64| if a == 0.0 { 0.0 } else { (b - a) / a * 100.0 };
+    let rule = "-".repeat(60);
+    let mut out = format!("\n{:=^60}\n", " A/B Benchmark Diff ");
+    for (name, s) in [("Baseline ", base), ("Candidate", cand)] {
+        out += &format!(
+            "{name}: {} ({}, {}, {} contracts)\n",
+            s.tag, s.allocator, s.storage_mode, s.contracts
+        );
+    }
+    out += &format!(
+        "{rule}\n{:<26} {:>12} {:>12} {:>10}\n{rule}\n",
         "Metric", "Baseline", "Candidate", "Delta"
-    ));
-    out.push_str("------------------------------------------------------------\n");
-
+    );
     if (base.groups == 0) != (cand.groups == 0) {
-        out.push_str("Throughput omitted because legacy reports included business rejections.\n");
+        out += "Throughput omitted because legacy reports included business rejections.\n";
     } else {
-        let ops_delta = pct_delta(base.throughput_ops_sec, cand.throughput_ops_sec);
-        out.push_str(&format!(
-            "{:<26} {:>10.0}/s {:>10.0}/s {:>+9.1}%\n",
-            "Throughput", base.throughput_ops_sec, cand.throughput_ops_sec, ops_delta
-        ));
+        let (a, b) = (base.throughput_ops_sec, cand.throughput_ops_sec);
+        let d = delta(a, b);
+        out += &format!("{:<26} {a:>10.0}/s {b:>10.0}/s {d:>+9.1}%\n", "Throughput");
     }
-
-    let pairs: [(&str, u64, u64); 9] = [
-        (
-            "Submit -> reply p99",
-            base.submit_ok_ns.p99,
-            cand.submit_ok_ns.p99,
-        ),
-        (
-            "Place -> reply p99",
-            base.place_ok_ns.p99,
-            cand.place_ok_ns.p99,
-        ),
-        (
-            "E2E apply p50",
-            base.telemetry.e2e_commit_apply_ns.p50,
-            cand.telemetry.e2e_commit_apply_ns.p50,
-        ),
-        (
-            "E2E apply p99",
-            base.telemetry.e2e_commit_apply_ns.p99,
-            cand.telemetry.e2e_commit_apply_ns.p99,
-        ),
-        (
-            "WAL flush p99",
-            base.telemetry.wal_flush_ns.p99,
-            cand.telemetry.wal_flush_ns.p99,
-        ),
-        (
-            "Repl RPC RTT p99",
-            base.telemetry.repl_rpc_rtt_ns.p99,
-            cand.telemetry.repl_rpc_rtt_ns.p99,
-        ),
-        (
-            "Match batch p99",
-            base.telemetry.match_batch_ns.p99,
-            cand.telemetry.match_batch_ns.p99,
-        ),
-        (
-            "Match cmd p99",
-            base.telemetry.match_cmd_ns.p99,
-            cand.telemetry.match_cmd_ns.p99,
-        ),
-        (
-            "Relay deliver p99",
-            base.telemetry.relay_deliver_ns.p99,
-            cand.telemetry.relay_deliver_ns.p99,
-        ),
+    let metrics: [(&str, Metric); 9] = [
+        ("Submit -> reply p99", |s| s.submit_ok_ns.p99),
+        ("Place -> reply p99", |s| s.place_ok_ns.p99),
+        ("E2E apply p50", |s| s.telemetry.e2e_commit_apply_ns.p50),
+        ("E2E apply p99", |s| s.telemetry.e2e_commit_apply_ns.p99),
+        ("WAL flush p99", |s| s.telemetry.wal_flush_ns.p99),
+        ("Repl RPC RTT p99", |s| s.telemetry.repl_rpc_rtt_ns.p99),
+        ("Match batch p99", |s| s.telemetry.match_batch_ns.p99),
+        ("Match cmd p99", |s| s.telemetry.match_cmd_ns.p99),
+        ("Relay deliver p99", |s| s.telemetry.relay_deliver_ns.p99),
     ];
-
-    for (label, b, c) in pairs {
-        if b == 0 || c == 0 {
-            continue;
+    for (label, metric) in metrics {
+        let (a, b) = (metric(base), metric(cand));
+        if a > 0 && b > 0 {
+            let d = delta(a as f64, b as f64);
+            let (a, b) = (fmt_ns(a), fmt_ns(b));
+            out += &format!("{label:<26} {a:>12} {b:>12} {d:>+9.1}%\n");
         }
-        let d = pct_delta(b as f64, c as f64);
-        out.push_str(&format!(
-            "{:<26} {:>12} {:>12} {:>+9.1}%\n",
-            label,
-            fmt_ns(b),
-            fmt_ns(c),
-            d
-        ));
     }
-
-    let cpu_d = pct_delta(base.resources.cpu_total_ms, cand.resources.cpu_total_ms);
-    out.push_str(&format!(
-        "{:<26} {:>10.1}ms {:>10.1}ms {:>+9.1}%\n",
-        "Total CPU", base.resources.cpu_total_ms, cand.resources.cpu_total_ms, cpu_d
-    ));
-    out.push_str("============================================================\n");
-    out
+    let (a, b) = (base.resources.cpu_total_ms, cand.resources.cpu_total_ms);
+    let d = delta(a, b);
+    out += &format!("{:<26} {a:>10.1}ms {b:>10.1}ms {d:>+9.1}%\n", "Total CPU");
+    out + &"=".repeat(60) + "\n"
 }
 
-fn pct_delta(base: f64, cand: f64) -> f64 {
-    if base.abs() < f64::EPSILON {
-        0.0
-    } else {
-        (cand - base) / base * 100.0
-    }
-}
-
-pub fn fmt_ns(ns: u64) -> String {
-    if ns >= 1_000_000 {
-        format!("{:.2}ms", ns as f64 / 1_000_000.0)
-    } else if ns >= 1_000 {
-        format!("{:.1}us", ns as f64 / 1_000.0)
-    } else {
-        format!("{ns}ns")
+fn fmt_ns(ns: u64) -> String {
+    match ns {
+        1_000_000.. => format!("{:.2}ms", ns as f64 / 1_000_000.0),
+        1_000.. => format!("{:.1}us", ns as f64 / 1_000.0),
+        _ => format!("{ns}ns"),
     }
 }

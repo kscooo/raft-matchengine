@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
-use match_core::{ContractId, ContractRules, MatchCommand, OrderBookSnapshot, SnapshotOrder};
+use match_core::{ContractId, ContractRules, OrderBookSnapshot, SnapshotOrder};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::StateMachineSnapshot;
-use crate::GroupId;
+use super::{Batch, StateMachineSnapshot};
+use crate::{GroupId, invalid};
 
-const MAGIC: &[u8; 8] = b"MATCH-SM";
-const VERSION: u8 = 3;
+const MAGIC: &[u8] = b"MATCH-SM\x03";
 const BLOCK: usize = 1024;
 const ROW: usize = 56;
 const BUFFER: usize = 128 * 1024;
@@ -32,17 +31,6 @@ struct Book {
     orders: u32,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Pending<T> {
-    index: u64,
-    contract_id: ContractId,
-    commands: T,
-}
-
-fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e)
-}
-
 fn write_named(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     rmp_serde::encode::write_named(w, value).map_err(io::Error::other)
 }
@@ -53,35 +41,29 @@ fn read_named<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
 
 pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Result<()> {
     w.write_all(MAGIC)?;
-    w.write_all(&[VERSION])?;
     w.write_all(&snap.group_id.to_le_bytes())?;
     w.write_all(&snap.config_id)?;
     let mut encoder = zstd::Encoder::new(w, 1)?;
     encoder.include_checksum(true)?;
     let mut out = BufWriter::with_capacity(BUFFER, encoder);
-    write_named(
-        &mut out,
-        &Header {
-            book_applied_index: snap.book_applied_index,
-            confirmed_watermark: snap.confirmed_watermark,
-            contracts: snap.books.len().try_into().map_err(invalid)?,
-            batches: snap.pending.len() as u64,
-        },
-    )?;
-
+    let header = Header {
+        book_applied_index: snap.book_applied_index,
+        confirmed_watermark: snap.confirmed_watermark,
+        contracts: snap.books.len().try_into().map_err(invalid)?,
+        batches: snap.pending.len() as u64,
+    };
+    write_named(&mut out, &header)?;
     let mut rows = Vec::with_capacity(BLOCK * ROW);
     let mut columns = vec![0; BLOCK * ROW];
     for b in snap.books.values() {
-        write_named(
-            &mut out,
-            &Book {
-                contract_id: b.contract_id,
-                rules: b.rules,
-                next_seq: b.next_seq,
-                buckets: b.recent.len().try_into().map_err(invalid)?,
-                orders: b.orders.len().try_into().map_err(invalid)?,
-            },
-        )?;
+        let book = Book {
+            contract_id: b.contract_id,
+            rules: b.rules,
+            next_seq: b.next_seq,
+            buckets: b.recent.len().try_into().map_err(invalid)?,
+            orders: b.orders.len().try_into().map_err(invalid)?,
+        };
+        write_named(&mut out, &book)?;
         for (&minute, ids) in &b.recent {
             out.write_all(&minute.to_le_bytes())?;
             out.write_all(&(ids.serialized_size() as u64).to_le_bytes())?;
@@ -104,15 +86,8 @@ pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Resu
             out.write_all(shuffled)?;
         }
     }
-    for &(index, contract_id, ref commands) in &snap.pending {
-        write_named(
-            &mut out,
-            &Pending {
-                index,
-                contract_id,
-                commands,
-            },
-        )?;
+    for batch in &snap.pending {
+        write_named(&mut out, batch)?;
     }
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     Ok(())
@@ -121,7 +96,6 @@ pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Resu
 pub(super) fn check_header(data: &[u8], group: GroupId, config: [u8; 32]) -> io::Result<&[u8]> {
     let mut body = data
         .strip_prefix(MAGIC)
-        .and_then(|tail| tail.strip_prefix(&[VERSION]))
         .ok_or_else(|| invalid("unsupported snapshot format"))?;
     let actual: (GroupId, [u8; 32]) = bincode::deserialize_from(&mut body).map_err(invalid)?;
     if actual != (group, config) {
@@ -159,18 +133,19 @@ pub(super) fn decode(
                 return Err(invalid("invalid snapshot deduplication bucket"));
             }
         }
-        let mut orders = Vec::with_capacity((b.orders as usize).min(BLOCK));
-        while orders.len() < b.orders as usize {
-            let n = (b.orders as usize - orders.len()).min(BLOCK);
+        let total = b.orders as usize;
+        let mut orders = Vec::with_capacity(total.min(BLOCK));
+        while orders.len() < total {
+            let n = (total - orders.len()).min(BLOCK);
             let shuffled = &mut columns[..n * ROW];
             r.read_exact(shuffled)?;
-            let block = &mut rows[..n * ROW];
+            let block = rows[..n * ROW].as_chunks_mut::<ROW>().0;
             for (i, column) in shuffled.chunks_exact(n).enumerate() {
-                for (&src, row) in column.iter().zip(block.as_chunks_mut::<ROW>().0) {
+                for (&src, row) in column.iter().zip(&mut *block) {
                     row[i] = src;
                 }
             }
-            for row in block.as_chunks::<ROW>().0 {
+            for row in block {
                 let order: SnapshotOrder = bincode::deserialize(row).map_err(invalid)?;
                 orders.push(order);
             }
@@ -186,10 +161,9 @@ pub(super) fn decode(
             return Err(invalid("duplicate snapshot contract"));
         }
     }
-    let mut pending = Vec::new();
+    let mut pending = Vec::<Batch>::new();
     for _ in 0..header.batches {
-        let batch: Pending<Vec<MatchCommand>> = read_named(&mut r)?;
-        pending.push((batch.index, batch.contract_id, batch.commands));
+        pending.push(read_named(&mut r)?);
     }
     if !r.fill_buf()?.is_empty() || !r.into_inner().finish().is_empty() {
         return Err(invalid("trailing V3 snapshot bytes"));

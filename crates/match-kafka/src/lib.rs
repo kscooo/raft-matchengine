@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::future::ready;
 use std::sync::Arc;
 
+use anyhow::{Result, ensure};
 use match_core::ContractId;
 use match_raft::{DeliveryFuture, DownstreamRecord, DownstreamSession, DownstreamSink, GroupId};
 use rdkafka::ClientConfig;
@@ -48,7 +50,7 @@ impl DownstreamSink for KafkaDownstream {
         self.partitions.contains_key(&contract_id)
     }
 
-    fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+    fn open(self: Arc<Self>, _: GroupId) -> Result<Box<dyn DownstreamSession>> {
         Ok(Box::new(KafkaSession {
             producer: Some(self.client.create()?),
             downstream: self,
@@ -64,17 +66,13 @@ struct KafkaSession {
 }
 
 impl KafkaSession {
-    fn enqueue(&self, record: &DownstreamRecord) -> anyhow::Result<DeliveryFuture> {
-        anyhow::ensure!(!self.failed, "an earlier record of this session failed");
+    fn enqueue(&self, record: &DownstreamRecord) -> Result<DeliveryFuture> {
+        ensure!(!self.failed, "an earlier record of this session failed");
         let message = FutureRecord::<(), [u8]>::to(&self.downstream.topic)
             .partition(self.downstream.partitions[&record.contract_id])
             .payload(&record.payload);
-        let delivery = self
-            .producer
-            .as_ref()
-            .expect("producer lives until drop")
-            .send_result(message)
-            .map_err(|(error, _)| error)?;
+        let producer = self.producer.as_ref().expect("producer lives until drop");
+        let delivery = producer.send_result(message).map_err(|(error, _)| error)?;
         Ok(Box::pin(async move {
             delivery.await?.map_err(|(error, _)| error)?;
             Ok(())
@@ -86,7 +84,7 @@ impl DownstreamSession for KafkaSession {
     fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
         self.enqueue(&record).unwrap_or_else(|error| {
             self.failed = true;
-            Box::pin(std::future::ready(Err(error)))
+            Box::pin(ready(Err(error)))
         })
     }
 }

@@ -2,6 +2,7 @@ pub mod batcher;
 pub mod config;
 pub mod multi_raft;
 pub mod network;
+mod observer;
 pub mod relay;
 pub mod state_machine;
 pub mod storage;
@@ -19,4 +20,8 @@ pub use relay::{
     NoopDownstream, RelayConfig,
 };
 pub use state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
-pub use storage::{FlushObserver, MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};
+pub use storage::S3Snapshots;
+
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}

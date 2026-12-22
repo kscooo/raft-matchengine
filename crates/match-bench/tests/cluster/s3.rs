@@ -113,78 +113,70 @@ async fn request(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match method {
-        Method::GET => {
-            let Some((etag, mut data)) = s.objects.get(path).cloned() else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            if manifest {
-                s.manifest_reads += 1;
-            } else {
-                s.body_reads += 1;
-            }
-            if manifest && s.omit_verification {
-                let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(
-                    json.as_object_mut().unwrap().remove("learner_verified"),
-                    Some(true.into())
-                );
-                data = serde_json::to_vec(&json).unwrap().into();
-                s.unverified_reads += 1;
-            }
-            if !manifest && s.corrupt_downloads {
-                s.corrupted_reads += 1;
-                let mut bytes = data.to_vec();
-                *bytes.last_mut().unwrap() ^= 1;
-                data = bytes.into();
-            }
-            (
-                [
-                    (header::ETAG, etag.as_str()),
-                    (header::LAST_MODIFIED, "Mon, 01 Jan 2024 00:00:00 GMT"),
-                ],
-                data,
-            )
-                .into_response()
-        }
-        Method::PUT => {
-            if manifest && s.block_manifest {
-                s.failed_manifests += 1;
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let allowed = match s.objects.get(path) {
-                Some((etag, _)) => {
-                    manifest
-                        && headers
-                            .get(header::IF_MATCH)
-                            .is_some_and(|v| v == etag.as_str())
-                }
-                None => headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == "*"),
-            };
-            if !allowed {
-                if manifest {
-                    s.stale_manifests += 1;
-                }
-                return StatusCode::PRECONDITION_FAILED.into_response();
-            }
-            if manifest {
-                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                if json["group_id"] != 1 || json["version"] != 3 || json["learner_verified"] != true
-                {
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
-                let key = json["key"].as_str().unwrap();
-                if !s.objects.contains_key(&format!("/matching-e2e/{key}")) {
-                    return StatusCode::CONFLICT.into_response();
-                }
-                s.published += 1;
-            } else {
-                s.bodies += 1;
-            }
-            s.writes += 1;
-            let etag = format!("\"{}\"", s.writes);
-            s.objects.insert(path.to_owned(), (etag.clone(), body));
-            ([(header::ETAG, etag)], ()).into_response()
-        }
+        Method::GET => s.get(path, manifest),
+        Method::PUT => s.put(path, manifest, &headers, body),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+impl Service {
+    fn get(&mut self, path: &str, manifest: bool) -> Response {
+        let Some((etag, mut data)) = self.objects.get(path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if manifest {
+            self.manifest_reads += 1;
+        } else {
+            self.body_reads += 1;
+        }
+        if manifest && self.omit_verification {
+            let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let verified = json.as_object_mut().unwrap().remove("learner_verified");
+            assert_eq!(verified, Some(true.into()));
+            data = serde_json::to_vec(&json).unwrap().into();
+            self.unverified_reads += 1;
+        }
+        if !manifest && self.corrupt_downloads {
+            let mut bytes = data.to_vec();
+            *bytes.last_mut().unwrap() ^= 1;
+            data = bytes.into();
+            self.corrupted_reads += 1;
+        }
+        let modified = "Mon, 01 Jan 2024 00:00:00 GMT".to_owned();
+        let headers = [(header::ETAG, etag), (header::LAST_MODIFIED, modified)];
+        (headers, data).into_response()
+    }
+
+    fn put(&mut self, path: &str, manifest: bool, headers: &HeaderMap, body: Bytes) -> Response {
+        if manifest && self.block_manifest {
+            self.failed_manifests += 1;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let has = |name, value: &str| headers.get(name).is_some_and(|v| v == value);
+        let allowed = match self.objects.get(path) {
+            Some((etag, _)) => manifest && has(header::IF_MATCH, etag),
+            None => has(header::IF_NONE_MATCH, "*"),
+        };
+        if !allowed {
+            self.stale_manifests += usize::from(manifest);
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        }
+        if manifest {
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if json["group_id"] != 1 || json["version"] != 3 || json["learner_verified"] != true {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let key = json["key"].as_str().unwrap();
+            if !self.objects.contains_key(&format!("/matching-e2e/{key}")) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            self.published += 1;
+        } else {
+            self.bodies += 1;
+        }
+        self.writes += 1;
+        let etag = format!("\"{}\"", self.writes);
+        self.objects.insert(path.to_owned(), (etag.clone(), body));
+        ([(header::ETAG, etag)], ()).into_response()
     }
 }

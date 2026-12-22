@@ -3,14 +3,14 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::clock::monotonic_ns;
+use crate::monotonic_ns;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TraceRecord {
     pub node_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,67 +26,53 @@ pub struct TraceRecord {
     pub end_ns: u64,
 }
 
-pub struct WriteTrace {
-    enabled: AtomicBool,
-    next_batch_id: AtomicU64,
-    records: Mutex<TraceInner>,
-    batch_t0: Mutex<HashMap<u64, u64>>,
-    max_batches: u64,
+impl TraceRecord {
+    pub fn elapsed_ns(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
 }
 
-struct TraceInner {
-    buf: Vec<TraceRecord>,
+pub struct WriteTrace {
     capacity: usize,
-    dropped: u64,
+    next_batch_id: AtomicU64,
+    records: Mutex<Vec<TraceRecord>>,
+    dropped: AtomicU64,
+    batch_t0: Mutex<HashMap<u64, u64>>,
 }
 
 impl WriteTrace {
     pub fn disabled() -> Arc<Self> {
-        Arc::new(Self {
-            enabled: AtomicBool::new(false),
-            next_batch_id: AtomicU64::new(monotonic_ns().max(1)),
-            records: Mutex::new(TraceInner {
-                buf: Vec::new(),
-                capacity: 0,
-                dropped: 0,
-            }),
-            batch_t0: Mutex::new(HashMap::new()),
-            max_batches: 0,
-        })
+        Self::enabled(0)
     }
 
     pub fn enabled(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            enabled: AtomicBool::new(true),
+            capacity,
             next_batch_id: AtomicU64::new(monotonic_ns().max(1)),
-            records: Mutex::new(TraceInner {
-                buf: Vec::with_capacity(capacity),
-                capacity,
-                dropped: 0,
-            }),
+            records: Mutex::new(Vec::with_capacity(capacity)),
+            dropped: AtomicU64::new(0),
             batch_t0: Mutex::new(HashMap::with_capacity(capacity / 4)),
-            max_batches: (capacity / 4).max(1) as u64,
         })
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.capacity > 0
     }
 
     #[inline]
-    pub fn start_batch(&self) -> (u64, u64) {
-        let now = monotonic_ns();
+    pub fn start_batch(&self) -> u64 {
         if !self.is_enabled() {
-            return (self.next_batch_id.fetch_add(1, Ordering::Relaxed), now);
+            return self.next_batch_id.fetch_add(1, Ordering::Relaxed);
         }
         let mut times = self.batch_t0.lock();
         let id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        if times.len() as u64 >= self.max_batches {
-            times.remove(&(id - self.max_batches));
+        let limit = (self.capacity / 4).max(1);
+        if times.len() >= limit {
+            times.remove(&(id - limit as u64));
         }
-        times.insert(id, now);
-        (id, now)
+        times.insert(id, monotonic_ns());
+        id
     }
 
     #[inline]
@@ -102,35 +88,26 @@ impl WriteTrace {
         if !self.is_enabled() {
             return;
         }
-        let mut inner = self.records.lock();
-        if inner.buf.len() < inner.capacity {
-            inner.buf.push(record);
+        let mut records = self.records.lock();
+        if records.len() < self.capacity {
+            records.push(record);
         } else {
-            inner.dropped += 1;
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn dropped(&self) -> u64 {
-        self.records.lock().dropped
-    }
-
-    pub fn len(&self) -> usize {
-        self.records.lock().buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.dropped.load(Ordering::Relaxed)
     }
 
     pub fn export_jsonl(&self, path: impl AsRef<Path>) -> io::Result<usize> {
-        let inner = self.records.lock();
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        for rec in &inner.buf {
-            serde_json::to_writer(&mut writer, rec).map_err(io::Error::other)?;
+        let records = self.records.lock();
+        let mut writer = BufWriter::new(File::create(path)?);
+        for record in records.iter() {
+            serde_json::to_writer(&mut writer, record)?;
             writer.write_all(b"\n")?;
         }
         writer.flush()?;
-        Ok(inner.buf.len())
+        Ok(records.len())
     }
 }

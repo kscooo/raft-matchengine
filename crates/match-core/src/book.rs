@@ -1,14 +1,18 @@
-use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, hash_map::Entry};
+use std::collections::{BTreeMap, btree_map};
 use std::sync::Arc;
 
+use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 
 use crate::pool::{OrderNode, OrderPool};
+use crate::snapshot::SnapshotOrder;
 use crate::types::{
     CancelReason, ContractId, ContractRules, Depth, INVALID_SLOT, MatchCommand, MatchEvent,
     OrderId, Price, Qty, RejectReason, SeqId, Side, SlotIdx, TimeInForce, UserId,
 };
+
+const MINUTE_NS: u64 = 60_000_000_000;
+const RETENTION_MINUTES: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PriceLevel {
@@ -19,234 +23,149 @@ pub struct PriceLevel {
 }
 
 impl PriceLevel {
+    const EMPTY: Self = Self {
+        head: INVALID_SLOT,
+        tail: INVALID_SLOT,
+        total_qty: 0,
+        order_count: 0,
+    };
+
     #[inline]
-    const fn empty() -> Self {
-        Self {
-            head: INVALID_SLOT,
-            tail: INVALID_SLOT,
-            total_qty: 0,
-            order_count: 0,
+    fn unlink(&mut self, pool: &mut OrderPool, slot: SlotIdx) -> OrderNode {
+        let node = *pool.get(slot);
+        match node.prev {
+            INVALID_SLOT => self.head = node.next,
+            prev => pool.get_mut(prev).next = node.next,
         }
+        match node.next {
+            INVALID_SLOT => self.tail = node.prev,
+            next => pool.get_mut(next).prev = node.prev,
+        }
+        self.total_qty -= u128::from(node.remaining);
+        self.order_count -= 1;
+        pool.free(slot);
+        node
     }
 }
 
-const MINUTE_NS: u64 = 60_000_000_000;
-const RETENTION_MINUTES: u64 = 10;
-
-pub(crate) enum MinuteBucket {
-    Active(RoaringTreemap),
-    Sealed(Arc<RoaringTreemap>),
-}
-
-impl MinuteBucket {
-    pub(crate) fn ids(&self) -> &RoaringTreemap {
-        match self {
-            Self::Active(ids) => ids,
-            Self::Sealed(ids) => ids,
-        }
-    }
-}
-
+#[derive(Default)]
 pub(crate) struct OpenOrders {
     by_user: FxHashMap<UserId, SlotIdx>,
     counts: Vec<u32>,
     retired: Vec<UserId>,
-    free_head: SlotIdx,
-}
-
-impl Default for OpenOrders {
-    fn default() -> Self {
-        Self {
-            by_user: FxHashMap::default(),
-            counts: Vec::new(),
-            retired: Vec::new(),
-            free_head: INVALID_SLOT,
-        }
-    }
+    free: Vec<SlotIdx>,
 }
 
 impl OpenOrders {
     #[inline]
     pub(crate) fn try_add(&mut self, user_id: UserId, limit: u32) -> Option<SlotIdx> {
-        self.reclaim_one(user_id);
-        match self.by_user.entry(user_id) {
-            Entry::Occupied(entry) => {
-                let slot = *entry.get();
-                let count = &mut self.counts[slot as usize];
-                if *count >= limit {
-                    return None;
-                }
-                *count += 1;
-                Some(slot)
-            }
-            Entry::Vacant(entry) => {
-                let slot = if self.free_head == INVALID_SLOT {
-                    assert!(self.counts.len() < INVALID_SLOT as usize);
-                    let slot = self.counts.len() as SlotIdx;
-                    self.counts.push(1);
-                    if self.retired.capacity() < self.counts.len() {
-                        self.retired.reserve(self.counts.len() - self.retired.len());
-                    }
-                    slot
-                } else {
-                    let slot = self.free_head;
-                    self.free_head = self.counts[slot as usize];
-                    self.counts[slot as usize] = 1;
-                    slot
-                };
-                entry.insert(slot);
-                Some(slot)
-            }
-        }
-    }
-
-    #[inline]
-    fn reclaim_one(&mut self, incoming: UserId) {
         if let Some(retired) = self.retired.pop()
-            && retired != incoming
-            && let Entry::Occupied(entry) = self.by_user.entry(retired)
+            && retired != user_id
+            && let Some(&slot) = self.by_user.get(&retired)
+            && self.counts[slot as usize] == 0
         {
-            let slot = *entry.get();
-            if self.counts[slot as usize] == 0 {
-                entry.remove();
-                self.counts[slot as usize] = self.free_head;
-                self.free_head = slot;
-            }
+            self.by_user.remove(&retired);
+            self.free.push(slot);
         }
+        let slot = *self.by_user.entry(user_id).or_insert_with(|| {
+            self.free.pop().unwrap_or_else(|| {
+                let slot = self.counts.len() as SlotIdx;
+                assert!(slot < INVALID_SLOT);
+                self.counts.push(0);
+                self.retired.reserve(self.counts.len() - self.retired.len());
+                slot
+            })
+        });
+        let count = &mut self.counts[slot as usize];
+        (*count < limit).then(|| {
+            *count += 1;
+            slot
+        })
     }
 
     #[inline]
     fn remove(&mut self, user_id: UserId, slot: SlotIdx) {
-        debug_assert_eq!(self.by_user.get(&user_id), Some(&slot));
         let count = &mut self.counts[slot as usize];
         *count -= 1;
         if *count == 0 {
-            debug_assert!(self.retired.len() < self.retired.capacity());
             self.retired.push(user_id);
         }
     }
 }
 
 pub struct OrderBook {
-    pub(crate) rules: ContractRules,
-    pub(crate) recent: BTreeMap<u64, MinuteBucket>,
     pub contract_id: ContractId,
-    pub asks: BTreeMap<Price, PriceLevel>,
-    pub bids: BTreeMap<Price, PriceLevel>,
-    pub pool: OrderPool,
-    pub order_index: FxHashMap<OrderId, SlotIdx>,
-    open_orders: OpenOrders,
-    pub best_bid: Option<Price>,
-    pub best_ask: Option<Price>,
     pub next_seq: SeqId,
+    pub pool: OrderPool,
+    pub(crate) rules: ContractRules,
+    pub(crate) recent: BTreeMap<u64, Arc<RoaringTreemap>>,
+    pub(crate) levels: [BTreeMap<Price, PriceLevel>; 2],
+    order_index: FxHashMap<OrderId, SlotIdx>,
+    open_orders: OpenOrders,
 }
 
 impl OrderBook {
-    pub fn new(contract_id: ContractId, initial_order_capacity: usize) -> Self {
-        Self::with_rules(
-            contract_id,
-            initial_order_capacity,
-            ContractRules::default(),
-        )
+    pub fn new(contract_id: ContractId, capacity: usize) -> Self {
+        Self::with_rules(contract_id, capacity, ContractRules::default())
     }
 
-    pub fn with_rules(
-        contract_id: ContractId,
-        initial_order_capacity: usize,
-        rules: ContractRules,
-    ) -> Self {
+    pub fn with_rules(contract_id: ContractId, capacity: usize, rules: ContractRules) -> Self {
         assert!(rules.valid());
-        let mut order_index = FxHashMap::default();
-        order_index.reserve(initial_order_capacity);
         Self {
             contract_id,
+            next_seq: 1,
+            pool: OrderPool::with_capacity(capacity),
             rules,
             recent: BTreeMap::new(),
-            asks: BTreeMap::new(),
-            bids: BTreeMap::new(),
-            pool: OrderPool::with_capacity(initial_order_capacity),
-            order_index,
+            levels: Default::default(),
+            order_index: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             open_orders: OpenOrders::default(),
-            best_bid: None,
-            best_ask: None,
-            next_seq: 1,
         }
     }
 
-    #[inline]
-    fn alloc_seq(&mut self) -> SeqId {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
-    }
-
-    #[inline]
     pub fn active_orders(&self) -> usize {
         self.pool.active_count()
     }
 
-    #[inline]
-    pub fn price_level_counts(&self) -> (usize, usize) {
-        (self.bids.len(), self.asks.len())
+    pub fn depth(&self, max_levels: usize) -> Depth {
+        let [bids, asks] = &self.levels;
+        let view = |(&price, level): (&Price, &PriceLevel)| (price, level.total_qty);
+        (
+            bids.iter().rev().take(max_levels).map(view).collect(),
+            asks.iter().take(max_levels).map(view).collect(),
+        )
+    }
+
+    pub fn execute(&mut self, cmd: MatchCommand, out: &mut Vec<MatchEvent>) -> u32 {
+        let (MatchCommand::PlaceLimit {
+            order_id, user_id, ..
+        }
+        | MatchCommand::PlaceMarket {
+            order_id, user_id, ..
+        }
+        | MatchCommand::CancelOrder { order_id, user_id }) = cmd;
+        self.try_execute(cmd, out).unwrap_or_else(|reason| {
+            self.emit(out, |seq, contract_id| MatchEvent::OrderRejected {
+                seq,
+                contract_id,
+                order_id,
+                user_id,
+                reason,
+            });
+            0
+        })
     }
 
     #[inline]
-    pub fn execute(&mut self, cmd: MatchCommand, out: &mut Vec<MatchEvent>) -> u32 {
-        if let MatchCommand::PlaceLimit {
-            order_id,
-            user_id,
-            timestamp_ns,
-            ..
-        }
-        | MatchCommand::PlaceMarket {
-            order_id,
-            user_id,
-            timestamp_ns,
-            ..
-        } = cmd
-        {
-            let minute = timestamp_ns / MINUTE_NS;
-            let last_minute = self.recent.last_key_value().map_or(0, |(&last, _)| last);
-            let now = last_minute.max(minute);
-            let oldest = now.saturating_sub(RETENTION_MINUTES);
-            if minute < oldest {
-                self.emit_reject(order_id, user_id, RejectReason::StaleOrder, out);
-                return 0;
+    fn try_execute(
+        &mut self,
+        cmd: MatchCommand,
+        out: &mut Vec<MatchEvent>,
+    ) -> Result<u32, RejectReason> {
+        let order = match cmd {
+            MatchCommand::CancelOrder { order_id, user_id } => {
+                return self.cancel(order_id, user_id, out);
             }
-            if self.order_index.contains_key(&order_id)
-                || self
-                    .recent
-                    .range(oldest..)
-                    .rev()
-                    .any(|(_, bucket)| bucket.ids().contains(order_id))
-            {
-                self.emit_reject(order_id, user_id, RejectReason::DuplicateOrderId, out);
-                return 0;
-            }
-            while self
-                .recent
-                .first_key_value()
-                .is_some_and(|(&k, _)| k < oldest)
-            {
-                self.recent.pop_first();
-            }
-            if last_minute < now
-                && let Some(mut last) = self.recent.last_entry()
-                && let MinuteBucket::Active(ids) = last.get_mut()
-            {
-                let sealed = Arc::new(std::mem::take(ids));
-                *last.get_mut() = MinuteBucket::Sealed(sealed);
-            }
-            let MinuteBucket::Active(ids) = self
-                .recent
-                .entry(now)
-                .or_insert_with(|| MinuteBucket::Active(RoaringTreemap::new()))
-            else {
-                unreachable!("newest minute is active")
-            };
-            ids.insert(order_id);
-        }
-        match cmd {
             MatchCommand::PlaceLimit {
                 order_id,
                 user_id,
@@ -255,7 +174,20 @@ impl OrderBook {
                 qty,
                 tif,
                 timestamp_ns,
-            } => self.place_limit(order_id, user_id, side, price, qty, tif, timestamp_ns, out),
+            } => {
+                self.record_id(order_id, timestamp_ns)?;
+                self.rules.check_limit(price, qty)?;
+                SnapshotOrder {
+                    order_id,
+                    user_id,
+                    side,
+                    price,
+                    remaining: qty,
+                    original_qty: qty,
+                    tif,
+                    timestamp_ns,
+                }
+            }
             MatchCommand::PlaceMarket {
                 order_id,
                 user_id,
@@ -264,638 +196,362 @@ impl OrderBook {
                 slippage_bps,
                 price_limit,
                 timestamp_ns,
-            } => self.place_market(
-                order_id,
-                user_id,
-                side,
-                qty,
-                slippage_bps,
-                price_limit,
-                timestamp_ns,
-                out,
-            ),
-            MatchCommand::CancelOrder { order_id, user_id } => {
-                self.cancel_order(order_id, user_id, out);
-                0
+            } => {
+                self.record_id(order_id, timestamp_ns)?;
+                SnapshotOrder {
+                    order_id,
+                    user_id,
+                    side,
+                    price: self.guard_price(side, qty, slippage_bps, price_limit)?,
+                    remaining: qty,
+                    original_qty: qty,
+                    tif: TimeInForce::Ioc,
+                    timestamp_ns,
+                }
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn place_limit(
-        &mut self,
-        order_id: OrderId,
-        user_id: UserId,
-        side: Side,
-        price: Price,
-        qty: Qty,
-        tif: TimeInForce,
-        timestamp_ns: u64,
-        out: &mut Vec<MatchEvent>,
-    ) -> u32 {
-        let reason = if price <= 0 || price % self.rules.tick_size != 0 {
-            Some(RejectReason::InvalidPrice)
-        } else if !self.rules.accepts_qty(qty, false) {
-            Some(RejectReason::InvalidQty)
-        } else if (price as u128) * u128::from(qty) < self.rules.min_notional {
-            Some(RejectReason::NotionalTooSmall)
-        } else {
-            None
         };
-        if let Some(reason) = reason {
-            self.emit_reject(order_id, user_id, reason, out);
-            return 0;
-        }
-        self.execute_limit(order_id, user_id, side, price, qty, tif, timestamp_ns, out)
+        self.place(order, out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_limit(
-        &mut self,
-        order_id: OrderId,
-        user_id: UserId,
-        side: Side,
-        price: Price,
-        qty: Qty,
-        tif: TimeInForce,
-        timestamp_ns: u64,
-        out: &mut Vec<MatchEvent>,
-    ) -> u32 {
-        let crosses = self.would_cross(side, price);
-        if tif == TimeInForce::PostOnly && crosses {
-            self.emit_reject(order_id, user_id, RejectReason::PostOnlyWouldCross, out);
-            return 0;
+    fn record_id(&mut self, order_id: OrderId, timestamp_ns: u64) -> Result<(), RejectReason> {
+        let minute = timestamp_ns / MINUTE_NS;
+        let newest = self
+            .recent
+            .keys()
+            .next_back()
+            .map_or(minute, |&m| m.max(minute));
+        let oldest = newest.saturating_sub(RETENTION_MINUTES);
+        if minute < oldest {
+            return Err(RejectReason::StaleOrder);
         }
-        if tif == TimeInForce::Fok
-            && let Err(reason) = self.check_fok(user_id, side, price, qty)
+        if self.order_index.contains_key(&order_id)
+            || (self.recent.range(oldest..).rev()).any(|(_, ids)| ids.contains(order_id))
         {
-            self.emit_reject(order_id, user_id, reason, out);
-            return 0;
+            return Err(RejectReason::DuplicateOrderId);
         }
-
-        let mut remaining = qty;
-        let mut trades = 0u32;
-        if crosses {
-            trades = self.match_against_opposite(
-                order_id,
-                user_id,
-                side,
-                Some(price),
-                &mut remaining,
-                out,
-            );
+        while let Some(bucket) = self.recent.first_entry()
+            && *bucket.key() < oldest
+        {
+            bucket.remove();
         }
-
-        if remaining > 0 {
-            match tif {
-                TimeInForce::Fok => unreachable!("FOK preflight and matching disagree"),
-                TimeInForce::Gtc | TimeInForce::PostOnly => {
-                    self.rest_order(
-                        order_id,
-                        user_id,
-                        side,
-                        price,
-                        remaining,
-                        qty,
-                        tif,
-                        timestamp_ns,
-                        out,
-                    );
-                }
-                TimeInForce::Ioc => {
-                    let seq = self.alloc_seq();
-                    out.push(MatchEvent::OrderCanceled {
-                        seq,
-                        contract_id: self.contract_id,
-                        order_id,
-                        user_id,
-                        canceled_qty: remaining,
-                        reason: CancelReason::IocRemainder,
-                    });
-                }
-            }
-        }
-        trades
+        Arc::make_mut(self.recent.entry(newest).or_default()).insert(order_id);
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn place_market(
-        &mut self,
-        order_id: OrderId,
-        user_id: UserId,
+    fn guard_price(
+        &self,
         side: Side,
         qty: Qty,
         slippage_bps: u32,
         price_limit: Option<Price>,
-        timestamp_ns: u64,
-        out: &mut Vec<MatchEvent>,
-    ) -> u32 {
-        if !self.rules.accepts_qty(qty, true) {
-            self.emit_reject(order_id, user_id, RejectReason::InvalidQty, out);
-            return 0;
+    ) -> Result<Price, RejectReason> {
+        let rules = &self.rules;
+        if !rules.accepts_qty(qty, rules.max_market_qty) {
+            return Err(RejectReason::InvalidQty);
         }
-        if slippage_bps > self.rules.max_slippage_bps {
-            self.emit_reject(order_id, user_id, RejectReason::InvalidSlippage, out);
-            return 0;
+        if slippage_bps > rules.max_slippage_bps {
+            return Err(RejectReason::InvalidSlippage);
         }
-        if price_limit.is_some_and(|price| price <= 0 || price % self.rules.tick_size != 0) {
-            self.emit_reject(order_id, user_id, RejectReason::InvalidPrice, out);
-            return 0;
+        if price_limit.is_some_and(|price| !rules.accepts_price(price)) {
+            return Err(RejectReason::InvalidPrice);
         }
-        let Some(ref_price) = (match side {
-            Side::Bid => self.best_ask,
-            Side::Ask => self.best_bid,
-        }) else {
-            self.emit_reject(
-                order_id,
-                user_id,
-                RejectReason::NoCounterpartyLiquidity,
-                out,
-            );
-            return 0;
-        };
-
-        if (ref_price as u128) * u128::from(qty) < self.rules.min_notional {
-            self.emit_reject(order_id, user_id, RejectReason::NotionalTooSmall, out);
-            return 0;
-        }
-        let guard_price = compute_market_guard(
-            side,
-            ref_price,
-            slippage_bps,
-            price_limit,
-            self.rules.tick_size,
+        let best = self
+            .best(side.opposite())
+            .ok_or(RejectReason::NoCounterpartyLiquidity)?;
+        rules.check_notional(best, qty)?;
+        let (best, bps, tick) = (
+            best as u128,
+            u128::from(slippage_bps),
+            rules.tick_size as u128,
         );
-        self.execute_limit(
-            order_id,
-            user_id,
-            side,
-            guard_price,
-            qty,
-            TimeInForce::Ioc,
-            timestamp_ns,
-            out,
-        )
-    }
-
-    fn cancel_order(&mut self, order_id: OrderId, user_id: UserId, out: &mut Vec<MatchEvent>) {
-        let Some(&slot) = self.order_index.get(&order_id) else {
-            self.emit_reject(order_id, user_id, RejectReason::OrderNotFound, out);
-            return;
-        };
-
-        let node = *self.pool.get(slot);
-        if node.user_id != user_id {
-            self.emit_reject(order_id, user_id, RejectReason::UnauthorizedCancel, out);
-            return;
-        }
-
-        self.order_index.remove(&order_id);
-        self.open_orders.remove(node.user_id, node.user_slot);
-        let (new_total, new_count, emptied) = self.unlink_from_level(node.side, node.price, slot);
-        self.pool.free(slot);
-
-        if emptied {
-            self.refresh_bbo(node.side);
-        }
-
-        let seq1 = self.alloc_seq();
-        out.push(MatchEvent::OrderCanceled {
-            seq: seq1,
-            contract_id: self.contract_id,
-            order_id,
-            user_id,
-            canceled_qty: node.remaining,
-            reason: CancelReason::UserRequest,
-        });
-        let seq2 = self.alloc_seq();
-        out.push(MatchEvent::BookLevelDelta {
-            seq: seq2,
-            contract_id: self.contract_id,
-            side: node.side,
-            price: node.price,
-            total_qty: new_total,
-            order_count: new_count,
-        });
-    }
-
-    #[inline]
-    fn would_cross(&self, side: Side, price: Price) -> bool {
-        match side {
-            Side::Bid => self.best_ask.is_some_and(|ask| price >= ask),
-            Side::Ask => self.best_bid.is_some_and(|bid| price <= bid),
-        }
-    }
-
-    fn check_fok(
-        &self,
-        taker_user_id: UserId,
-        side: Side,
-        limit_price: Price,
-        required: Qty,
-    ) -> Result<(), RejectReason> {
-        match side {
+        Ok(match side {
             Side::Bid => {
-                self.check_fok_levels(self.asks.range(..=limit_price), taker_user_id, required)
+                let ticks =
+                    (best * (10_000 + bps) / (10_000 * tick)).min(Price::MAX as u128 / tick);
+                ((ticks * tick) as Price).min(price_limit.unwrap_or(Price::MAX))
             }
-            Side::Ask => self.check_fok_levels(
-                self.bids.range(limit_price..).rev(),
-                taker_user_id,
-                required,
-            ),
-        }
+            Side::Ask => {
+                let ticks = (best * (10_000 - bps)).div_ceil(10_000 * tick);
+                ((ticks * tick) as Price).max(price_limit.unwrap_or(1))
+            }
+        })
     }
 
-    fn check_fok_levels<'a>(
-        &self,
-        levels: impl Iterator<Item = (&'a Price, &'a PriceLevel)> + Clone,
-        taker_user_id: UserId,
-        required: Qty,
-    ) -> Result<(), RejectReason> {
-        let need = u128::from(required);
-        let mut gross = 0u128;
-        let mut budget = self.rules.max_fok_makers;
+    fn place(
+        &mut self,
+        mut order: SnapshotOrder,
+        out: &mut Vec<MatchEvent>,
+    ) -> Result<u32, RejectReason> {
+        match order.tif {
+            TimeInForce::PostOnly
+                if (self.best(order.side.opposite()))
+                    .is_some_and(|best| order.side.crosses(order.price, best)) =>
+            {
+                return Err(RejectReason::PostOnlyWouldCross);
+            }
+            TimeInForce::Fok => self.check_fok(&order)?,
+            _ => {}
+        }
+        let trades = self.sweep(&mut order, out);
+        if order.remaining == 0 {
+            return Ok(trades);
+        }
+        let reason = match order.tif {
+            TimeInForce::Fok => unreachable!("FOK preflight and matching disagree"),
+            TimeInForce::Ioc => CancelReason::IocRemainder,
+            TimeInForce::Gtc | TimeInForce::PostOnly => {
+                if let Some(level) = self.insert(&order) {
+                    self.emit(out, |seq, contract_id| MatchEvent::OrderAccepted {
+                        seq,
+                        contract_id,
+                        order_id: order.order_id,
+                        user_id: order.user_id,
+                        side: order.side,
+                        price: order.price,
+                        resting_qty: order.remaining,
+                    });
+                    self.emit_level(order.side, order.price, level, out);
+                    return Ok(trades);
+                }
+                if order.remaining == order.original_qty {
+                    return Err(RejectReason::OpenOrderLimitExceeded);
+                }
+                CancelReason::OpenOrderLimitExceeded
+            }
+        };
+        self.emit_cancel(order.order_id, order.user_id, order.remaining, reason, out);
+        Ok(trades)
+    }
+
+    fn check_fok(&self, order: &SnapshotOrder) -> Result<(), RejectReason> {
+        let opposite = &self.levels[order.side.opposite() as usize];
+        let mut range = match order.side {
+            Side::Bid => opposite.range(..=order.price),
+            Side::Ask => opposite.range(order.price..),
+        };
+        let levels = std::iter::from_fn(move || match order.side {
+            Side::Bid => range.next(),
+            Side::Ask => range.next_back(),
+        });
+
+        let need = u128::from(order.remaining);
+        let limit = u64::from(self.rules.max_fok_makers);
+        let (mut gross, mut makers) = (0, 0);
         for (_, level) in levels.clone() {
-            if budget == 0 {
+            if makers >= limit {
                 return Err(RejectReason::MakerLimitExceeded);
             }
             gross += level.total_qty;
             if gross >= need {
                 break;
             }
-            budget = budget
-                .checked_sub(level.order_count)
-                .ok_or(RejectReason::MakerLimitExceeded)?;
+            makers += u64::from(level.order_count);
+        }
+        if makers > limit {
+            return Err(RejectReason::MakerLimitExceeded);
         }
         if gross < need {
             return Err(RejectReason::FokInsufficientLiquidity);
         }
 
-        let stp = self.rules.stp_mode;
-        let mut available = 0u128;
-        let mut makers_left = self.rules.max_fok_makers;
-        for (_, level) in levels {
-            let mut slot = level.head;
-            while slot != INVALID_SLOT {
-                if makers_left == 0 {
-                    return Err(RejectReason::MakerLimitExceeded);
+        let mut available = 0;
+        for (maker, visited) in levels.flat_map(|(_, l)| self.pool.queue(l.head)).zip(0..) {
+            if visited == limit {
+                return Err(RejectReason::MakerLimitExceeded);
+            }
+            if !self
+                .rules
+                .stp_mode
+                .cancels_maker(maker.user_id, order.user_id)
+            {
+                available += u128::from(maker.remaining);
+                if available >= need {
+                    return Ok(());
                 }
-                makers_left -= 1;
-                let maker = self.pool.get(slot);
-                if !stp.cancels_maker(maker.user_id, taker_user_id) {
-                    available += u128::from(maker.remaining);
-                    if available >= need {
-                        return Ok(());
-                    }
-                }
-                slot = maker.next;
             }
         }
         Err(RejectReason::FokInsufficientLiquidity)
     }
 
-    fn match_against_opposite(
-        &mut self,
-        taker_order_id: OrderId,
-        taker_user_id: UserId,
-        taker_side: Side,
-        limit_price: Option<Price>,
-        remaining: &mut Qty,
-        out: &mut Vec<MatchEvent>,
-    ) -> u32 {
-        let mut trades = 0u32;
-        let opp_side = taker_side.opposite();
-        let stp = self.rules.stp_mode;
-
-        while *remaining > 0 {
-            let best_opp_price = match taker_side {
-                Side::Bid => self.asks.first_key_value().map(|(&p, _)| p),
-                Side::Ask => self.bids.last_key_value().map(|(&p, _)| p),
+    fn sweep(&mut self, order: &mut SnapshotOrder, out: &mut Vec<MatchEvent>) -> u32 {
+        let side = order.side.opposite();
+        let mut trades = 0;
+        while order.remaining > 0 {
+            let levels = &mut self.levels[side as usize];
+            let best = match side {
+                Side::Bid => levels.last_entry(),
+                Side::Ask => levels.first_entry(),
             };
-            let Some(opp_price) = best_opp_price else {
+            let Some(mut entry) = best.filter(|e| order.side.crosses(order.price, *e.key())) else {
                 break;
             };
-
-            if let Some(limit) = limit_price {
-                let acceptable = match taker_side {
-                    Side::Bid => opp_price <= limit,
-                    Side::Ask => opp_price >= limit,
-                };
-                if !acceptable {
-                    break;
-                }
-            }
-
-            let level = match opp_side {
-                Side::Ask => self.asks.get_mut(&opp_price).expect("best ask exists"),
-                Side::Bid => self.bids.get_mut(&opp_price).expect("best bid exists"),
-            };
-
-            while *remaining > 0 && level.head != INVALID_SLOT {
-                let cur = level.head;
-                let maker = self.pool.get_mut(cur);
-                let seq = self.next_seq;
+            let price = *entry.key();
+            let level = entry.get_mut();
+            while order.remaining > 0 && level.order_count > 0 {
+                let slot = level.head;
+                let maker = self.pool.get_mut(slot);
+                let (seq, contract_id) = (self.next_seq, self.contract_id);
                 self.next_seq += 1;
-                let removed = if stp.cancels_maker(maker.user_id, taker_user_id) {
+                if (self.rules.stp_mode).cancels_maker(maker.user_id, order.user_id) {
                     out.push(MatchEvent::OrderCanceled {
                         seq,
-                        contract_id: self.contract_id,
+                        contract_id,
                         order_id: maker.order_id,
                         user_id: maker.user_id,
                         canceled_qty: maker.remaining,
                         reason: CancelReason::SelfTradePrevention,
                     });
-                    maker.remaining
                 } else {
-                    let qty = (*remaining).min(maker.remaining);
-                    *remaining -= qty;
+                    let qty = order.remaining.min(maker.remaining);
+                    order.remaining -= qty;
+                    maker.remaining -= qty;
+                    level.total_qty -= u128::from(qty);
                     trades += 1;
                     out.push(MatchEvent::TradeExecuted {
                         seq,
-                        contract_id: self.contract_id,
+                        contract_id,
                         maker_order_id: maker.order_id,
                         maker_user_id: maker.user_id,
-                        taker_order_id,
-                        taker_user_id,
-                        taker_side,
-                        price: opp_price,
+                        taker_order_id: order.order_id,
+                        taker_user_id: order.user_id,
+                        taker_side: order.side,
+                        price,
                         qty,
-                        maker_remaining: maker.remaining - qty,
+                        maker_remaining: maker.remaining,
                     });
-                    qty
-                };
-
-                maker.remaining -= removed;
-                level.total_qty -= u128::from(removed);
-                if maker.remaining == 0 {
-                    self.order_index.remove(&maker.order_id);
-                    self.open_orders.remove(maker.user_id, maker.user_slot);
-                    level.order_count -= 1;
-                    level.head = maker.next;
-                    if level.head != INVALID_SLOT {
-                        self.pool.get_mut(level.head).prev = INVALID_SLOT;
-                    } else {
-                        level.tail = INVALID_SLOT;
-                    }
-                    self.pool.free(cur);
-                }
-            }
-
-            let level_total = level.total_qty;
-            let level_count = level.order_count;
-            let level_empty = level.head == INVALID_SLOT;
-
-            if level_empty {
-                match opp_side {
-                    Side::Ask => {
-                        self.asks.remove(&opp_price);
-                    }
-                    Side::Bid => {
-                        self.bids.remove(&opp_price);
+                    if maker.remaining > 0 {
+                        break;
                     }
                 }
+                let maker = level.unlink(&mut self.pool, slot);
+                self.order_index.remove(&maker.order_id);
+                self.open_orders.remove(maker.user_id, maker.user_slot);
             }
-
-            let seq = self.alloc_seq();
-            out.push(MatchEvent::BookLevelDelta {
-                seq,
-                contract_id: self.contract_id,
-                side: opp_side,
-                price: opp_price,
-                total_qty: level_total,
-                order_count: level_count,
-            });
+            let level = *level;
+            if level.order_count == 0 {
+                entry.remove();
+            }
+            self.emit_level(side, price, level, out);
         }
-
-        self.refresh_bbo(opp_side);
         trades
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rest_order(
+    fn cancel(
         &mut self,
         order_id: OrderId,
         user_id: UserId,
-        side: Side,
-        price: Price,
-        remaining: Qty,
-        original_qty: Qty,
-        tif: TimeInForce,
-        timestamp_ns: u64,
         out: &mut Vec<MatchEvent>,
-    ) {
-        let Some((total_qty, order_count)) = self.insert_resting_silent(
-            order_id,
-            user_id,
-            side,
-            price,
-            remaining,
-            original_qty,
-            tif,
-            timestamp_ns,
-        ) else {
-            if remaining == original_qty {
-                self.emit_reject(order_id, user_id, RejectReason::OpenOrderLimitExceeded, out);
-            } else {
-                let seq = self.alloc_seq();
-                out.push(MatchEvent::OrderCanceled {
-                    seq,
-                    contract_id: self.contract_id,
-                    order_id,
-                    user_id,
-                    canceled_qty: remaining,
-                    reason: CancelReason::OpenOrderLimitExceeded,
-                });
-            }
-            return;
+    ) -> Result<u32, RejectReason> {
+        let slot = *(self.order_index.get(&order_id)).ok_or(RejectReason::OrderNotFound)?;
+        let node = self.pool.get(slot);
+        if node.user_id != user_id {
+            return Err(RejectReason::UnauthorizedCancel);
+        }
+        let btree_map::Entry::Occupied(mut entry) =
+            self.levels[node.side as usize].entry(node.price)
+        else {
+            unreachable!("resting order has a price level")
         };
-
-        let seq1 = self.alloc_seq();
-        out.push(MatchEvent::OrderAccepted {
-            seq: seq1,
-            contract_id: self.contract_id,
+        let node = entry.get_mut().unlink(&mut self.pool, slot);
+        let level = *entry.get();
+        if level.order_count == 0 {
+            entry.remove();
+        }
+        self.order_index.remove(&order_id);
+        self.open_orders.remove(user_id, node.user_slot);
+        self.emit_cancel(
             order_id,
             user_id,
-            side,
-            price,
-            resting_qty: remaining,
-        });
-        let seq2 = self.alloc_seq();
-        out.push(MatchEvent::BookLevelDelta {
-            seq: seq2,
-            contract_id: self.contract_id,
-            side,
-            price,
-            total_qty,
-            order_count,
-        });
+            node.remaining,
+            CancelReason::UserRequest,
+            out,
+        );
+        self.emit_level(node.side, node.price, level, out);
+        Ok(0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn insert_resting_silent(
-        &mut self,
-        order_id: OrderId,
-        user_id: UserId,
-        side: Side,
-        price: Price,
-        remaining: Qty,
-        original_qty: Qty,
-        tif: TimeInForce,
-        timestamp_ns: u64,
-    ) -> Option<(u128, u32)> {
-        let user_slot = self
-            .open_orders
-            .try_add(user_id, self.rules.max_open_orders_per_user)?;
-        let level_map = match side {
-            Side::Bid => &mut self.bids,
-            Side::Ask => &mut self.asks,
-        };
-        let level = level_map.entry(price).or_insert_with(PriceLevel::empty);
-        let prev_tail = level.tail;
-
+    pub(crate) fn insert(&mut self, order: &SnapshotOrder) -> Option<PriceLevel> {
+        let user_slot =
+            (self.open_orders).try_add(order.user_id, self.rules.max_open_orders_per_user)?;
+        let level = self.levels[order.side as usize]
+            .entry(order.price)
+            .or_insert(PriceLevel::EMPTY);
         let slot = self.pool.alloc(OrderNode {
-            order_id,
-            user_id,
-            price,
-            remaining,
-            original_qty,
-            timestamp_ns,
-            prev: prev_tail,
+            order_id: order.order_id,
+            user_id: order.user_id,
+            price: order.price,
+            remaining: order.remaining,
+            original_qty: order.original_qty,
+            timestamp_ns: order.timestamp_ns,
+            prev: level.tail,
             next: INVALID_SLOT,
-            side,
-            tif,
-            _pad: [0; 2],
+            side: order.side,
+            tif: order.tif,
             user_slot,
         });
-
-        if prev_tail != INVALID_SLOT {
-            self.pool.get_mut(prev_tail).next = slot;
-        } else {
-            level.head = slot;
+        match level.tail {
+            INVALID_SLOT => level.head = slot,
+            tail => self.pool.get_mut(tail).next = slot,
         }
         level.tail = slot;
-        level.total_qty += u128::from(remaining);
+        level.total_qty += u128::from(order.remaining);
         level.order_count += 1;
-
-        let total_qty = level.total_qty;
-        let order_count = level.order_count;
-
-        self.order_index.insert(order_id, slot);
-        match side {
-            Side::Bid => {
-                if self.best_bid.is_none_or(|b| price > b) {
-                    self.best_bid = Some(price);
-                }
-            }
-            Side::Ask => {
-                if self.best_ask.is_none_or(|a| price < a) {
-                    self.best_ask = Some(price);
-                }
-            }
-        }
-        Some((total_qty, order_count))
-    }
-
-    fn unlink_from_level(&mut self, side: Side, price: Price, slot: SlotIdx) -> (u128, u32, bool) {
-        let node = *self.pool.get(slot);
-        let level_map = match side {
-            Side::Bid => &mut self.bids,
-            Side::Ask => &mut self.asks,
-        };
-        let level = level_map.get_mut(&price).expect("price level exists");
-
-        if node.prev != INVALID_SLOT {
-            self.pool.get_mut(node.prev).next = node.next;
-        } else {
-            level.head = node.next;
-        }
-
-        if node.next != INVALID_SLOT {
-            self.pool.get_mut(node.next).prev = node.prev;
-        } else {
-            level.tail = node.prev;
-        }
-
-        level.total_qty -= u128::from(node.remaining);
-        level.order_count -= 1;
-
-        let total_qty = level.total_qty;
-        let order_count = level.order_count;
-        let emptied = level.head == INVALID_SLOT;
-        if emptied {
-            level_map.remove(&price);
-        }
-        (total_qty, order_count, emptied)
+        self.order_index.insert(order.order_id, slot);
+        Some(*level)
     }
 
     #[inline]
-    fn refresh_bbo(&mut self, side: Side) {
+    fn best(&self, side: Side) -> Option<Price> {
+        let levels = &self.levels[side as usize];
         match side {
-            Side::Bid => {
-                self.best_bid = self.bids.last_key_value().map(|(&p, _)| p);
-            }
-            Side::Ask => {
-                self.best_ask = self.asks.first_key_value().map(|(&p, _)| p);
-            }
+            Side::Bid => levels.last_key_value(),
+            Side::Ask => levels.first_key_value(),
         }
+        .map(|(&price, _)| price)
     }
 
     #[inline]
-    fn emit_reject(
+    fn emit(
+        &mut self,
+        out: &mut Vec<MatchEvent>,
+        event: impl FnOnce(SeqId, ContractId) -> MatchEvent,
+    ) {
+        out.push(event(self.next_seq, self.contract_id));
+        self.next_seq += 1;
+    }
+
+    fn emit_cancel(
         &mut self,
         order_id: OrderId,
         user_id: UserId,
-        reason: RejectReason,
+        canceled_qty: Qty,
+        reason: CancelReason,
         out: &mut Vec<MatchEvent>,
     ) {
-        let seq = self.alloc_seq();
-        out.push(MatchEvent::OrderRejected {
+        self.emit(out, |seq, contract_id| MatchEvent::OrderCanceled {
             seq,
-            contract_id: self.contract_id,
+            contract_id,
             order_id,
             user_id,
+            canceled_qty,
             reason,
         });
     }
 
-    pub fn depth(&self, max_levels: usize) -> Depth {
-        let bids = self
-            .bids
-            .iter()
-            .rev()
-            .take(max_levels)
-            .map(|(&p, l)| (p, l.total_qty))
-            .collect();
-        let asks = self
-            .asks
-            .iter()
-            .take(max_levels)
-            .map(|(&p, l)| (p, l.total_qty))
-            .collect();
-        (bids, asks)
-    }
-}
-
-#[inline]
-fn compute_market_guard(
-    side: Side,
-    reference: Price,
-    slippage_bps: u32,
-    price_limit: Option<Price>,
-    tick: Price,
-) -> Price {
-    let reference = reference as u128;
-    let bps = u128::from(slippage_bps);
-    let tick = tick as u128;
-    let denominator = 10_000 * tick;
-    match side {
-        Side::Bid => {
-            let ticks = (reference * (10_000 + bps) / denominator).min(Price::MAX as u128 / tick);
-            ((ticks * tick) as Price).min(price_limit.unwrap_or(Price::MAX))
-        }
-        Side::Ask => {
-            let ticks = (reference * (10_000 - bps)).div_ceil(denominator);
-            ((ticks * tick) as Price).max(price_limit.unwrap_or(1))
-        }
+    fn emit_level(
+        &mut self,
+        side: Side,
+        price: Price,
+        level: PriceLevel,
+        out: &mut Vec<MatchEvent>,
+    ) {
+        self.emit(out, |seq, contract_id| MatchEvent::BookLevelDelta {
+            seq,
+            contract_id,
+            side,
+            price,
+            total_qty: level.total_qty,
+            order_count: level.order_count,
+        });
     }
 }

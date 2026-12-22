@@ -1,19 +1,22 @@
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-
 use openraft::async_runtime::WatchReceiver;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::sleep;
 
 use super::{MatchStateMachine, NodeRole};
-use crate::config::{LogId, MatchRaft};
+use crate::config::{LogId, MatchRaft, Snapshot, learners};
+use crate::invalid;
 use crate::storage::S3Snapshots;
-use crate::storage::snapshot::{Publication, StoredSnapshot};
+use crate::storage::snapshot::{Publication, index_of};
 
 const POLL: Duration = Duration::from_millis(100);
+const RETRY: Duration = Duration::from_secs(1);
+
+type Feed = watch::Receiver<Option<Publication>>;
 
 impl MatchStateMachine {
     pub(super) async fn recover_from_s3(
@@ -21,18 +24,14 @@ impl MatchStateMachine {
         remote: &S3Snapshots,
         purged: LogId,
         committed: u64,
-    ) -> anyhow::Result<Arc<StoredSnapshot>> {
-        let (_, p) = remote
-            .latest(
-                self.group_id,
-                purged.index..=committed,
-                None,
-                None,
-                self.snapshot_dir(),
-            )
-            .await?
-            .context("S3 snapshot does not cover the locally committed WAL prefix")?;
-        let snapshot = p.snapshot;
+    ) -> anyhow::Result<Snapshot> {
+        let range = purged.index..=committed;
+        let found = remote
+            .latest(self.group_id(), range, None, None, self.snapshot_dir())
+            .await?;
+        let (_, publication) =
+            found.context("S3 snapshot does not cover the locally committed WAL prefix")?;
+        let snapshot = publication.snapshot;
         let id = snapshot
             .meta
             .last_log_id
@@ -40,50 +39,35 @@ impl MatchStateMachine {
         let matches = if id.index == purged.index {
             id == purged
         } else {
-            self.recovery_log
-                .as_ref()
-                .context("missing recovery log")?
-                .contains(id)
-                .await?
+            let log = self.recovery_log.as_ref().context("missing recovery log")?;
+            log.contains(id).await?
         };
         ensure!(matches, "S3 snapshot conflicts with local WAL");
-        let sm = self.clone();
-        let source = snapshot.clone();
-        let watermark = tokio::task::spawn_blocking(move || {
-            sm.decode_snapshot(&source.meta, &source.data)
-                .map(|s| s.confirmed_watermark)
-        })
-        .await??;
+        let (sm, source) = (self.clone(), snapshot.clone());
+        let decoded = spawn_blocking(move || sm.decode_snapshot(&source)).await??;
         ensure!(
-            watermark == p.confirmed_watermark,
+            decoded.confirmed_watermark == publication.confirmed_watermark,
             "wrong S3 snapshot watermark"
         );
         Ok(snapshot)
     }
 
-    pub(super) fn announce(&self, snapshot: Arc<StoredSnapshot>, confirmed_watermark: u64) {
-        if !snapshot
-            .meta
-            .last_membership
-            .membership()
-            .non_write_voter_ids()
-            .any(|id| id == self.node_id)
-        {
+    pub(super) fn announce(&self, snapshot: Snapshot, confirmed_watermark: u64) {
+        let source = self.observer.node_id;
+        if !learners(&snapshot.meta.last_membership).any(|id| id == source) {
             return;
         }
         self.publications.send_if_modified(|latest| {
-            if latest
-                .as_ref()
-                .is_some_and(|p| p.snapshot.index() >= snapshot.index())
-            {
-                return false;
+            let newer =
+                (latest.as_ref()).is_none_or(|p| index_of(&p.snapshot) < index_of(&snapshot));
+            if newer {
+                *latest = Some(Publication {
+                    source,
+                    confirmed_watermark,
+                    snapshot,
+                });
             }
-            *latest = Some(Publication {
-                source: self.node_id,
-                confirmed_watermark,
-                snapshot,
-            });
-            true
+            newer
         });
     }
 
@@ -93,149 +77,126 @@ impl MatchStateMachine {
         s3: Option<S3Snapshots>,
     ) -> Option<JoinHandle<()>> {
         let sm = self.clone();
-        let mut feed = sm.publications.subscribe();
+        let feed = sm.publications.subscribe();
         if sm.role == NodeRole::SnapshotLearner {
-            let remote = s3?;
-            feed.mark_changed();
-            let group_id = sm.group_id;
-            let dir = sm.snapshot_dir();
-            return Some(tokio::spawn(async move {
-                while feed.changed().await.is_ok() {
-                    loop {
-                        let latest = feed.borrow_and_update().clone();
-                        let Some(p) = latest else { break };
-                        match remote.publish(group_id, &p, dir.clone()).await {
-                            Ok(()) => break,
-                            Err(e) => {
-                                tracing::warn!(group_id, %e, "snapshot publication failed")
-                            }
-                        }
-                        sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }));
+            return Some(tokio::spawn(sm.upload_snapshots(feed, s3?)));
         }
-        Some(tokio::spawn(async move {
-            let metrics = raft.metrics();
-            let mut rejected: Option<String> = None;
+        Some(tokio::spawn(sm.adopt_snapshots(raft, feed, s3)))
+    }
+
+    async fn upload_snapshots(self, mut feed: Feed, remote: S3Snapshots) {
+        let group_id = self.group_id();
+        feed.mark_changed();
+        while feed.changed().await.is_ok() {
             loop {
-                let current = sm
-                    .inner
-                    .lock()
-                    .current_snapshot
-                    .as_ref()
-                    .map_or(0, |s| s.index());
-                let observed = metrics.borrow_watched().snapshot.map_or(0, |id| id.index);
-                if current > observed {
-                    if raft.trigger().snapshot().await.is_err() {
-                        break;
-                    }
-                    sleep(POLL).await;
+                let Some(latest) = feed.borrow_and_update().clone() else {
+                    break;
+                };
+                let dir = self.snapshot_dir();
+                let Err(e) = remote.publish(group_id, &latest, dir).await else {
+                    break;
+                };
+                tracing::warn!(group_id, %e, "snapshot publication failed");
+                sleep(RETRY).await;
+            }
+        }
+    }
+
+    async fn adopt_snapshots(self, raft: MatchRaft, mut feed: Feed, s3: Option<S3Snapshots>) {
+        let group_id = self.group_id();
+        let metrics = raft.metrics();
+        let mut rejected: Option<String> = None;
+        loop {
+            let current = self.snapshot_progress().1.map_or(0, |id| id.index);
+            let observed = metrics.borrow_watched().snapshot.map_or(0, |id| id.index);
+            if current > observed {
+                if raft.trigger().snapshot().await.is_err() {
+                    break;
+                }
+                sleep(POLL).await;
+                continue;
+            }
+            let candidate = if let Some(remote) = &s3 {
+                sleep(remote.poll_interval).await;
+                self.download(remote, current, rejected.as_deref()).await
+            } else {
+                let latest = feed.borrow_and_update().clone();
+                let latest = latest.filter(|p| index_of(&p.snapshot) > current);
+                if latest.is_none() && feed.changed().await.is_err() {
+                    break;
+                }
+                Ok(latest.map(|p| (None, p)))
+            };
+            let (key, publication) = match candidate {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(group_id, %e, "cannot read learner snapshot");
+                    sleep(RETRY).await;
                     continue;
                 }
-
-                let candidate = if let Some(remote) = &s3 {
-                    sleep(remote.poll_interval).await;
-                    let (applied, learners) = {
-                        let inner = sm.inner.lock();
-                        let applied = inner.last_applied_log.map_or(0, |id| id.index);
-                        let learners: Vec<_> = inner
-                            .last_membership
-                            .membership()
-                            .non_write_voter_ids()
-                            .collect();
-                        (applied, learners)
-                    };
-                    if applied <= current || learners.is_empty() {
-                        continue;
+            };
+            match self.adopt(&publication).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    rejected = key;
+                    sleep(POLL).await;
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::InvalidData {
+                        rejected = key;
                     }
-                    match remote
-                        .latest(
-                            sm.group_id,
-                            current + 1..=applied,
-                            Some(&learners),
-                            rejected.as_deref(),
-                            sm.snapshot_dir(),
-                        )
-                        .await
-                    {
-                        Ok(v) => v.map(|(key, p)| (Some(key), p)),
-                        Err(e) => {
-                            tracing::warn!(group_id = sm.group_id, %e, "cannot read learner snapshot");
-                            sleep(Duration::from_secs(1)).await;
-                            continue;
-                        }
-                    }
-                } else {
-                    let latest = feed.borrow_and_update().clone();
-                    if latest
-                        .as_ref()
-                        .is_none_or(|p| p.snapshot.index() <= current)
-                    {
-                        if feed.changed().await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    latest.map(|p| (None, p))
-                };
-                if let Some((key, p)) = candidate {
-                    match sm.adopt(&p).await {
-                        Ok(true) => (),
-                        Ok(false) => {
-                            rejected = key;
-                            sleep(POLL).await;
-                        }
-                        Err(e) => {
-                            if e.kind() == io::ErrorKind::InvalidData {
-                                rejected = key;
-                            }
-                            tracing::warn!(group_id = sm.group_id, %e, "snapshot admission failed");
-                            sleep(Duration::from_secs(1)).await;
-                        }
-                    }
+                    tracing::warn!(group_id, %e, "snapshot admission failed");
+                    sleep(RETRY).await;
                 }
             }
-        }))
+        }
+    }
+
+    async fn download(
+        &self,
+        remote: &S3Snapshots,
+        current: u64,
+        rejected: Option<&str>,
+    ) -> anyhow::Result<Option<(Option<String>, Publication)>> {
+        let (applied, sources) = {
+            let inner = self.inner.lock();
+            let applied = inner.last_applied_log.map_or(0, |id| id.index);
+            let sources: Vec<_> = learners(&inner.last_membership).collect();
+            (applied, sources)
+        };
+        if applied <= current || sources.is_empty() {
+            return Ok(None);
+        }
+        let (range, dir) = (current + 1..=applied, self.snapshot_dir());
+        let found = remote
+            .latest(self.group_id(), range, Some(&sources), rejected, dir)
+            .await?;
+        Ok(found.map(|(key, publication)| (Some(key), publication)))
     }
 
     async fn adopt(&self, p: &Publication) -> io::Result<bool> {
         let _publish = self.snapshot_lock.lock().await;
-        let candidate = &p.snapshot;
-        let Some(id) = candidate.meta.last_log_id else {
+        let (Some(id), Some(log)) = (p.snapshot.meta.last_log_id, &self.recovery_log) else {
             return Ok(false);
         };
         {
             let inner = self.inner.lock();
-            if inner
-                .current_snapshot
-                .as_ref()
-                .is_some_and(|s| s.index() >= id.index)
-                || inner
-                    .last_applied_log
-                    .is_none_or(|last| last.index < id.index)
-                || inner.last_membership != candidate.meta.last_membership
+            let current = inner.current_snapshot.as_ref();
+            if current.is_some_and(|s| index_of(s) >= id.index)
+                || (inner.last_applied_log).is_none_or(|last| last.index < id.index)
+                || inner.last_membership != p.snapshot.meta.last_membership
                 || p.confirmed_watermark > inner.confirmed_watermark
-                || !inner
-                    .last_membership
-                    .membership()
-                    .non_write_voter_ids()
-                    .any(|n| n == p.source)
+                || !learners(&inner.last_membership).any(|n| n == p.source)
             {
                 return Ok(false);
             }
         }
-        self.check_header(&candidate.data)?;
-        let Some(log) = &self.recovery_log else {
-            return Ok(false);
-        };
+        self.check_header(p.snapshot.snapshot.get_ref())?;
         if !log.contains(id).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot log identity mismatch",
-            ));
+            return Err(invalid("snapshot log identity mismatch"));
         }
-        let stored = self.persist_snapshot(candidate.clone()).await?;
+        let stored = self.persist_snapshot(p.snapshot.clone()).await?;
         self.inner.lock().current_snapshot = Some(stored);
         Ok(true)
     }

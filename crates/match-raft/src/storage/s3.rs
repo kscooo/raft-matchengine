@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::GroupId;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -13,8 +12,11 @@ use object_store::{Error, ObjectStore, PutMode, PutPayload, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::snapshot::{CHUNK, Publication, SnapshotSpool, StoredSnapshot};
-use crate::config::{LogId, NodeId, SnapshotMeta};
+use super::snapshot::{CHUNK, Publication, SnapshotSpool, from_parts};
+use crate::config::{GroupId, LogId, NodeId, SnapshotMeta, learners};
+
+const MANIFEST_VERSION: u32 = 3;
+const MAX_MANIFEST: u64 = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct S3Snapshots {
@@ -47,11 +49,9 @@ impl S3Snapshots {
             !prefix.as_ref().is_empty(),
             "a dedicated S3 cluster prefix is required"
         );
-        let client = builder
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .build()?;
+        let builder = builder.with_conditional_put(S3ConditionalPut::ETagMatch);
         Ok(Self {
-            client: Arc::new(client),
+            client: Arc::new(builder.build()?),
             prefix,
             poll_interval: Duration::from_secs(5),
         })
@@ -62,43 +62,43 @@ impl S3Snapshots {
         self
     }
 
-    fn group_path(&self, group_id: GroupId) -> Path {
-        self.prefix.child(format!("market-{group_id}"))
+    fn path(&self, group_id: GroupId, file: &str) -> Path {
+        self.prefix.child(format!("market-{group_id}")).child(file)
     }
 
     fn object_path(&self, group_id: GroupId, index: u64, hash: &str) -> Path {
-        self.group_path(group_id)
-            .child(format!("{index}-{hash}.bin"))
+        self.path(group_id, &format!("{index}-{hash}.bin"))
     }
 
     async fn manifest(&self, group_id: GroupId) -> Result<Option<(Manifest, UpdateVersion)>> {
-        let path = self.group_path(group_id).child("latest.json");
+        let path = self.path(group_id, "latest.json");
         let result = match self.client.get(&path).await {
             Ok(result) => result,
             Err(Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        ensure!(result.meta.size <= 16384, "oversized snapshot manifest");
+        ensure!(
+            result.meta.size <= MAX_MANIFEST,
+            "oversized snapshot manifest"
+        );
         let version = UpdateVersion {
             e_tag: result.meta.e_tag.clone(),
             version: result.meta.version.clone(),
         };
         let m: Manifest = serde_json::from_slice(&result.bytes().await?)?;
         ensure!(
-            m.version == 3 && m.group_id == group_id && m.learner_verified,
+            m.version == MANIFEST_VERSION && m.group_id == group_id && m.learner_verified,
             "unexpected snapshot group, version or verification status"
         );
         ensure!(
             m.confirmed_watermark <= m.last_log_id.index,
             "invalid snapshot watermark"
         );
+        let key = self.object_path(group_id, m.last_log_id.index, &m.sha256);
         ensure!(
             m.sha256.len() == 64
                 && m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                && m.key
-                    == self
-                        .object_path(group_id, m.last_log_id.index, &m.sha256)
-                        .as_ref(),
+                && m.key == key.as_ref(),
             "invalid snapshot key"
         );
         Ok(Some((m, version)))
@@ -110,22 +110,19 @@ impl S3Snapshots {
         p: &Publication,
         dir: Option<PathBuf>,
     ) -> Result<()> {
-        let id = p
-            .snapshot
-            .meta
-            .last_log_id
-            .context("missing snapshot log id")?;
+        let meta = &p.snapshot.meta;
+        let id = meta.last_log_id.context("missing snapshot log id")?;
         ensure!(p.confirmed_watermark <= id.index, "snapshot ahead of log");
         let mode = match self.manifest(group_id).await? {
             None => PutMode::Create,
+            Some((old, _)) if old.last_log_id.index >= id.index => {
+                ensure!(
+                    old.last_log_id.index != id.index || old.last_log_id == id,
+                    "conflicting snapshot log id"
+                );
+                return Ok(());
+            }
             Some((old, version)) => {
-                if old.last_log_id.index >= id.index {
-                    ensure!(
-                        old.last_log_id.index != id.index || old.last_log_id == id,
-                        "conflicting snapshot log id"
-                    );
-                    return Ok(());
-                }
                 ensure!(
                     old.confirmed_watermark <= p.confirmed_watermark,
                     "snapshot watermark regressed"
@@ -134,29 +131,21 @@ impl S3Snapshots {
                 PutMode::Update(version)
             }
         };
-        let header = Bytes::from(bincode::serialize(&(
-            group_id,
-            p.source,
-            p.confirmed_watermark,
-            &p.snapshot.meta,
-        ))?);
-        let data = p.snapshot.data.clone();
+        let header = (group_id, p.source, p.confirmed_watermark, meta);
+        let header = Bytes::from(bincode::serialize(&header)?);
+        let data = p.snapshot.snapshot.get_ref().clone();
         let size = (header.len() + data.len()) as u64;
         let (sha256, payload) = tokio::task::spawn_blocking(move || {
-            let digest = Sha256::new()
-                .chain_update(&header)
-                .chain_update(&data)
-                .finalize();
-            let chunks = (0..data.len())
-                .step_by(CHUNK)
-                .map(|i| data.slice(i..(i + CHUNK).min(data.len())));
+            let digest = Sha256::new().chain_update(&header).chain_update(&data);
+            let chunks = (0..data.len()).step_by(CHUNK);
+            let chunks = chunks.map(|i| data.slice(i..(i + CHUNK).min(data.len())));
             let payload = PutPayload::from_iter(std::iter::once(header).chain(chunks));
-            (format!("{digest:x}"), payload)
+            (format!("{:x}", digest.finalize()), payload)
         })
         .await?;
         let path = self.object_path(group_id, id.index, &sha256);
         let manifest = Manifest {
-            version: 3,
+            version: MANIFEST_VERSION,
             learner_verified: true,
             group_id,
             source: p.source,
@@ -166,21 +155,17 @@ impl S3Snapshots {
             size,
             sha256,
         };
-        match self
-            .client
-            .put_opts(&path, payload, PutMode::Create.into())
-            .await
-        {
+        let create = PutMode::Create.into();
+        match self.client.put_opts(&path, payload, create).await {
             Ok(_) => {}
             Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => {
                 self.download(&manifest, dir).await?;
             }
             Err(err) => return Err(err.into()),
         }
-        let latest = self.group_path(group_id).child("latest.json");
-        self.client
-            .put_opts(&latest, serde_json::to_vec(&manifest)?.into(), mode.into())
-            .await?;
+        let latest = self.path(group_id, "latest.json");
+        let body = serde_json::to_vec(&manifest)?.into();
+        self.client.put_opts(&latest, body, mode.into()).await?;
         Ok(())
     }
 
@@ -188,7 +173,7 @@ impl S3Snapshots {
         &self,
         group_id: GroupId,
         range: RangeInclusive<u64>,
-        learners: Option<&[NodeId]>,
+        sources: Option<&[NodeId]>,
         rejected: Option<&str>,
         dir: Option<PathBuf>,
     ) -> Result<Option<(String, Publication)>> {
@@ -196,7 +181,7 @@ impl S3Snapshots {
             return Ok(None);
         };
         if !range.contains(&manifest.last_log_id.index)
-            || learners.is_some_and(|ids| !ids.contains(&manifest.source))
+            || sources.is_some_and(|ids| !ids.contains(&manifest.source))
             || rejected == Some(manifest.key.as_str())
         {
             return Ok(None);
@@ -213,9 +198,8 @@ impl S3Snapshots {
         let mut digest = Sha256::new();
         let mut left = manifest.size;
         while let Some(chunk) = stream.try_next().await? {
-            left = left
-                .checked_sub(chunk.len() as u64)
-                .context("oversized S3 snapshot")?;
+            let rest = left.checked_sub(chunk.len() as u64);
+            left = rest.context("oversized S3 snapshot")?;
             digest.update(&chunk);
             spool.append(&chunk).await?;
         }
@@ -225,25 +209,20 @@ impl S3Snapshots {
         );
         let bytes = spool.finish().await?;
         let mut data = bytes.as_ref();
-        let (group_id, source, watermark, meta): (GroupId, NodeId, u64, SnapshotMeta) =
+        let (group_id, source, confirmed_watermark, meta): (GroupId, NodeId, u64, SnapshotMeta) =
             bincode::deserialize_from(&mut data)?;
         ensure!(
             group_id == manifest.group_id
                 && source == manifest.source
                 && meta.last_log_id == Some(manifest.last_log_id)
-                && watermark == manifest.confirmed_watermark
-                && meta
-                    .last_membership
-                    .membership()
-                    .non_write_voter_ids()
-                    .any(|n| n == source),
+                && confirmed_watermark == manifest.confirmed_watermark
+                && learners(&meta.last_membership).any(|n| n == source),
             "snapshot metadata and publication disagree"
         );
-        let data = bytes.slice(bytes.len() - data.len()..);
         Ok(Publication {
             source,
-            confirmed_watermark: watermark,
-            snapshot: Arc::new(StoredSnapshot { meta, data }),
+            confirmed_watermark,
+            snapshot: from_parts(meta, bytes.slice_ref(data)),
         })
     }
 }

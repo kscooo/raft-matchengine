@@ -1,27 +1,25 @@
-mod paced;
+mod demo;
+mod load;
 mod workload;
 
-use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-use match_core::{ContractId, MatchCommand, RaftResponse, RejectReason, Side, TimeInForce};
+use anyhow::{Result, ensure};
+use clap::{Args, Parser, ValueEnum};
+use match_core::ContractId;
+use match_raft::network::GroupRouter;
 use match_raft::{
-    BatcherConfig, BatcherError, GroupOptions, GrpcRouter, InMemoryRouter, MarketDataSink,
-    MemoryDownstream, MultiRaftNode, NodeId, NodeRole, NoopDownstream, RelayConfig, S3Snapshots,
-    StorageMode, spawn_grpc_server, wait_for_leader,
+    BatcherConfig, GroupOptions, GrpcRouter, InMemoryRouter, MultiRaftNode, NodeId, NodeRole,
+    NoopDownstream, RelayConfig, StorageMode, spawn_grpc_server, wait_for_leader,
 };
 use match_telemetry::{
-    BenchSummary, LatencyHist, ResourceSnapshot, Telemetry, WalFlushSummary, WriteTrace,
-    compare_summaries,
+    BenchSummary, ResourceSnapshot, Telemetry, WalFlushSummary, WriteTrace, compare_summaries,
 };
 use openraft::BasicNode;
-use workload::ContractWorkload;
+use tracing_subscriber::EnvFilter;
 
 cfg_if::cfg_if! {
     if #[cfg(all(not(target_os = "macos"), feature = "alloc-jemalloc"))] {
@@ -39,30 +37,24 @@ cfg_if::cfg_if! {
     }
 }
 
-#[derive(Parser)]
-#[command(
-    name = "match-bench",
-    about = "Rust + OpenRaft Matching Engine Demo & Benchmark"
-)]
-struct Cli {
-    #[command(subcommand)]
-    cmd: Command,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum StorageArg {
     Mem,
     Wal,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum TransportArg {
     Mem,
     Grpc,
 }
 
-#[derive(Subcommand)]
-enum Command {
+#[derive(Parser)]
+#[command(
+    name = "match-bench",
+    about = "Rust + OpenRaft Matching Engine Demo & Benchmark"
+)]
+enum Cli {
     #[command(
         about = "Run a 5-node cluster (3 Voters + 1 SnapshotLearner + 1 MarketDataLearner) demo."
     )]
@@ -71,50 +63,7 @@ enum Command {
         s3_bucket: Option<String>,
     },
     #[command(about = "Run a Multi-Raft throughput & waterfall latency benchmark.")]
-    Bench {
-        #[arg(long, default_value = "baseline")]
-        tag: String,
-        #[arg(long, value_enum, default_value = "mem")]
-        storage: StorageArg,
-        #[arg(long, value_enum, default_value = "mem")]
-        transport: TransportArg,
-        #[arg(long, alias = "markets", default_value_t = 1)]
-        contracts: usize,
-        #[arg(long, default_value_t = 1)]
-        contracts_per_group: usize,
-        #[arg(
-            long,
-            default_value_t = 0,
-            help = "Give the first N contracts one group each"
-        )]
-        dedicated_contracts: usize,
-        #[arg(
-            long,
-            value_delimiter = ',',
-            help = "Target command rates per contract, in contract ID order"
-        )]
-        rates: Vec<u32>,
-        #[arg(long, default_value_t = 5)]
-        duration_secs: u64,
-        #[arg(long, default_value_t = 64)]
-        concurrency: usize,
-        #[arg(long, default_value_t = 128)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 0)]
-        batch_wait_us: u64,
-        #[arg(long, default_value_t = 0)]
-        wal_flush_wait_us: u64,
-        #[arg(long, default_value_t = 500)]
-        depth: usize,
-        #[arg(long, default_value_t = 5)]
-        cross_pct: u32,
-        #[arg(long, default_value_t = false)]
-        trace: bool,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        trace_out: Option<PathBuf>,
-    },
+    Bench(BenchArgs),
     #[command(about = "Compare two saved JSON benchmark summaries side-by-side.")]
     Compare {
         baseline: PathBuf,
@@ -122,659 +71,254 @@ enum Command {
     },
 }
 
+#[derive(Args, Clone)]
+struct BenchArgs {
+    #[arg(long, default_value = "baseline")]
+    tag: String,
+    #[arg(long, value_enum, default_value = "mem")]
+    storage: StorageArg,
+    #[arg(long, value_enum, default_value = "mem")]
+    transport: TransportArg,
+    #[arg(long, alias = "markets", default_value_t = 1)]
+    contracts: usize,
+    #[arg(long, default_value_t = 1)]
+    contracts_per_group: usize,
+    #[arg(long, default_value_t = 0)]
+    #[arg(help = "Give the first N contracts one group each")]
+    dedicated_contracts: usize,
+    #[arg(long, value_delimiter = ',')]
+    #[arg(help = "Target command rates per contract, in contract ID order")]
+    rates: Vec<u32>,
+    #[arg(long, default_value_t = 5)]
+    duration_secs: u64,
+    #[arg(long, default_value_t = 64)]
+    concurrency: usize,
+    #[arg(long, default_value_t = 128)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 0)]
+    batch_wait_us: u64,
+    #[arg(long, default_value_t = 0)]
+    wal_flush_wait_us: u64,
+    #[arg(long, default_value_t = 500)]
+    depth: usize,
+    #[arg(long, default_value_t = 5)]
+    cross_pct: u32,
+    #[arg(long)]
+    trace: bool,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
-
-    let cli = Cli::parse();
-    match cli.cmd {
-        Command::Demo { s3_bucket } => run_demo(s3_bucket).await,
-        Command::Bench {
-            tag,
-            storage,
-            transport,
-            contracts,
-            contracts_per_group,
-            dedicated_contracts,
-            rates,
-            duration_secs,
-            concurrency,
-            batch_size,
-            batch_wait_us,
-            wal_flush_wait_us,
-            depth,
-            cross_pct,
-            trace,
-            out,
-            trace_out,
-        } => {
-            run_bench(
-                tag,
-                storage,
-                transport,
-                contracts,
-                contracts_per_group,
-                dedicated_contracts,
-                rates,
-                duration_secs,
-                concurrency,
-                batch_size,
-                batch_wait_us,
-                wal_flush_wait_us,
-                depth,
-                cross_pct,
-                trace,
-                out,
-                trace_out,
-            )
-            .await
-        }
-        Command::Compare {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+    match Cli::parse() {
+        Cli::Demo { s3_bucket } => demo::run(s3_bucket).await,
+        Cli::Bench(args) => run_bench(args).await,
+        Cli::Compare {
             baseline,
             candidate,
         } => {
-            let base = BenchSummary::load_json(&baseline)?;
-            let cand = BenchSummary::load_json(&candidate)?;
-            println!("{}", compare_summaries(&base, &cand));
+            let baseline = BenchSummary::load_json(baseline)?;
+            let candidate = BenchSummary::load_json(candidate)?;
+            println!("{}", compare_summaries(&baseline, &candidate));
             Ok(())
         }
     }
 }
 
-async fn run_demo(s3_bucket: Option<String>) -> Result<()> {
-    println!(
-        "Starting 5-node cluster (3 Voters + 1 SnapshotLearner + 1 MarketDataLearner), allocator={}",
-        ALLOCATOR
-    );
-    let telemetry = Telemetry::new();
-    let trace = WriteTrace::enabled(16_384);
-    let router = InMemoryRouter::new(telemetry.clone());
-    let downstream = MemoryDownstream::new();
-    let md_events = Arc::new(AtomicU64::new(0));
-    let md_events_cb = md_events.clone();
-    let md_sink: MarketDataSink = Arc::new(move |_idx, evs| {
-        md_events_cb.fetch_add(evs.len() as u64, Ordering::Relaxed);
-    });
-
-    let tmp = tempfile::tempdir()?;
-    let storage = StorageMode::Wal {
-        root_dir: tmp.path().to_path_buf(),
-        flush_batch_wait: Duration::from_micros(100),
-    };
-
-    let contract_id: ContractId = 1;
-    let s3 = if let Some(bucket) = s3_bucket {
-        let prefix = format!("demo/{:016x}", rand::random::<u64>());
-        println!("Snapshot prefix s3://{bucket}/{prefix}/");
-        Some(
-            S3Snapshots::from_env(&bucket, &prefix)?.with_poll_interval(Duration::from_millis(500)),
-        )
-    } else {
-        None
-    };
-    let specs = [
-        (1u64, NodeRole::Voter),
-        (2u64, NodeRole::Voter),
-        (3u64, NodeRole::Voter),
-        (4u64, NodeRole::SnapshotLearner),
-        (5u64, NodeRole::MarketDataLearner),
-    ];
-
-    let mut nodes = Vec::new();
-    for (nid, role) in specs {
-        let mut node = MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
-        let mut opts = GroupOptions::default_for(contract_id, role, storage.clone());
-        opts.s3_snapshots = s3.clone();
-        opts.relay_config.watermark_batch_interval = 1;
-        opts.relay_config.watermark_time_interval = Duration::from_millis(10);
-        let sink_opt = if role == NodeRole::Voter {
-            Some(downstream.clone() as Arc<dyn match_raft::DownstreamSink>)
-        } else {
-            None
-        };
-        let md_opt = if role == NodeRole::MarketDataLearner {
-            Some(md_sink.clone())
-        } else {
-            None
-        };
-        let g = node.add_contract_group(opts, sink_opt, md_opt).await?;
-        router.register(nid, contract_id, g.raft.clone());
-        nodes.push(node);
-    }
-
-    let voters: BTreeMap<NodeId, BasicNode> = (1..=3)
-        .map(|id| (id, BasicNode::new(format!("node-{id}"))))
-        .collect();
-    let learners: BTreeMap<NodeId, BasicNode> = (4..=5)
-        .map(|id| (id, BasicNode::new(format!("node-{id}"))))
-        .collect();
-    nodes[0]
-        .bootstrap_group(contract_id, voters, learners)
-        .await?;
-
-    let leader_id = wait_for_leader(
-        &nodes[0].group(contract_id).unwrap().raft,
-        Duration::from_secs(5),
-    )
-    .await?;
-    let leader_node = nodes.iter().find(|n| n.node_id == leader_id).unwrap();
-    let leader_group = leader_node.group(contract_id).unwrap();
-
-    let timestamp_ns = workload::unix_ns();
-    for (order_id, user_id, side, price, qty) in [
-        (1, 101, Side::Ask, 100_100, 10),
-        (2, 102, Side::Ask, 100_200, 20),
-        (3, 103, Side::Bid, 99_900, 15),
-    ] {
-        let request = MatchCommand::PlaceLimit {
-            order_id,
-            user_id,
-            side,
-            price,
-            qty,
-            tif: TimeInForce::Gtc,
-            timestamp_ns,
-        };
-        let response = leader_node.submit(contract_id, request).await?;
-        anyhow::ensure!(response.rejection.is_none(), "demo order rejected");
-    }
-    let market = MatchCommand::PlaceMarket {
-        order_id: 4,
-        user_id: 104,
-        side: Side::Bid,
-        qty: 12,
-        slippage_bps: 500,
-        price_limit: None,
-        timestamp_ns,
-    };
-    let response = leader_node.submit(contract_id, market).await?;
-    anyhow::ensure!(
-        response.rejection.is_none() && response.trades_executed == 2,
-        "expected two fills"
-    );
-    let retry = leader_node.submit(contract_id, market).await?;
-    anyhow::ensure!(
-        retry.rejection == Some(RejectReason::DuplicateOrderId) && retry.trades_executed == 0,
-        "duplicate market order was not rejected"
-    );
-    println!("Order 4 retry rejected as DuplicateOrderId with no additional fills");
-    let last = retry.applied_log_index;
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        for n in &nodes {
-            while n
-                .group(contract_id)
-                .unwrap()
-                .state_machine
-                .confirmed_watermark()
-                .await
-                < last
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for the replicated watermark"))?;
-
-    if s3.is_some() {
-        let producer = nodes
-            .iter()
-            .filter_map(|n| n.group(contract_id))
-            .find(|g| g.role == NodeRole::SnapshotLearner)
-            .unwrap();
-        let index = producer.state_machine.last_applied_index().await;
-        producer.raft.trigger().snapshot().await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            for n in &nodes {
-                let g = n.group(contract_id).unwrap();
-                while g
-                    .raft
-                    .get_snapshot()
-                    .await?
-                    .and_then(|s| s.meta.last_log_id)
-                    .is_none_or(|id| id.index != index)
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for S3 snapshot {index}"))??;
-        println!("All nodes cached S3 snapshot at log {index}");
-    }
-
-    let max_seq = downstream
-        .assert_contiguous_no_gaps()
-        .map_err(anyhow::Error::msg)?;
-    let expected_hash = leader_group.state_machine.state_hash().await;
-    for n in &nodes {
-        let g = n.group(contract_id).unwrap();
-        let h = g.state_machine.state_hash().await;
-        println!(
-            "Node {} ({:?}): book_idx={} watermark={} pending={} active_orders={} hash={:02x}{:02x}{:02x}{:02x}..",
-            n.node_id,
-            g.role,
-            g.state_machine.book_applied_index().await,
-            g.state_machine.confirmed_watermark().await,
-            g.state_machine.pending_len().await,
-            g.state_machine.active_orders().await,
-            h[0],
-            h[1],
-            h[2],
-            h[3]
-        );
-        assert_eq!(
-            h, expected_hash,
-            "state hash mismatch on node {}",
-            n.node_id
-        );
-    }
-
-    let (bids, asks) = leader_group
-        .state_machine
-        .depth_for(contract_id, 5)
-        .await
-        .unwrap();
-    anyhow::ensure!(
-        bids == [(99_900, 15)] && asks == [(100_200, 18)],
-        "unexpected depth after retry"
-    );
-    println!("Depth bids={bids:?} asks={asks:?}");
-    println!(
-        "Downstream contiguous seqs=1..={max_seq} | MarketDataLearner emitted {} public events",
-        md_events.load(Ordering::Relaxed)
-    );
-
-    for n in nodes {
-        n.shutdown().await;
-    }
-    Ok(())
+fn members(ids: impl Iterator<Item = NodeId>) -> BTreeMap<NodeId, BasicNode> {
+    ids.map(|id| (id, BasicNode::new(format!("node-{id}"))))
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_bench(
-    tag: String,
-    storage_arg: StorageArg,
-    transport_arg: TransportArg,
-    contracts: usize,
-    contracts_per_group: usize,
-    dedicated_contracts: usize,
-    rates: Vec<u32>,
-    duration_secs: u64,
-    concurrency: usize,
-    batch_size: usize,
-    batch_wait_us: u64,
-    wal_flush_wait_us: u64,
-    depth: usize,
-    cross_pct: u32,
-    enable_trace: bool,
-    out: Option<PathBuf>,
-    trace_out: Option<PathBuf>,
-) -> Result<()> {
-    let telemetry = Telemetry::new();
-    let trace = if enable_trace {
-        WriteTrace::enabled(200_000)
-    } else {
-        WriteTrace::disabled()
-    };
+struct Cluster<'a> {
+    args: &'a BenchArgs,
+    contracts: &'a [ContractId],
+    groups: &'a [&'a [ContractId]],
+    storage: StorageMode,
+    telemetry: Arc<Telemetry>,
+    trace: Arc<WriteTrace>,
+}
 
-    let tmp = tempfile::tempdir()?;
-    let (storage_mode, storage_label) = match storage_arg {
-        StorageArg::Mem => (StorageMode::Memory, "mem".to_string()),
-        StorageArg::Wal => (
-            StorageMode::Wal {
-                root_dir: tmp.path().to_path_buf(),
-                flush_batch_wait: Duration::from_micros(wal_flush_wait_us),
-            },
-            format!("wal(wait={}us)", wal_flush_wait_us),
-        ),
-    };
+impl Cluster<'_> {
+    async fn start<R: GroupRouter>(&self, router: &R) -> Result<Vec<MultiRaftNode<R>>> {
+        let batcher_config = BatcherConfig {
+            queue_capacity: (self.args.concurrency * 4).max(4096),
+            max_batch_size: self.args.batch_size,
+            max_batch_wait: Duration::from_micros(self.args.batch_wait_us),
+            ..Default::default()
+        };
+        let relay_config = RelayConfig {
+            watermark_batch_interval: 32,
+            watermark_time_interval: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let mut nodes = Vec::new();
+        for id in 1..=3 {
+            let (telemetry, trace) = (self.telemetry.clone(), self.trace.clone());
+            let mut node = MultiRaftNode::new(id, router.clone(), telemetry, trace);
+            for ids in self.groups {
+                let contracts = ids.iter().map(|&id| (id, Default::default())).collect();
+                let storage = self.storage.clone();
+                let opts = GroupOptions {
+                    batcher_config,
+                    relay_config,
+                    ..GroupOptions::for_contracts(ids[0], NodeRole::Voter, storage, contracts)
+                };
+                node.add_contract_group(opts, Some(Arc::new(NoopDownstream)), None)
+                    .await?;
+            }
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
 
-    anyhow::ensure!(
-        contracts > 0
-            && contracts <= u32::MAX as usize
-            && dedicated_contracts <= contracts
-            && contracts_per_group > 0
-            && concurrency >= contracts
-            && batch_size > 0
-            && duration_secs > 0,
+    async fn run<R: GroupRouter>(
+        &self,
+        nodes: Vec<MultiRaftNode<R>>,
+    ) -> Result<(load::LoadCounts, f64)> {
+        for ids in self.groups {
+            let bootstrap = nodes[0].bootstrap_group(ids[0], members(1..=3), BTreeMap::new());
+            bootstrap.await?;
+        }
+        let mut leaders = Vec::new();
+        for &contract in self.contracts {
+            let raft = &nodes[0].group_for(contract).expect("contract group").raft;
+            let leader = wait_for_leader(raft, Duration::from_secs(5)).await? as usize;
+            let group = nodes[leader - 1].group_for(contract);
+            let batcher = group.and_then(|g| g.batcher(contract));
+            leaders.push((contract, batcher.expect("contract batcher").clone()));
+        }
+        let (mut counts, elapsed) = if self.args.rates.is_empty() {
+            load::run_closed(leaders, self.args).await?
+        } else {
+            load::run_paced(leaders, self.args).await?
+        };
+        for g in nodes.iter().flat_map(|n| n.groups.values()) {
+            if let Some(summary) = g.wal_flush_summary().await {
+                let group = counts.wal_by_group.entry(g.group_id).or_default();
+                group.merge(&summary);
+            }
+        }
+        for node in nodes {
+            node.shutdown().await;
+        }
+        Ok((counts, elapsed))
+    }
+}
+
+async fn run_bench(args: BenchArgs) -> Result<()> {
+    ensure!(
+        args.contracts > 0
+            && args.contracts <= u32::MAX as usize
+            && args.dedicated_contracts <= args.contracts
+            && args.contracts_per_group > 0
+            && args.concurrency >= args.contracts
+            && args.batch_size > 0
+            && args.duration_secs > 0,
         "invalid benchmark dimensions, need at least one worker per contract"
     );
-    let contract_ids: Vec<ContractId> = (1..=(contracts as u32)).collect();
-    anyhow::ensure!(
-        rates.is_empty() || (rates.len() == contracts && rates.iter().all(|&r| r > 0)),
+    ensure!(
+        args.rates.is_empty()
+            || args.rates.len() == args.contracts && args.rates.iter().all(|&r| r > 0),
         "provide one positive rate per contract"
     );
-    let (dedicated, pooled) = contract_ids.split_at(dedicated_contracts);
-    let parts: Vec<_> = dedicated
-        .chunks(1)
-        .chain(pooled.chunks(contracts_per_group))
+    let contracts: Vec<ContractId> = (1..=args.contracts as u32).collect();
+    let (dedicated, pooled) = contracts.split_at(args.dedicated_contracts);
+    let groups = dedicated.chunks(1);
+    let groups: Vec<_> = groups
+        .chain(pooled.chunks(args.contracts_per_group))
         .collect();
-    let batcher_cfg = BatcherConfig {
-        queue_capacity: (concurrency * 4).max(4096),
-        max_batch_size: batch_size,
-        max_batch_wait: Duration::from_micros(batch_wait_us),
-        ..Default::default()
+    let tmp = tempfile::tempdir()?;
+    let (storage, storage_label) = match args.storage {
+        StorageArg::Mem => (StorageMode::Memory, "mem".to_owned()),
+        StorageArg::Wal => {
+            let wait = args.wal_flush_wait_us;
+            let storage = StorageMode::Wal {
+                root_dir: tmp.path().to_path_buf(),
+                flush_batch_wait: Duration::from_micros(wait),
+            };
+            (storage, format!("wal(wait={wait}us)"))
+        }
     };
-    let relay_cfg = RelayConfig {
-        watermark_batch_interval: 32,
-        watermark_time_interval: Duration::from_millis(20),
-        ..Default::default()
+    let telemetry = Telemetry::new();
+    let trace = WriteTrace::enabled(if args.trace { 200_000 } else { 0 });
+    let cluster = Cluster {
+        args: &args,
+        contracts: &contracts,
+        groups: &groups,
+        storage,
+        telemetry: telemetry.clone(),
+        trace: trace.clone(),
     };
 
-    let res_before = ResourceSnapshot::capture();
-
-    let (summary_wal, counts, elapsed_secs) = match transport_arg {
+    let before = ResourceSnapshot::capture();
+    let (transport, (counts, elapsed)) = match args.transport {
         TransportArg::Mem => {
-            let router = InMemoryRouter::new(telemetry.clone());
-            let mut nodes = Vec::new();
-            for nid in 1..=3u64 {
-                let mut node =
-                    MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
-                for ids in &parts {
-                    let group_id = ids[0];
-                    let mut opts = GroupOptions::for_contracts(
-                        group_id,
-                        NodeRole::Voter,
-                        storage_mode.clone(),
-                        ids.iter().map(|&id| (id, Default::default())).collect(),
-                    );
-                    opts.batcher_config = batcher_cfg;
-                    opts.relay_config = relay_cfg;
-                    let g = node
-                        .add_contract_group(opts, Some(Arc::new(NoopDownstream)), None)
-                        .await?;
-                    router.register(nid, group_id, g.raft.clone());
-                }
-                nodes.push(node);
+            let router = InMemoryRouter::default();
+            let nodes = cluster.start(&router).await?;
+            for g in nodes.iter().flat_map(|n| n.groups.values()) {
+                router.register(g.node_id, g.group_id, g.raft.clone());
             }
-            let voters: BTreeMap<NodeId, BasicNode> = (1..=3)
-                .map(|id| (id, BasicNode::new(format!("node-{id}"))))
-                .collect();
-            for ids in &parts {
-                nodes[0]
-                    .bootstrap_group(ids[0], voters.clone(), BTreeMap::new())
-                    .await?;
-            }
-
-            let (total, secs, wal_sum) = drive_load(
-                &nodes,
-                &contract_ids,
-                &rates,
-                duration_secs,
-                concurrency,
-                depth,
-                cross_pct,
-            )
-            .await?;
-            for n in nodes {
-                n.shutdown().await;
-            }
-            (wal_sum, total, secs)
+            ("mem", cluster.run(nodes).await?)
         }
         TransportArg::Grpc => {
-            let mut peers: HashMap<NodeId, SocketAddr> = HashMap::new();
-            let router = GrpcRouter::new(HashMap::new(), telemetry.clone());
-            let mut nodes = Vec::new();
-            let mut servers = Vec::new();
-
-            for nid in 1..=3u64 {
-                let mut node =
-                    MultiRaftNode::new(nid, router.clone(), telemetry.clone(), trace.clone());
-                let (addr, srv) =
-                    spawn_grpc_server("127.0.0.1:0".parse()?, node.dispatch_table.clone()).await?;
-                peers.insert(nid, addr);
-                router.add_peer(nid, addr);
-                servers.push(srv);
-                for ids in &parts {
-                    let group_id = ids[0];
-                    let mut opts = GroupOptions::for_contracts(
-                        group_id,
-                        NodeRole::Voter,
-                        storage_mode.clone(),
-                        ids.iter().map(|&id| (id, Default::default())).collect(),
-                    );
-                    opts.batcher_config = batcher_cfg;
-                    opts.relay_config = relay_cfg;
-                    node.add_contract_group(opts, Some(Arc::new(NoopDownstream)), None)
-                        .await?;
-                }
-                nodes.push(node);
+            let router = GrpcRouter::default();
+            let nodes = cluster.start(&router).await?;
+            for node in &nodes {
+                let table = node.dispatch_table.clone();
+                let (addr, _) = spawn_grpc_server("127.0.0.1:0".parse()?, table).await?;
+                router.add_peer(node.node_id, addr);
             }
-
-            let voters: BTreeMap<NodeId, BasicNode> = peers
-                .iter()
-                .map(|(&id, addr)| (id, BasicNode::new(addr.to_string())))
-                .collect();
-            for ids in &parts {
-                nodes[0]
-                    .bootstrap_group(ids[0], voters.clone(), BTreeMap::new())
-                    .await?;
-            }
-
-            let (total, secs, wal_sum) = drive_load(
-                &nodes,
-                &contract_ids,
-                &rates,
-                duration_secs,
-                concurrency,
-                depth,
-                cross_pct,
-            )
-            .await?;
-            for n in nodes {
-                n.shutdown().await;
-            }
-            for s in servers {
-                s.abort();
-            }
-            (wal_sum, total, secs)
+            ("grpc", cluster.run(nodes).await?)
         }
     };
+    let resources = ResourceSnapshot::capture().delta_since(before);
 
-    let res_after = ResourceSnapshot::capture();
+    let mut wal_flush: Option<WalFlushSummary> = None;
+    for summary in counts.wal_by_group.values() {
+        wal_flush.get_or_insert_default().merge(summary);
+    }
+    let reasons = counts.rejected.iter();
+    let scheduled = counts.scheduled.iter();
     let summary = BenchSummary {
-        tag,
-        allocator: ALLOCATOR.to_string(),
+        tag: args.tag,
+        allocator: ALLOCATOR.to_owned(),
         storage_mode: storage_label,
-        transport_mode: match transport_arg {
-            TransportArg::Mem => "mem".to_string(),
-            TransportArg::Grpc => "grpc".to_string(),
-        },
-        contracts,
-        concurrency,
+        transport_mode: transport.to_owned(),
+        contracts: args.contracts,
+        concurrency: args.concurrency,
         submit_ok_ns: counts.submit_ok_ns.snapshot(),
         place_ok_ns: counts.place_ok_ns.snapshot(),
-        duration_secs: elapsed_secs,
-        groups: parts.len(),
+        duration_secs: elapsed,
+        groups: groups.len(),
         total_commands: counts.accepted,
         business_rejections: counts.rejected.values().sum(),
-        rejection_reasons: counts
-            .rejected
-            .into_iter()
-            .map(|(reason, n)| (format!("{reason:?}"), n))
-            .collect(),
+        rejection_reasons: reasons.map(|(r, &n)| (format!("{r:?}"), n)).collect(),
         submission_errors: counts.failed,
         executed_trades: counts.trades,
-        throughput_ops_sec: counts.accepted as f64 / elapsed_secs.max(1e-6),
+        throughput_ops_sec: counts.accepted as f64 / elapsed.max(1e-6),
         telemetry: telemetry.snapshot(),
-        wal_flush: summary_wal,
+        wal_flush,
         wal_by_group: counts.wal_by_group,
-        rates,
+        rates: args.rates,
         load_shed: counts.load_shed,
-        scheduled_reply_ns: counts
-            .scheduled
-            .into_iter()
-            .map(|(k, h)| (k, h.snapshot()))
-            .collect(),
-        resources: res_after.delta_since(res_before),
+        scheduled_reply_ns: scheduled.map(|(&id, h)| (id, h.snapshot())).collect(),
+        resources,
     };
-
-    println!("{}", summary.format_waterfall());
-    if let Some(path) = out {
+    println!("{summary}");
+    if let Some(path) = args.out {
         summary.save_json(&path)?;
         println!("Saved summary JSON to {}", path.display());
     }
-    if let Some(tpath) = trace_out {
-        let count = trace.export_jsonl(&tpath)?;
-        println!(
-            "Exported {count} trace spans (dropped={}) to {}",
-            trace.dropped(),
-            tpath.display()
-        );
+    if let Some(path) = args.trace_out {
+        let count = trace.export_jsonl(&path)?;
+        let (dropped, path) = (trace.dropped(), path.display());
+        println!("Exported {count} trace spans (dropped={dropped}) to {path}");
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct LoadCounts {
-    accepted: u64,
-    submit_ok_ns: LatencyHist,
-    place_ok_ns: LatencyHist,
-    rejected: BTreeMap<match_core::RejectReason, u64>,
-    failed: u64,
-    trades: u64,
-    wal_by_group: BTreeMap<u32, WalFlushSummary>,
-    load_shed: u64,
-    scheduled: BTreeMap<ContractId, LatencyHist>,
-}
-
-impl LoadCounts {
-    fn record(
-        &mut self,
-        cmd: MatchCommand,
-        result: std::result::Result<RaftResponse, BatcherError>,
-        latency_ns: u64,
-    ) {
-        match result {
-            Ok(r) => {
-                if let Some(reason) = r.rejection {
-                    *self.rejected.entry(reason).or_default() += 1;
-                } else {
-                    self.submit_ok_ns.record(latency_ns);
-                    if !matches!(cmd, MatchCommand::CancelOrder { .. }) {
-                        self.place_ok_ns.record(latency_ns);
-                    }
-                    self.accepted += 1;
-                    self.trades += u64::from(r.trades_executed);
-                }
-            }
-            Err(_) => self.failed += 1,
-        }
-    }
-}
-
-async fn drive_load<R: match_raft::network::GroupRouter>(
-    nodes: &[MultiRaftNode<R>],
-    contract_ids: &[ContractId],
-    rates: &[u32],
-    duration_secs: u64,
-    concurrency: usize,
-    depth: usize,
-    cross_pct: u32,
-) -> Result<(LoadCounts, f64, Option<WalFlushSummary>)> {
-    let mut leaders = Vec::with_capacity(contract_ids.len());
-    for &contract_id in contract_ids {
-        let lid = wait_for_leader(
-            &nodes[0].group_for(contract_id).unwrap().raft,
-            Duration::from_secs(5),
-        )
-        .await?;
-        let node = nodes.iter().find(|n| n.node_id == lid).unwrap();
-        leaders.push((
-            contract_id,
-            node.group_for(contract_id)
-                .unwrap()
-                .batcher(contract_id)
-                .unwrap()
-                .clone(),
-        ));
-    }
-
-    let (mut counts, elapsed) = if rates.is_empty() {
-        run_workers(leaders, duration_secs, concurrency, depth, cross_pct).await?
-    } else {
-        paced::run(leaders, rates, duration_secs, concurrency, depth, cross_pct).await?
-    };
-    let mut wal_agg: Option<WalFlushSummary> = None;
-    for n in nodes {
-        for g in n.groups.values() {
-            if let Some(ws) = g.wal_flush_summary().await {
-                wal_agg
-                    .get_or_insert_with(WalFlushSummary::default)
-                    .merge(&ws);
-                counts
-                    .wal_by_group
-                    .entry(g.group_id)
-                    .or_default()
-                    .merge(&ws);
-            }
-        }
-    }
-
-    Ok((counts, elapsed, wal_agg))
-}
-
-async fn run_workers(
-    leaders: Vec<(ContractId, match_raft::CommandBatcher)>,
-    duration_secs: u64,
-    concurrency: usize,
-    depth: usize,
-    cross_pct: u32,
-) -> Result<(LoadCounts, f64)> {
-    let (start_tx, _) = tokio::sync::watch::channel(Instant::now());
-    let mut counts = LoadCounts::default();
-
-    let mut tasks = Vec::new();
-    let contract_count = leaders.len();
-    let per_contract_workers = (concurrency / contract_count).max(1);
-    for (idx, (contract_id, batcher)) in leaders.into_iter().enumerate() {
-        let next_id = Arc::new(AtomicU64::new(1));
-        let workers = per_contract_workers + usize::from(idx < concurrency % contract_count);
-        for w in 0..workers {
-            let batcher = batcher.clone();
-            let next_id = next_id.clone();
-            let seed = ((contract_id as u64) << 32) ^ ((idx as u64) << 16) ^ (w as u64 + 1);
-            let mut ready = start_tx.subscribe();
-            let mut done = LoadCounts::default();
-            tasks.push(tokio::spawn(async move {
-                ready.changed().await.expect("benchmark start");
-                let start = *ready.borrow_and_update();
-                let deadline = start + Duration::from_secs(duration_secs);
-                let mut wl = ContractWorkload::new(seed, depth, cross_pct, 10_000, next_id);
-                while Instant::now() < deadline {
-                    let cmd = wl.next_command();
-                    let submitted = Instant::now();
-                    let result = batcher.submit(cmd).await;
-                    let latency_ns = submitted.elapsed().as_nanos() as u64;
-                    done.record(cmd, result, latency_ns);
-                }
-                done
-            }));
-        }
-    }
-
-    let start = Instant::now();
-    start_tx.send_replace(start);
-    let results = futures::future::try_join_all(tasks).await?;
-    let elapsed = start.elapsed().as_secs_f64();
-    for done in results {
-        counts.submit_ok_ns.merge(done.submit_ok_ns);
-        counts.place_ok_ns.merge(done.place_ok_ns);
-        counts.accepted += done.accepted;
-        counts.failed += done.failed;
-        for (reason, n) in done.rejected {
-            *counts.rejected.entry(reason).or_default() += n;
-        }
-        counts.trades += done.trades;
-    }
-
-    Ok((counts, elapsed))
 }

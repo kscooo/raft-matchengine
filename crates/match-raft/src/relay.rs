@@ -4,21 +4,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use anyhow::{Result, ensure};
 use bytes::Bytes;
-use futures::future::{BoxFuture, FutureExt};
+use futures::future::{BoxFuture, FutureExt, ready};
 use futures::stream::{FuturesUnordered, StreamExt};
 use match_core::{ContractId, MatchEvent, RaftPayload, SeqId};
-use match_telemetry::{GroupMetrics, Telemetry, monotonic_ns};
+use match_telemetry::monotonic_ns;
 use match_wire::{BatchEncoder, EventBatch};
 use openraft::async_runtime::WatchReceiver;
 use openraft::impls::ProgressResponder;
 use openraft::vote::RaftLeaderId;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, watch};
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 use crate::config::{GroupId, MatchRaft};
+use crate::observer::GroupObserver;
 use crate::state_machine::DownstreamBatch;
 
 const MAX_IN_FLIGHT: usize = 5;
@@ -36,14 +38,14 @@ pub struct DownstreamRecord {
     pub payload: Bytes,
 }
 
-pub type DeliveryFuture = BoxFuture<'static, anyhow::Result<()>>;
+pub type DeliveryFuture = BoxFuture<'static, Result<()>>;
 
 pub trait DownstreamSink: Send + Sync + 'static {
     fn supports(&self, _contract_id: ContractId) -> bool {
         true
     }
 
-    fn open(self: Arc<Self>, group_id: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>>;
+    fn open(self: Arc<Self>, group_id: GroupId) -> Result<Box<dyn DownstreamSession>>;
 }
 
 pub trait DownstreamSession: Send {
@@ -54,23 +56,22 @@ pub trait DownstreamSession: Send {
 pub struct NoopDownstream;
 
 impl DownstreamSink for NoopDownstream {
-    fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+    fn open(self: Arc<Self>, _: GroupId) -> Result<Box<dyn DownstreamSession>> {
         Ok(Box::new(Self))
     }
 }
 
 impl DownstreamSession for NoopDownstream {
     fn send(&mut self, _: DownstreamRecord) -> DeliveryFuture {
-        std::future::ready(Ok(())).boxed()
+        ready(Ok(())).boxed()
     }
 }
 
 #[derive(Default)]
 pub struct MemoryDownstream {
     paused: AtomicBool,
-    events_by_seq: Mutex<BTreeMap<(ContractId, SeqId), MatchEvent>>,
-    total_deliveries: AtomicU64,
-    duplicate_events: AtomicU64,
+    events: Mutex<BTreeMap<(ContractId, SeqId), MatchEvent>>,
+    duplicates: AtomicU64,
 }
 
 impl MemoryDownstream {
@@ -78,18 +79,14 @@ impl MemoryDownstream {
         Arc::new(Self::default())
     }
 
-    pub fn deliver(&self, record: &DownstreamRecord) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.is_paused(), "downstream paused");
+    pub fn deliver(&self, record: &DownstreamRecord) -> Result<()> {
+        ensure!(!self.paused.load(Ordering::Acquire), "downstream paused");
         let batch = EventBatch::decode(&record.payload)?;
-        self.total_deliveries.fetch_add(1, Ordering::Relaxed);
-        let mut stored = self.events_by_seq.lock();
+        let mut stored = self.events.lock();
         for event in batch.events {
-            if stored
-                .insert((batch.contract_id, event.seq()), event)
-                .is_some()
-            {
-                self.duplicate_events.fetch_add(1, Ordering::Relaxed);
-            }
+            let previous = stored.insert((batch.contract_id, event.seq()), event);
+            self.duplicates
+                .fetch_add(previous.is_some().into(), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -98,52 +95,40 @@ impl MemoryDownstream {
         self.paused.store(paused, Ordering::Release);
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
     pub fn unique_event_count(&self) -> usize {
-        self.events_by_seq.lock().len()
+        self.events.lock().len()
     }
 
     pub fn duplicate_event_count(&self) -> u64 {
-        self.duplicate_events.load(Ordering::Relaxed)
-    }
-
-    pub fn total_deliveries(&self) -> u64 {
-        self.total_deliveries.load(Ordering::Relaxed)
+        self.duplicates.load(Ordering::Relaxed)
     }
 
     pub fn max_seq(&self) -> SeqId {
-        self.events_by_seq
-            .lock()
-            .keys()
-            .map(|(_, seq)| *seq)
-            .max()
-            .unwrap_or(0)
+        let events = self.events.lock();
+        events.keys().map(|&(_, seq)| seq).max().unwrap_or(0)
     }
 
     pub fn assert_contiguous_no_gaps(&self) -> Result<SeqId, String> {
-        let guard = self.events_by_seq.lock();
-        let mut expected: SeqId = 1;
-        let mut previous = None;
-        for &(contract, seq) in guard.keys() {
-            if previous != Some(contract) {
-                previous = Some(contract);
-                expected = 1;
-            }
+        let events = self.events.lock();
+        let mut previous = (0, 0);
+        for &(contract, seq) in events.keys() {
+            let expected = if contract == previous.0 {
+                previous.1 + 1
+            } else {
+                1
+            };
             if seq != expected {
                 return Err(format!(
                     "Gap in contract {contract} sequence: expected {expected}, got {seq}"
                 ));
             }
-            expected += 1;
+            previous = (contract, seq);
         }
-        Ok(guard.len() as u64)
+        Ok(events.len() as u64)
     }
 
     pub fn snapshot_events(&self) -> Vec<MatchEvent> {
-        self.events_by_seq.lock().values().copied().collect()
+        self.events.lock().values().copied().collect()
     }
 }
 
@@ -153,7 +138,7 @@ struct MemorySession {
 }
 
 impl DownstreamSink for MemoryDownstream {
-    fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+    fn open(self: Arc<Self>, _: GroupId) -> Result<Box<dyn DownstreamSession>> {
         Ok(Box::new(MemorySession {
             downstream: self,
             failed: false,
@@ -169,7 +154,7 @@ impl DownstreamSession for MemorySession {
             self.downstream.deliver(&record)
         };
         self.failed = result.is_err();
-        std::future::ready(result).boxed()
+        ready(result).boxed()
     }
 }
 
@@ -196,71 +181,68 @@ impl Default for RelayConfig {
     }
 }
 
+impl RelayConfig {
+    pub(crate) fn valid(&self) -> bool {
+        !self.watermark_time_interval.is_zero()
+            && self.max_record_bytes > 0
+            && (1..=self.apply_stall_bytes).contains(&self.order_reject_bytes)
+    }
+}
+
 pub(crate) struct Backlog {
     bytes: AtomicU64,
     drained: Notify,
-    order_reject_bytes: u64,
-    apply_stall_bytes: u64,
-    metrics: Arc<GroupMetrics>,
+    config: RelayConfig,
+    observer: Arc<GroupObserver>,
 }
 
 impl Backlog {
-    pub(crate) fn new(config: &RelayConfig, metrics: Arc<GroupMetrics>) -> Arc<Self> {
+    pub(crate) fn new(config: RelayConfig, observer: Arc<GroupObserver>) -> Arc<Self> {
         Arc::new(Self {
             bytes: AtomicU64::new(0),
             drained: Notify::new(),
-            order_reject_bytes: config.order_reject_bytes,
-            apply_stall_bytes: config.apply_stall_bytes,
-            metrics,
+            config,
+            observer,
         })
     }
 
     pub(crate) fn rejects_orders(&self) -> bool {
-        self.bytes.load(Ordering::Acquire) >= self.order_reject_bytes
+        self.bytes.load(Ordering::Acquire) >= self.config.order_reject_bytes
     }
 
     fn add(&self, bytes: u64) {
         let total = self.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.metrics
-            .downstream_backlog_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.metrics
-            .downstream_backlog_peak_bytes
-            .fetch_max(total, Ordering::Relaxed);
+        let metrics = &self.observer.metrics;
+        metrics.downstream_backlog_bytes.add(bytes);
+        let peak = &metrics.downstream_backlog_peak_bytes;
+        peak.fetch_max(total, Ordering::Relaxed);
     }
 
     fn release(&self, bytes: u64) {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.metrics
-            .downstream_backlog_bytes
-            .fetch_sub(bytes, Ordering::Relaxed);
+        let gauge = &self.observer.metrics.downstream_backlog_bytes;
+        gauge.fetch_sub(bytes, Ordering::Relaxed);
         self.drained.notify_one();
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct RelaySender {
-    tx: mpsc::UnboundedSender<DownstreamBatch>,
-    backlog: Arc<Backlog>,
+    pub tx: UnboundedSender<DownstreamBatch>,
+    pub backlog: Arc<Backlog>,
 }
 
 impl RelaySender {
-    pub(crate) fn channel(
-        backlog: Arc<Backlog>,
-    ) -> (Self, mpsc::UnboundedReceiver<DownstreamBatch>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx, backlog }, rx)
-    }
-
-    pub(crate) async fn send(&self, batch: DownstreamBatch) -> io::Result<()> {
+    pub async fn send(&self, batch: DownstreamBatch) -> io::Result<()> {
         let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "Relay stopped");
-        while self.backlog.bytes.load(Ordering::Acquire) >= self.backlog.apply_stall_bytes {
+        let backlog = &self.backlog;
+        while backlog.bytes.load(Ordering::Acquire) >= backlog.config.apply_stall_bytes {
             tokio::select! {
                 _ = self.tx.closed() => return Err(stopped()),
-                _ = self.backlog.drained.notified() => {}
+                _ = backlog.drained.notified() => {}
             }
         }
-        self.backlog.add(batch.bytes);
+        backlog.add(batch.bytes);
         self.tx.send(batch).map_err(|_| stopped())
     }
 }
@@ -272,16 +254,11 @@ struct Acknowledged {
     batches: usize,
 }
 
-struct InFlight {
-    record: DownstreamRecord,
-    acked: bool,
-}
-
 #[derive(Default)]
 struct Lane {
     queue: VecDeque<DownstreamBatch>,
     offset: usize,
-    records: VecDeque<InFlight>,
+    records: VecDeque<(DownstreamRecord, bool)>,
     sent: usize,
     acked_seq: SeqId,
 }
@@ -289,11 +266,16 @@ struct Lane {
 impl Lane {
     fn seal(&mut self, limit: usize) -> Option<DownstreamRecord> {
         let first = self.queue.front()?;
-        let (contract_id, leader_term, first_log_index) =
-            (first.contract_id, first.leader_term, first.log_index);
-        let first_seq = first.events[self.offset].seq();
-        let mut last_log_index = first_log_index;
-        let mut last_seq = first_seq;
+        let seq = first.events[self.offset].seq();
+        let mut record = DownstreamRecord {
+            contract_id: first.contract_id,
+            leader_term: first.leader_term,
+            first_log_index: first.log_index,
+            last_log_index: first.log_index,
+            first_seq: seq,
+            last_seq: seq,
+            payload: Bytes::new(),
+        };
         let mut encoder = BatchEncoder::new(limit);
         'fill: while let Some(batch) = self.queue.front() {
             for event in &batch.events[self.offset..] {
@@ -301,27 +283,20 @@ impl Lane {
                     break 'fill;
                 }
                 self.offset += 1;
-                last_log_index = batch.log_index;
-                last_seq = event.seq();
+                record.last_log_index = batch.log_index;
+                record.last_seq = event.seq();
             }
             self.queue.pop_front();
             self.offset = 0;
         }
-        Some(DownstreamRecord {
-            contract_id,
-            leader_term,
-            first_log_index,
-            last_log_index,
-            first_seq,
-            last_seq,
-            payload: encoder.finish(
-                contract_id,
-                first_seq,
-                leader_term,
-                first_log_index,
-                last_log_index,
-            ),
-        })
+        record.payload = encoder.finish(
+            record.contract_id,
+            record.first_seq,
+            record.leader_term,
+            record.first_log_index,
+            record.last_log_index,
+        );
+        Some(record)
     }
 }
 
@@ -336,14 +311,11 @@ struct Delivery {
     contract_id: ContractId,
     last_seq: SeqId,
     sent_ns: u64,
-    result: anyhow::Result<()>,
+    result: Result<()>,
 }
 
 struct Relay {
-    group_id: GroupId,
     sink: Arc<dyn DownstreamSink>,
-    config: RelayConfig,
-    telemetry: Arc<Telemetry>,
     backlog: Arc<Backlog>,
     ack: watch::Sender<Acknowledged>,
     confirmed: Acknowledged,
@@ -356,7 +328,7 @@ struct Relay {
 }
 
 impl Relay {
-    async fn run(mut self, raft: &MatchRaft, mut rx: mpsc::UnboundedReceiver<DownstreamBatch>) {
+    async fn run(mut self, raft: &MatchRaft, mut rx: UnboundedReceiver<DownstreamBatch>) {
         let mut server = raft.server_metrics();
         let mut received = Vec::new();
         loop {
@@ -368,7 +340,7 @@ impl Relay {
                 self.discard();
             }
             if self.session.is_none() && self.retry_at.is_none() {
-                match self.sink.clone().open(self.group_id) {
+                match self.sink.clone().open(self.backlog.observer.group_id) {
                     Ok(session) => self.session = Some(session),
                     Err(error) => self.fail(error),
                 }
@@ -384,9 +356,7 @@ impl Relay {
                     if count == 0 {
                         return;
                     }
-                    for batch in received.drain(..) {
-                        self.accept(batch);
-                    }
+                    received.drain(..).for_each(|batch| self.accept(batch));
                 }
                 Some(delivery) = self.deliveries.next() => self.complete(delivery),
                 changed = server.changed() => {
@@ -394,9 +364,7 @@ impl Relay {
                         return;
                     }
                 }
-                _ = tokio::time::sleep_until(retry_at), if self.retry_at.is_some() => {
-                    self.retry_at = None;
-                }
+                _ = sleep_until(retry_at), if self.retry_at.is_some() => self.retry_at = None,
             }
         }
     }
@@ -412,11 +380,8 @@ impl Relay {
             last_seq: batch.events[batch.events.len() - 1].seq(),
             bytes: batch.bytes,
         });
-        self.lanes
-            .entry(batch.contract_id)
-            .or_default()
-            .queue
-            .push_back(batch);
+        let lane = self.lanes.entry(batch.contract_id).or_default();
+        lane.queue.push_back(batch);
     }
 
     fn send_next(&mut self) -> bool {
@@ -425,35 +390,26 @@ impl Relay {
         };
         let mut sent = false;
         for (&contract_id, lane) in &mut self.lanes {
+            if lane.sent == MAX_IN_FLIGHT {
+                continue;
+            }
             if lane.sent == lane.records.len() {
-                if lane.sent == MAX_IN_FLIGHT {
-                    continue;
-                }
-                let Some(record) = lane.seal(self.config.max_record_bytes) else {
+                let Some(record) = lane.seal(self.backlog.config.max_record_bytes) else {
                     continue;
                 };
-                lane.records.push_back(InFlight {
-                    record,
-                    acked: false,
-                });
+                lane.records.push_back((record, false));
             }
-            let record = lane.records[lane.sent].record.clone();
+            let record = lane.records[lane.sent].0.clone();
             lane.sent += 1;
             sent = true;
-            let last_seq = record.last_seq;
-            let sent_ns = monotonic_ns();
-            let delivery = session.send(record);
-            self.deliveries.push(
-                async move {
-                    Delivery {
-                        contract_id,
-                        last_seq,
-                        sent_ns,
-                        result: delivery.await,
-                    }
-                }
-                .boxed(),
-            );
+            let (last_seq, sent_ns) = (record.last_seq, monotonic_ns());
+            let delivery = session.send(record).map(move |result| Delivery {
+                contract_id,
+                last_seq,
+                sent_ns,
+                result,
+            });
+            self.deliveries.push(delivery.boxed());
         }
         sent
     }
@@ -462,21 +418,16 @@ impl Relay {
         if let Err(error) = delivery.result {
             return self.fail(error);
         }
-        self.telemetry
-            .relay_deliver_ns
-            .record(monotonic_ns().saturating_sub(delivery.sent_ns));
+        let telemetry = &self.backlog.observer.telemetry;
+        telemetry.relay_deliver_ns.record_since(delivery.sent_ns);
         self.retry_delay = MIN_RETRY_DELAY;
-        let lane = self
-            .lanes
-            .get_mut(&delivery.contract_id)
-            .expect("lane with a record in flight");
-        for in_flight in &mut lane.records {
-            in_flight.acked |= in_flight.record.last_seq == delivery.last_seq;
+        let lane = self.lanes.get_mut(&delivery.contract_id);
+        let lane = lane.expect("lane with a record in flight");
+        for (record, acked) in &mut lane.records {
+            *acked |= record.last_seq == delivery.last_seq;
         }
-        while let Some(first) = lane.records.front()
-            && first.acked
-        {
-            lane.acked_seq = first.record.last_seq;
+        while let Some((record, true)) = lane.records.front() {
+            lane.acked_seq = record.last_seq;
             lane.records.pop_front();
             lane.sent -= 1;
         }
@@ -496,24 +447,22 @@ impl Relay {
     }
 
     fn fail(&mut self, error: anyhow::Error) {
+        let observer = &self.backlog.observer;
         tracing::warn!(
-            group_id = self.group_id,
+            group_id = observer.group_id,
             term = self.confirmed.term,
             confirmed_log_index = self.confirmed.log_index,
             error = format!("{error:#}"),
             "downstream session failed, resending from the first unconfirmed record"
         );
-        self.backlog
-            .metrics
-            .downstream_session_failures
-            .fetch_add(1, Ordering::Relaxed);
+        observer.metrics.downstream_session_failures.add(1);
         self.session = None;
         self.deliveries.clear();
         for lane in self.lanes.values_mut() {
             lane.sent = 0;
-            for in_flight in &mut lane.records {
-                in_flight.acked = false;
-            }
+            lane.records
+                .iter_mut()
+                .for_each(|(_, acked)| *acked = false);
         }
         self.retry_at = Some(Instant::now() + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
@@ -535,30 +484,27 @@ impl Relay {
 async fn write_watermarks(
     raft: &MatchRaft,
     mut ack: watch::Receiver<Acknowledged>,
-    config: RelayConfig,
-    telemetry: &Telemetry,
+    backlog: &Backlog,
 ) {
+    let config = &backlog.config;
     if !config.enable_watermark_writeback {
         return;
     }
     let mut written = 0;
-    let mut tick = tokio::time::interval(config.watermark_time_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = interval(config.watermark_time_interval);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        let timed = tokio::select! {
-            changed = ack.changed() => {
-                if changed.is_err() { return; }
-                false
-            }
-            _ = tick.tick() => true,
+        let threshold = tokio::select! {
+            changed = ack.changed() => match changed {
+                Ok(()) => config.watermark_batch_interval.max(1),
+                Err(_) => return,
+            },
+            _ = tick.tick() => 1,
         };
         let latest = *ack.borrow_and_update();
-        if latest.batches == written
-            || (!timed && latest.batches - written < config.watermark_batch_interval)
-        {
+        if latest.batches - written < threshold {
             continue;
         }
-
         let Ok(leader) = raft.as_leader() else {
             continue;
         };
@@ -566,56 +512,38 @@ async fn write_watermarks(
         if id.term != latest.term {
             continue;
         }
-        let start = monotonic_ns();
+        let start_ns = monotonic_ns();
         let (responder, done) = ProgressResponder::complete_only();
-        let payload = RaftPayload::AdvanceWatermark {
+        let write = raft.write(RaftPayload::AdvanceWatermark {
             confirmed_log_index: latest.log_index,
-        };
-        if raft
-            .write(payload)
-            .with_leader(id)
-            .responder(responder)
-            .await
-            .is_ok()
-            && matches!(done.await, Ok(Ok(_)))
-        {
-            telemetry
-                .watermark_rt_ns
-                .record(monotonic_ns().saturating_sub(start));
+        });
+        let sent = write.with_leader(id).responder(responder).await;
+        if sent.is_ok() && matches!(done.await, Ok(Ok(_))) {
+            let telemetry = &backlog.observer.telemetry;
+            telemetry.watermark_rt_ns.record_since(start_ns);
             written = latest.batches;
         }
     }
 }
 
-pub(crate) fn spawn_relay(
+pub(crate) async fn relay(
     raft: MatchRaft,
-    group_id: GroupId,
-    rx: mpsc::UnboundedReceiver<DownstreamBatch>,
+    rx: UnboundedReceiver<DownstreamBatch>,
     sink: Arc<dyn DownstreamSink>,
     backlog: Arc<Backlog>,
-    config: RelayConfig,
-    telemetry: Arc<Telemetry>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let (tx, ack) = watch::channel(Acknowledged::default());
-        let relay = Relay {
-            group_id,
-            sink,
-            config,
-            telemetry: telemetry.clone(),
-            backlog,
-            ack: tx,
-            confirmed: Acknowledged::default(),
-            session: None,
-            deliveries: FuturesUnordered::new(),
-            lanes: BTreeMap::new(),
-            unconfirmed: VecDeque::new(),
-            retry_at: None,
-            retry_delay: MIN_RETRY_DELAY,
-        };
-        tokio::join!(
-            relay.run(&raft, rx),
-            write_watermarks(&raft, ack, config, &telemetry),
-        );
-    })
+) {
+    let (tx, ack) = watch::channel(Acknowledged::default());
+    let relay = Relay {
+        sink,
+        backlog: backlog.clone(),
+        ack: tx,
+        confirmed: Acknowledged::default(),
+        session: None,
+        deliveries: FuturesUnordered::new(),
+        lanes: BTreeMap::new(),
+        unconfirmed: VecDeque::new(),
+        retry_at: None,
+        retry_delay: MIN_RETRY_DELAY,
+    };
+    tokio::join!(relay.run(&raft, rx), write_watermarks(&raft, ack, &backlog));
 }
