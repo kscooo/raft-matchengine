@@ -79,8 +79,7 @@ Three voters in one process, gRPC with a WAL, only resting GTC orders, concurren
 | 5 ms | Old | 298,000 | 119,000 |
 | 5 ms | New | 316,000 | 316,000 |
 | 465 ms | Old | 332,000 | 1,200 |
-| 465 ms | New, 900 KB messages | 349,000 | 260,000 |
-| 465 ms | New, 8 MB messages | 345,000 | 313,000 |
+| 465 ms | New | 349,000 | 260,000 |
 
 With the mock broker down under full load, new orders were refused after about 12.9 seconds. By then 4.97 million orders had been accepted and the memory of the three replicas had grown by 2.8 GB in total. The P99 of cancels during the outage was 1.6 to 2.3 ms. After the broker returned, orders were accepted again within 1.4 to 1.9 seconds and the backlog was delivered within 2.3 seconds.
 

@@ -131,7 +131,7 @@ Orders already queued are not checked again, so actual use can slightly exceed t
 
 #### Kafka adapter
 
-`match-kafka` targets Kafka, Redpanda and AutoMQ. Each voter uses one producer per group. The adapter always sets the following.
+`match-kafka` targets Kafka and Redpanda. Each voter uses one producer per group. The adapter always sets the following.
 
 | Setting | Value | Reason |
 |---|---|---|
@@ -141,7 +141,7 @@ Orders already queued are not checked again, so actual use can slightly exceed t
 | `linger.ms` | `0` | The Relay already merges |
 
 - **Partitions.** Each contract is written to one configured partition that never changes at runtime. Messages have no key, so the topic must not be compacted. An idempotent producer has at most 5 requests in flight per broker, so busy contracts should have their own group.
-- **Deployment.** Use 3 replicas. Set `min.insync.replicas=2` on Kafka and leave write caching off on Redpanda. Open-source AutoMQ has write latencies of hundreds of milliseconds, so raise `max_record_bytes`, the client's `message.max.bytes` and the topic's `max.message.bytes` to about 8 MB. The last two must exceed `max_record_bytes`, or messages are rejected forever and the watermark stops.
+- **Deployment.** Use 3 replicas. Set `min.insync.replicas=2` on Kafka and leave write caching off on Redpanda. The client's `message.max.bytes` and the topic's `max.message.bytes` must both exceed `max_record_bytes`, or messages are rejected forever and the watermark stops.
 - **Transactions.** Not used. Consumers remove duplicates after a leadership change by `seq`.
 
 The adapter has been tested only against librdkafka's mock cluster, not a real one. When a message in the middle of several in flight is permanently rejected, later ones must not be written. That relies on the sequence check of a real broker, which the mock cluster does not cover.

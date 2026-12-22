@@ -66,7 +66,7 @@ The Snapshot Learner needs read and write access. Other nodes only read. Matchin
 
 ## Downstream delivery
 
-`match-kafka` writes to Kafka, Redpanda and AutoMQ. Each contract goes to one fixed partition.
+`match-kafka` writes to Kafka and Redpanda. Each contract goes to one fixed partition.
 
 ```rust
 let mut client = ClientConfig::new();

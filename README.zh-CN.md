@@ -66,7 +66,7 @@ Snapshot Learner 需要读写权限，其他节点只读。S3 或 Learner 离线
 
 ## 下游投递
 
-`match-kafka` 可写入 Kafka、Redpanda 和 AutoMQ，每个合约固定写入一个分区。
+`match-kafka` 可写入 Kafka 和 Redpanda，每个合约固定写入一个分区。
 
 ```rust
 let mut client = ClientConfig::new();

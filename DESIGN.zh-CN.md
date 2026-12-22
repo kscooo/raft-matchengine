@@ -131,7 +131,7 @@ Relay 为组内每个合约维护一条投递通道。
 
 #### Kafka 适配器
 
-`match-kafka` 面向 Kafka、Redpanda 和 AutoMQ，每个投票节点的每个组使用一个生产者。以下设置由适配器强制写入。
+`match-kafka` 面向 Kafka 和 Redpanda，每个投票节点的每个组使用一个生产者。以下设置由适配器强制写入。
 
 | 设置 | 值 | 原因 |
 |---|---|---|
@@ -141,7 +141,7 @@ Relay 为组内每个合约维护一条投递通道。
 | `linger.ms` | `0` | 合并由 Relay 完成 |
 
 - **分区**　每个合约固定写入配置中指定的分区，运行中不改变。消息不带键，不能写入开启压实的主题。幂等生产者对每个 broker 最多 5 个请求在途，热门合约应独占组。
-- **部署**　使用 3 副本。Kafka 设置 `min.insync.replicas=2`，Redpanda 不开启 write caching。AutoMQ 开源版的写入延迟达数百毫秒，建议把 `max_record_bytes`、客户端 `message.max.bytes` 和主题 `max.message.bytes` 都提高到 8 MB 左右。后两者必须大于 `max_record_bytes`，否则消息会被持续拒绝，水位停止推进。
+- **部署**　使用 3 副本。Kafka 设置 `min.insync.replicas=2`，Redpanda 不开启 write caching。客户端 `message.max.bytes` 和主题 `max.message.bytes` 都必须大于 `max_record_bytes`，否则消息会被持续拒绝，水位停止推进。
 - **事务**　不使用。切主后的重复由消费者按 `seq` 去除。
 
 适配器只在 librdkafka 自带的模拟集群上测过，尚未验证真实集群。多条在途时中间一条被永久拒绝，后面的消息不会写入，这依赖真实 broker 的序号检查，模拟集群无法覆盖。
