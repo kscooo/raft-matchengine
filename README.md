@@ -71,17 +71,19 @@ The Snapshot Learner needs read and write access. Other nodes only read. Matchin
 ```rust
 let mut client = ClientConfig::new();
 client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]));
+let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]))?;
+kafka.check_topic(opts.relay_config.max_record_bytes).await?;
 node.add_contract_group(opts, Some(kafka), None).await?;
 ```
 
 - **Consuming.** Decode with `match_wire::EventBatch::decode`. Process an event when its `seq` is the last one plus one, skip it when `seq` is not greater than the last one, and stop and alert on a gap. Sometimes only the later events of a message are new, so check each event.
-- **Message size.** `RelayConfig::max_record_bytes` defaults to 900,000. The client's `message.max.bytes` and the topic's `max.message.bytes` must both be larger.
-- **Topic.** Use 3 replicas with `min.insync.replicas=2` and no compaction.
+- **Topic check.** `check_topic` verifies the topic at deployment and reports every problem it finds. It needs a reachable broker, so skip it when restarting a node during an MQ outage.
+- **Topic requirements.** 3 replicas, `min.insync.replicas=2`, no compaction and no unclean leader election. Turn write caching off on Redpanda.
+- **Message size.** Keep `max_record_bytes` < the client's `message.max.bytes` ≤ the topic's `max.message.bytes`. The defaults already satisfy this.
 - **Backlog.** When a group has 1 GiB unconfirmed, new orders return `DownstreamLagging` and cancels keep running. At 2 GiB it stops applying the log.
 - **Encryption.** TLS and SASL are not built in by default. Enable the `ssl` or `sasl` feature of `rdkafka` if you need them.
 
-The adapter has been tested only against a mock cluster, not a real broker. The [design document](./DESIGN.md#kafka-adapter) explains the settings. To deliver elsewhere, implement `DownstreamSink` and `DownstreamSession`.
+The adapter has been tested on three-node clusters of Kafka 4.4.0 and Redpanda 26.2.2. See the [results](./BENCHMARK.md#real-kafka-and-redpanda). The [design document](./DESIGN.md#kafka-adapter) explains the settings. To deliver elsewhere, implement `DownstreamSink` and `DownstreamSession`.
 
 ## Benchmarks
 
@@ -120,6 +122,12 @@ Set `MATCH_E2E_SNAPSHOT_ORDERS` for the order count, `MATCH_E2E_SNAPSHOT_S3=1` t
 ```bash
 MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 \
   cargo test --locked --release -p match-bench --test cluster wal_tail_restores -- --nocapture
+```
+
+**Real Kafka or Redpanda.** Needs at least three brokers. The test creates and deletes a temporary topic.
+
+```bash
+MATCH_E2E_KAFKA_BROKERS=broker-1:9092 cargo test --locked -p match-kafka --test kafka -- --ignored
 ```
 
 **A separate S3 service.** [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html) can replace the built-in emulator. Run `pip install 'moto[server]'` and `moto_server -H 127.0.0.1 -p 5000` first.

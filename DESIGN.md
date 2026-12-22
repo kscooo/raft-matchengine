@@ -106,6 +106,7 @@ The Relay keeps one delivery lane per contract in the group.
 - **Merging and splitting.** A message holds events of one contract with consecutive `seq` values and can span several log entries. Each contract has at most 5 messages in flight. Further events wait in memory and are merged when a place frees up. A payload is at most `max_record_bytes` (900,000 bytes by default) and is split between events when larger.
 - **Confirmation in order.** The watermark reaches a log entry only after all of its events and every earlier entry are confirmed. When one contract is slow, the others in the group keep sending, but the watermark waits before its first unconfirmed entry.
 - **Resending.** If any message fails, the whole session is discarded. A new session resends the same content from the first unconfirmed message of each contract. The wait doubles from 1 ms to 1 second and resets after a confirmation.
+- **First message alone.** In a new session, each contract sends its first message alone and opens up to 5 in flight after it is confirmed. A broker with no record of a producer accepts any sequence number. If the first message were permanently rejected with others already sent, consumers would see a gap.
 - **Standby sessions.** Every voter opens a session at startup and sends nothing until it is elected. A new idempotent Kafka producer needs about 0.5 seconds to confirm its first message, and opening it early avoids that wait.
 - **Watermark writes.** Every 16 batches or 10 ms, the contiguous confirmed prefix is written as `AdvanceWatermark`, concurrently with delivery. A repeated or smaller watermark never moves progress back.
 
@@ -140,11 +141,23 @@ Orders already queued are not checked again, so actual use can slightly exceed t
 | `enable.gapless.guarantee` | `true` | A permanently rejected message fails the whole producer and the Relay resends. This is an experimental librdkafka option |
 | `linger.ms` | `0` | The Relay already merges |
 
+The following apply only when the caller has not set them.
+
+| Setting | Default | Reason |
+|---|---|---|
+| `socket.timeout.ms` | `5000` | When a broker freezes without closing its connections, messages go to the new leader only after the request times out. librdkafka waits 60 seconds by default. An early timeout only causes a retry, which the broker deduplicates by sequence |
+| `reconnect.backoff.max.ms` | `1000` | Reconnects soon after a broker returns |
+| `message.max.bytes` | `1000000` | Same as the librdkafka default, needed by the topic check |
+| `compression.type` | `lz4` | Reduces network and disk use |
+
+`KafkaDownstream::new` returns an error when a client setting is invalid.
+
 - **Partitions.** Each contract is written to one configured partition that never changes at runtime. Messages have no key, so the topic must not be compacted. An idempotent producer has at most 5 requests in flight per broker, so busy contracts should have their own group.
-- **Deployment.** Use 3 replicas. Set `min.insync.replicas=2` on Kafka and leave write caching off on Redpanda. The client's `message.max.bytes` and the topic's `max.message.bytes` must both exceed `max_record_bytes`, or messages are rejected forever and the watermark stops.
+- **Deployment.** Use 3 replicas. Set `min.insync.replicas=2` on Kafka and turn write caching off on Redpanda.
+- **Topic check.** `check_topic` verifies that the partitions exist and checks the replica count, `min.insync.replicas`, compaction, unclean leader election, write caching and message limits. librdkafka can combine several messages into one batch of up to `message.max.bytes`, so the topic limit must not be lower. The check does not run at startup, because a node must be able to restart during an MQ outage.
 - **Transactions.** Not used. Consumers remove duplicates after a leadership change by `seq`.
 
-The adapter has been tested only against librdkafka's mock cluster, not a real one. When a message in the middle of several in flight is permanently rejected, later ones must not be written. That relies on the sequence check of a real broker, which the mock cluster does not cover.
+On three-node clusters of Kafka 4.4.0 and Redpanda 26.2.2, killing or freezing brokers, rejecting messages and changing the Leader under full load caused no gaps. See the [results](./BENCHMARK.md#real-kafka-and-redpanda). The regular E2E tests use librdkafka's mock cluster, which does not check idempotent sequence numbers. A test against a real cluster covers a rejected message in the middle of several in flight.
 
 ### 1.6 Leadership changes
 
@@ -369,7 +382,7 @@ The repository has only E2E tests and no unit tests. They start real OpenRaft no
 | `cluster/process.rs`, `learners.rs` | Killing a Learner in its own process, isolating market data nodes, a new Learner catching up |
 | `grpc_transport.rs` | Late replies, broken and silent connections, missing or stalled groups, damaged snapshot streams, entries over 4 MiB |
 | `snapshot_tcp_install.rs` | A snapshot of 1 million orders installed over gRPC, a disconnected voter catching up, equal hashes after a restart |
-| `match-kafka/tests/kafka.rs` | Writes to a mock Kafka cluster and checks every consumed event. Merging and splitting, a broker outage, permanently rejected messages, a new Leader resending after each of three isolated Leaders |
+| `match-kafka/tests/kafka.rs` | Writes to a mock Kafka cluster and checks every consumed event. Merging and splitting, broker outages and freezes, permanently rejected messages, a new Leader resending after each of three isolated Leaders. One more test needs a real cluster and is skipped by default |
 | `bench_report.rs` | Counts, tracing and fixed rates in the benchmark CLI, and the five-node demo |
 
 ## 6. Code layout

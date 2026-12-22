@@ -78,12 +78,39 @@ Three voters in one process, gRPC with a WAL, only resting GTC orders, concurren
 |---|---|---:|---:|
 | 5 ms | Old | 298,000 | 119,000 |
 | 5 ms | New | 316,000 | 316,000 |
-| 465 ms | Old | 332,000 | 1,200 |
-| 465 ms | New | 349,000 | 260,000 |
 
 With the mock broker down under full load, new orders were refused after about 12.9 seconds. By then 4.97 million orders had been accepted and the memory of the three replicas had grown by 2.8 GB in total. The P99 of cancels during the outage was 1.6 to 2.3 ms. After the broker returned, orders were accepted again within 1.4 to 1.9 seconds and the backlog was delivered within 2.3 seconds.
 
-After a planned leadership transfer, the events of the new Leader's first order were confirmed in about 16 to 25 ms with a 5 ms confirmation delay and in about 0.41 seconds with 200 ms. These figures predate the condensed code, and no real broker was used.
+After a planned leadership transfer, the events of the new Leader's first order were confirmed in about 16 to 25 ms with a 5 ms confirmation delay. These figures predate the condensed code and use a mock broker.
+
+### Real Kafka and Redpanda
+
+Kafka 4.4.0 and Redpanda 26.2.2 were tested on 2026-12-23, each with three nodes, 3 replicas, `min.insync.replicas=2` and one partition. Each Redpanda node was limited to 1 core, with write caching off and normal disk sync. Kafka ran with its defaults, which confirm before syncing to disk. The two ran on different machines, each together with the matching nodes, so **they cannot be compared with each other**. Network latency between machines is not included.
+
+| Broker | Concurrency | Accepted and delivered, orders/s | Confirmation P50 ms | Confirmation P99 ms |
+|---|---:|---:|---:|---:|
+| Kafka | 1,024 | 277,000 | 0.24 | 0.83 |
+| Kafka | 64 | 22,600 | 0.24 | 0.59 |
+| Kafka | 1 | 658 | 0.21 | 0.57 |
+| Redpanda | 1,024 | 117,000 | 3.67 | 5.19 |
+| Redpanda | 64 | 4,100 | 3.23 | 4.60 |
+| Redpanda | 1 | 123 | 3.09 | 5.00 |
+
+Each row is one run of 4 seconds. Delivery kept up with accepted orders and left no backlog. The accepted rate was limited by how fast each machine synced the matching WAL.
+
+**How long delivery pauses during a fault.** Faults were injected under a steady load, and the table shows the longest time without watermark progress. Matching was not affected.
+
+| Fault | `socket.timeout.ms` | Runs | Kafka, seconds | Redpanda, seconds |
+|---|---:|---:|---:|---:|
+| Partition leader killed | 60,000 | 1 | 8.9 | 4.5 |
+| Partition leader frozen | 60,000 | 1 | 60.9 | 60.8 |
+| Partition leader frozen | 10,000 | 5 | 11.4 to 21.9 | 11.8 to 21.8 |
+| Partition leader frozen | 5,000 (default) | 5 | 11.8 to 16.9 | 7.8 to 11.8 |
+| Another replica frozen | 5,000 (default) | 1 | 8.1 | Not measured |
+
+Brokers were frozen with `SIGSTOP` or `docker pause`, which leaves connections open. When librdkafka refreshes its metadata it may ask the frozen broker again and wait for another timeout, so the results fall into two groups. Kafka takes 9 seconds by default to declare a broker lost, and a shorter client timeout cannot reduce that part.
+
+After two brokers were killed together and restarted, delivery resumed in about 12 seconds on Kafka and 7 seconds on Redpanda. No fault caused a gap or a duplicate. With 8 leadership changes per run under full load, 3 runs on each broker had no gaps, and the repeated events can be removed by `seq`.
 
 ## Restart and leadership change
 

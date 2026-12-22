@@ -106,6 +106,7 @@ Relay 为组内每个合约维护一条投递通道。
 - **合并与拆分**　一条消息只含一个合约、`seq` 连续的回报，可以跨多条日志。每个合约最多 5 条消息在途，其余回报在内存中等待，腾出位置后合并发送。单条正文不超过 `max_record_bytes`（默认 900,000 字节），超出时在回报边界拆开。
 - **顺序确认**　一条日志的全部回报及其之前的日志都得到确认后，水位才推进到这条日志。一个合约变慢时，同组其他合约照常发送，但水位停在它第一条未确认的日志之前。
 - **失败重发**　任一消息失败就作废整个会话，再打开新会话，从每个合约第一条未确认的消息起按原内容重发。等待时间从 1 ms 翻倍到 1 秒，收到确认后复位。
+- **首条单发**　每个合约在新会话中先单独发送第一条，得到确认后才放开到 5 条在途。broker 没有某个生产者的记录时会接受任意序号，第一条被永久拒绝而后面的已经发出，下游就会缺号。
 - **备用会话**　每个投票节点启动时就打开会话，当选前不发送。Kafka 幂等生产者新建后约需 0.5 秒才能确认第一条消息，提前建好可省去这段等待。
 - **水位回写**　每 16 批或每 10 ms 把连续确认的前缀写成 `AdvanceWatermark`，与投递并发进行。重复或较小的水位不会让进度回退。
 
@@ -140,11 +141,23 @@ Relay 为组内每个合约维护一条投递通道。
 | `enable.gapless.guarantee` | `true` | 消息被永久拒绝时整个生产者失败，由 Relay 重发。这是 librdkafka 的实验选项 |
 | `linger.ms` | `0` | 合并由 Relay 完成 |
 
+以下设置只在调用方没有指定时使用。
+
+| 设置 | 默认值 | 原因 |
+|---|---|---|
+| `socket.timeout.ms` | `5000` | broker 卡死但连接未断时，要等请求超时才会改发给新 Leader。librdkafka 默认等 60 秒。提前超时只会重试，broker 按序号去重 |
+| `reconnect.backoff.max.ms` | `1000` | broker 恢复后尽快重连 |
+| `message.max.bytes` | `1000000` | 与 librdkafka 默认值相同，供主题检查使用 |
+| `compression.type` | `lz4` | 减少网络和磁盘用量 |
+
+客户端设置无效时，`KafkaDownstream::new` 直接返回错误。
+
 - **分区**　每个合约固定写入配置中指定的分区，运行中不改变。消息不带键，不能写入开启压实的主题。幂等生产者对每个 broker 最多 5 个请求在途，热门合约应独占组。
-- **部署**　使用 3 副本。Kafka 设置 `min.insync.replicas=2`，Redpanda 不开启 write caching。客户端 `message.max.bytes` 和主题 `max.message.bytes` 都必须大于 `max_record_bytes`，否则消息会被持续拒绝，水位停止推进。
+- **部署**　使用 3 副本。Kafka 设置 `min.insync.replicas=2`，Redpanda 关闭 write caching。
+- **主题检查**　`check_topic` 核对分区是否存在、副本数、`min.insync.replicas`、压实、落后副本当选、write caching 和消息上限。librdkafka 会把几条消息并成一个不超过 `message.max.bytes` 的批次，所以主题上限不能低于它。启动时不自动检查，否则 MQ 中断期间节点无法重启。
 - **事务**　不使用。切主后的重复由消费者按 `seq` 去除。
 
-适配器只在 librdkafka 自带的模拟集群上测过，尚未验证真实集群。多条在途时中间一条被永久拒绝，后面的消息不会写入，这依赖真实 broker 的序号检查，模拟集群无法覆盖。
+在 Kafka 4.4.0 和 Redpanda 26.2.2 的三节点集群上，杀死或冻结 broker、消息被拒绝和满载切主都没有造成缺号，数据见[压测报告](./BENCHMARK.zh-CN.md#真实-kafka-和-redpanda)。常规 E2E 使用 librdkafka 自带的模拟集群，它不检查幂等序号。多条在途时中间一条被拒绝的情况，由连接真实集群的用例覆盖。
 
 ### 1.6 切主
 
@@ -369,7 +382,7 @@ pub struct OrderBook {
 | `cluster/process.rs`、`learners.rs` | 强制终止独立进程中的 Learner，行情节点隔离，新 Learner 追赶 |
 | `grpc_transport.rs` | 迟到的回复，断线和静默中断，未注册或阻塞的组，损坏的快照流，超过 4 MiB 的日志 |
 | `snapshot_tcp_install.rs` | 100 万笔挂单的快照经 gRPC 安装，投票节点断连后重新追平，重启后哈希一致 |
-| `match-kafka/tests/kafka.rs` | 写入模拟 Kafka 集群再逐条消费核对。合并与拆分、broker 中断、消息被永久拒绝、三次隔离 Leader 后由新主补发 |
+| `match-kafka/tests/kafka.rs` | 写入模拟 Kafka 集群再逐条消费核对。合并与拆分、broker 中断或卡死、消息被永久拒绝、三次隔离 Leader 后由新主补发。另有一个用例连接真实集群，默认跳过 |
 | `bench_report.rs` | 压测 CLI 的计数、追踪和定速输入，五节点 Demo |
 
 ## 6. 代码结构

@@ -71,17 +71,19 @@ Snapshot Learner 需要读写权限，其他节点只读。S3 或 Learner 离线
 ```rust
 let mut client = ClientConfig::new();
 client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]));
+let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]))?;
+kafka.check_topic(opts.relay_config.max_record_bytes).await?;
 node.add_contract_group(opts, Some(kafka), None).await?;
 ```
 
 - **消费**　用 `match_wire::EventBatch::decode` 解码。`seq` 等于上次加 1 时处理，不大于上次时跳过，出现跳号时停止消费并报警。一条消息可能只有后半段是新的，需要逐条判断。
-- **消息大小**　`RelayConfig::max_record_bytes` 默认 900,000。客户端 `message.max.bytes` 和主题 `max.message.bytes` 都必须更大。
-- **主题**　使用 3 副本和 `min.insync.replicas=2`，不要开启压实。
+- **主题检查**　`check_topic` 在部署时核对主题，不合格就返回全部问题。它需要连上 broker，MQ 中断期间重启节点时可以跳过。
+- **主题要求**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader。Redpanda 关闭 write caching。
+- **消息大小**　须满足 `max_record_bytes` < 客户端 `message.max.bytes` ≤ 主题 `max.message.bytes`。三者的默认值已经满足。
 - **积压**　每组未确认的内容达到 1 GiB 时，新单返回 `DownstreamLagging`，撤单照常。达到 2 GiB 时停止应用日志。
 - **加密**　默认不含 TLS 和 SASL，需要时开启 `rdkafka` 的 `ssl` 或 `sasl` feature。
 
-适配器只在模拟集群上测过，尚未验证真实 broker。设置的原因见[设计文档](./DESIGN.zh-CN.md#kafka-适配器)。投递到其他系统时，实现 `DownstreamSink` 和 `DownstreamSession`。
+适配器已在真实的 Kafka 4.4.0 和 Redpanda 26.2.2 三节点集群上测过，结果见[压测报告](./BENCHMARK.zh-CN.md#真实-kafka-和-redpanda)。设置的原因见[设计文档](./DESIGN.zh-CN.md#kafka-适配器)。投递到其他系统时，实现 `DownstreamSink` 和 `DownstreamSession`。
 
 ## 压测
 
@@ -120,6 +122,12 @@ cargo test --locked --release -p match-bench --test snapshot_tcp_install -- --no
 ```bash
 MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 \
   cargo test --locked --release -p match-bench --test cluster wal_tail_restores -- --nocapture
+```
+
+**真实的 Kafka 或 Redpanda**　需要至少三个 broker。用例会创建并删除一个临时主题。
+
+```bash
+MATCH_E2E_KAFKA_BROKERS=broker-1:9092 cargo test --locked -p match-kafka --test kafka -- --ignored
 ```
 
 **独立的 S3 服务**　用 [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html) 替换内置模拟服务。先执行 `pip install 'moto[server]'` 和 `moto_server -H 127.0.0.1 -p 5000`。

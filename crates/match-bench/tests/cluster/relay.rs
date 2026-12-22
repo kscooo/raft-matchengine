@@ -71,27 +71,31 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
     let sent = || mq.0.lock().len();
     let (_, nodes) = start([Voter], eager, |_| mq.clone()).await;
     let [g] = groups(&nodes);
-    let cmds: Vec<_> = (1..=8).map(|id| order(id, Ask)).collect();
-    let mut logs = vec![];
-    for (&cmd, n) in cmds.iter().zip(1..) {
-        logs.push(g.send(cmd).await);
-        wait_until!(sent() == n.min(5));
-    }
-    mq.ack(2);
-    mq.ack(1);
+    let cmds: Vec<_> = (1..=9).map(|id| order(id, Ask)).collect();
+    let mut logs = vec![g.send(cmds[0]).await, g.send(cmds[1]).await];
     sleep(Duration::from_millis(100)).await;
-    assert_eq!((g.watermark().await, sent()), (0, 5));
+    assert_eq!(sent(), 1);
     mq.ack(0);
-    g.confirm(logs[2]).await;
-    wait_until!(sent() == 6);
+    g.confirm(logs[0]).await;
+    for (&cmd, n) in cmds[2..].iter().zip(3..) {
+        logs.push(g.send(cmd).await);
+        wait_until!(sent() == n.min(6));
+    }
+    mq.ack(3);
+    mq.ack(2);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!((g.watermark().await, sent()), (logs[0], 6));
+    mq.ack(1);
+    g.confirm(logs[3]).await;
+    wait_until!(sent() == 7);
     let records: Vec<_> = mq.0.lock().iter().map(|(r, _)| r.clone()).collect();
-    let merged = (records[5].first_log_index, records[5].last_log_index);
-    assert_eq!(merged, (logs[5], logs[7]));
+    let merged = (records[6].first_log_index, records[6].last_log_index);
+    assert_eq!(merged, (logs[6], logs[8]));
     let decoded = records.iter().map(|r| EventBatch::decode(&r.payload));
     let events: Vec<_> = decoded.flat_map(|batch| batch.unwrap().events).collect();
     assert_eq!(events, expected(&cmds));
-    (3..6).for_each(|i| mq.ack(i));
-    g.confirm(logs[7]).await;
+    (4..7).for_each(|i| mq.ack(i));
+    g.confirm(logs[8]).await;
     assert_eq!(g.pending().await, 0);
     stop(nodes).await;
 }

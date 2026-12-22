@@ -261,9 +261,14 @@ struct Lane {
     records: VecDeque<(DownstreamRecord, bool)>,
     sent: usize,
     acked_seq: SeqId,
+    established: bool,
 }
 
 impl Lane {
+    fn window(&self) -> usize {
+        if self.established { MAX_IN_FLIGHT } else { 1 }
+    }
+
     fn seal(&mut self, limit: usize) -> Option<DownstreamRecord> {
         let first = self.queue.front()?;
         let seq = first.events[self.offset].seq();
@@ -390,7 +395,7 @@ impl Relay {
         };
         let mut sent = false;
         for (&contract_id, lane) in &mut self.lanes {
-            if lane.sent == MAX_IN_FLIGHT {
+            if lane.sent == lane.window() {
                 continue;
             }
             if lane.sent == lane.records.len() {
@@ -423,6 +428,7 @@ impl Relay {
         self.retry_delay = MIN_RETRY_DELAY;
         let lane = self.lanes.get_mut(&delivery.contract_id);
         let lane = lane.expect("lane with a record in flight");
+        lane.established = true;
         for (record, acked) in &mut lane.records {
             *acked |= record.last_seq == delivery.last_seq;
         }
@@ -460,6 +466,7 @@ impl Relay {
         self.deliveries.clear();
         for lane in self.lanes.values_mut() {
             lane.sent = 0;
+            lane.established = false;
             lane.records
                 .iter_mut()
                 .for_each(|(_, acked)| *acked = false);
