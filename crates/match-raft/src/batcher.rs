@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::MatchRaft;
 use crate::network::ReplicationObserver;
+use crate::relay::Backlog;
 
 #[derive(Debug, Error)]
 pub enum BatcherError {
@@ -25,6 +26,8 @@ pub enum BatcherError {
     Busy,
     #[error("order waited in the ingress queue past the limit and was not executed")]
     QueueTimeout,
+    #[error("unconfirmed downstream events exceed the limit, new orders are paused")]
+    DownstreamLagging,
     #[error("batcher channel closed")]
     Closed,
     #[error("raft write failed: {0}")]
@@ -66,6 +69,7 @@ pub struct CommandBatcher {
     telemetry: Arc<Telemetry>,
     group: Arc<GroupMetrics>,
     latency: Arc<LatencyHist>,
+    backlog: Arc<Backlog>,
 }
 
 impl PendingCmd {
@@ -258,6 +262,7 @@ impl CommandBatcher {
         config: BatcherConfig,
         telemetry: Arc<Telemetry>,
         observer: Arc<ReplicationObserver>,
+        backlog: Arc<Backlog>,
     ) -> (BTreeMap<ContractId, Self>, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let handles = contracts
@@ -270,6 +275,7 @@ impl CommandBatcher {
                         telemetry: telemetry.clone(),
                         group: observer.metrics.clone(),
                         latency: observer.metrics.contract(contract_id),
+                        backlog: backlog.clone(),
                     },
                 )
             })
@@ -297,6 +303,12 @@ impl CommandBatcher {
                     .future_timestamp_rejected
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(BatcherError::FutureTimestamp);
+            }
+            if self.backlog.rejects_orders() {
+                self.group
+                    .downstream_lagging_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BatcherError::DownstreamLagging);
             }
         }
         let (reply, rx) = oneshot::channel();

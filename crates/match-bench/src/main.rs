@@ -466,7 +466,7 @@ async fn run_bench(
     let relay_cfg = RelayConfig {
         watermark_batch_interval: 32,
         watermark_time_interval: Duration::from_millis(20),
-        enable_watermark_writeback: true,
+        ..Default::default()
     };
 
     let res_before = ResourceSnapshot::capture();

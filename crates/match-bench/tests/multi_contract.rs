@@ -53,7 +53,7 @@ async fn multi_raft_four_contracts_converge_over_tcp() {
             opts.relay_config = RelayConfig {
                 watermark_batch_interval: 2,
                 watermark_time_interval: Duration::from_millis(15),
-                enable_watermark_writeback: true,
+                ..Default::default()
             };
             node.add_contract_group(opts, Some(sinks[&contract_id].clone()), None)
                 .await

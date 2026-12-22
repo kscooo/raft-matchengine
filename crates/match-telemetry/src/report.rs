@@ -144,8 +144,8 @@ impl BenchSummary {
                 .wal_by_group
                 .get(id)
                 .map_or_else(|| "n/a".to_owned(), |w| w.sync_count.to_string());
-            out.push_str(&format!("Group {id} | batches {} | mean cmds {:.2} | mean entries {:.2} | write p99 {} | first RPC p99 {} | RPC p99 {} | WAL syncs {} | WAL flush p99 {} | commit-to-apply p99 {} | write errors {} | future timestamps {} | queue timeouts {}\n",
-                group.batch_size.count,group.batch_size.mean,group.entries_per_batch.mean,fmt_ns(group.raft_write_ns.p99),fmt_ns(group.submit_to_first_rpc_ns.p99),fmt_ns(group.replication_rpc_ns.p99),wal,fmt_ns(group.wal_flush_ns.p99),fmt_ns(group.commit_to_apply_ns.p99),group.write_errors,group.future_timestamp_rejected,group.queue_timeout_rejected));
+            out.push_str(&format!("Group {id} | batches {} | mean cmds {:.2} | mean entries {:.2} | write p99 {} | first RPC p99 {} | RPC p99 {} | WAL syncs {} | WAL flush p99 {} | commit-to-apply p99 {} | write errors {} | future timestamps {} | queue timeouts {} | downstream lagging {} | downstream backlog peak {:.1} MB | downstream session failures {}\n",
+                group.batch_size.count,group.batch_size.mean,group.entries_per_batch.mean,fmt_ns(group.raft_write_ns.p99),fmt_ns(group.submit_to_first_rpc_ns.p99),fmt_ns(group.replication_rpc_ns.p99),wal,fmt_ns(group.wal_flush_ns.p99),fmt_ns(group.commit_to_apply_ns.p99),group.write_errors,group.future_timestamp_rejected,group.queue_timeout_rejected,group.downstream_lagging_rejected,group.downstream_backlog_peak_bytes as f64 / (1024.0 * 1024.0),group.downstream_session_failures));
             for (contract, h) in &group.contract_submit_ns {
                 out.push_str(&format!(
                     "  Contract {contract} | replies {} | submit p99 {}",

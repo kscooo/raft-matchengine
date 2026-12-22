@@ -68,7 +68,7 @@ async fn learners_offload_snapshots_and_market_data_without_affecting_quorum() {
         opts.relay_config = RelayConfig {
             watermark_batch_interval: 5,
             watermark_time_interval: Duration::from_millis(15),
-            enable_watermark_writeback: true,
+            ..Default::default()
         };
         let md_opt = if role == NodeRole::MarketDataLearner {
             Some(md_sink.clone())

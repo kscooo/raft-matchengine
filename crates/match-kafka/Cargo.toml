@@ -1,0 +1,18 @@
+[package]
+name = "match-kafka"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+match-core.workspace = true
+match-raft.workspace = true
+rdkafka.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+match-telemetry.workspace = true
+match-wire.workspace = true
+openraft.workspace = true
+tokio.workspace = true

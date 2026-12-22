@@ -18,11 +18,12 @@ use openraft::type_config::alias::WatchReceiverOf;
 use openraft::{EntryPayload, OptionalSend, RaftMetrics, RaftSnapshotBuilder};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::config::{
     GroupId, LogId, NodeId, Snapshot, SnapshotData, SnapshotMeta, StoredMembership, TypeConfig,
 };
+use crate::relay::RelaySender;
 use crate::storage::recovery::RecoveryLog;
 use crate::storage::snapshot::{SnapshotChannel, StoredSnapshot};
 use crate::storage::traced_log::CommitTimes;
@@ -40,13 +41,30 @@ pub enum NodeRole {
     MarketDataLearner,
 }
 
-#[derive(Debug, Clone)]
-pub struct DownstreamBatch {
+pub(crate) struct DownstreamBatch {
     pub leader_term: u64,
     pub log_index: u64,
     pub contract_id: ContractId,
-    pub trace_batch_id: u64,
+    pub bytes: u64,
     pub events: Arc<[MatchEvent]>,
+}
+
+impl DownstreamBatch {
+    fn new(
+        leader_term: u64,
+        log_index: u64,
+        contract_id: ContractId,
+        commands: &[MatchCommand],
+        events: Arc<[MatchEvent]>,
+    ) -> Self {
+        Self {
+            leader_term,
+            log_index,
+            contract_id,
+            bytes: (size_of_val(commands) + size_of_val(&*events)) as u64,
+            events,
+        }
+    }
 }
 
 struct PendingBatch {
@@ -98,7 +116,7 @@ pub struct MatchStateMachine {
     pub(crate) commits: Option<Arc<Mutex<CommitTimes>>>,
     group_metrics: Arc<GroupMetrics>,
     inner: Arc<Mutex<StateMachineInner>>,
-    relay_tx: Option<mpsc::Sender<DownstreamBatch>>,
+    relay_tx: Option<RelaySender>,
     md_sink: Option<MarketDataSink>,
     telemetry: Arc<Telemetry>,
     trace: Arc<WriteTrace>,
@@ -108,7 +126,7 @@ impl MatchStateMachine {
     pub(crate) fn new(
         node_id: NodeId,
         options: &crate::GroupOptions,
-        relay_tx: Option<mpsc::Sender<DownstreamBatch>>,
+        relay_tx: Option<RelaySender>,
         md_sink: Option<MarketDataSink>,
         telemetry: Arc<Telemetry>,
         trace: Arc<WriteTrace>,
@@ -475,13 +493,13 @@ impl MatchStateMachine {
         let downstream = if let Some(leader_term) = leader_term
             && !inner.event_buf.is_empty()
         {
-            Some(DownstreamBatch {
+            Some(DownstreamBatch::new(
                 leader_term,
                 log_index,
                 contract_id,
-                trace_batch_id,
-                events: inner.event_buf.as_slice().into(),
-            })
+                commands,
+                inner.event_buf.as_slice().into(),
+            ))
         } else {
             None
         };
@@ -520,13 +538,13 @@ impl MatchStateMachine {
                 p.events = batch.map(|b| b.events);
             }
             if let Some(events) = &p.events {
-                batches.push(DownstreamBatch {
-                    leader_term: term,
-                    log_index: p.index,
-                    contract_id: p.contract_id,
-                    trace_batch_id: 0,
-                    events: events.clone(),
-                });
+                batches.push(DownstreamBatch::new(
+                    term,
+                    p.index,
+                    p.contract_id,
+                    &p.commands,
+                    events.clone(),
+                ));
             }
         }
         inner.pending = pending;
@@ -790,9 +808,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
 
             if let Some(tx) = &self.relay_tx {
                 for batch in to_relay {
-                    tx.send(batch).await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "Relay channel closed")
-                    })?;
+                    tx.send(batch).await?;
                 }
             }
 

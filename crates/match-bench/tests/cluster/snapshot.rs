@@ -178,7 +178,8 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
         std::fs::remove_file(&file).unwrap();
     }
 
-    opts.relay_channel_capacity = 1;
+    opts.relay_config.order_reject_bytes = 1;
+    opts.relay_config.apply_stall_bytes = 1;
     let mut restarted = node(1, &router);
     let fresh = Sink::new(sink.downstream.clone());
     let g = timeout(
@@ -798,8 +799,8 @@ async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
 
     struct Ack(AtomicBool);
     impl DownstreamSink for Ack {
-        fn deliver(&self, _: &DownstreamBatch) -> bool {
-            self.0.load(Ordering::Acquire)
+        fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+            Ok(Session::boxed(move |_| self.0.load(Ordering::Acquire)))
         }
     }
 

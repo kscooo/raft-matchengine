@@ -40,7 +40,7 @@ async fn leader_failover_drains_pending_with_zero_downstream_loss() {
         opts.relay_config = RelayConfig {
             watermark_batch_interval: 1,
             watermark_time_interval: Duration::from_millis(10),
-            enable_watermark_writeback: true,
+            ..Default::default()
         };
         let g = node
             .add_contract_group(

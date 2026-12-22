@@ -16,7 +16,7 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
   - One or more contracts per Raft group. Nodes talk over gRPC (`tonic`), with dedicated heartbeat and snapshot connections shared by all groups. The in-memory router supports fault injection.
   - Per-contract tick and quantity rules, exact recent-order deduplication with a 64-bit Roaring bitmap, and `u128` aggregate depth. Market orders execute as protected IOC orders.
   - **Append-only segmented WAL** powered by `raft-log` (`0.4.8`) with configurable group commit (`flush_batch_wait`), plus an in-memory log baseline (`MemLogStore`) for A/B comparison.
-  - **Ordered, at-least-once delivery**. The Relay retries a failed batch before reading the next one. A new Leader replays unconfirmed inputs in order. Downstream consumers must deduplicate by `(contract_id, seq)`.
+  - **Ordered, at-least-once delivery**. The Relay merges the events of each contract into messages, keeps up to five in flight and confirms only a contiguous log prefix. After a failure it resends from the first unconfirmed message. A new Leader replays unconfirmed inputs in order. Downstream consumers must deduplicate by `(contract_id, seq)`.
   - **One live book per contract on the Leader**. The Leader matches committed batches immediately and retains unconfirmed inputs. An applied MQ watermark releases those inputs without executing them again.
   - **Snapshot recovery**. Voting Followers and `SnapshotLearner` execute through the replicated MQ watermark. Only `SnapshotLearner` builds snapshots. It decodes and validates the exact bytes before saving or publishing them. Voters reuse those bytes and Raft metadata without rebuilding the live book. WAL groups persist a local copy before log compaction.
   - **Market data**. `MarketDataLearner` executes committed commands immediately and publishes trades and book deltas via `MarketDataSink`.
@@ -27,17 +27,38 @@ See the [design](./DESIGN.md), [WAL benchmark report](./BENCHMARK.md) and [per-r
 
 ## Contracts and groups
 
-`GroupOptions::default_for(contract_id, role, storage)` assigns one contract to a group with the same ID. Use `GroupOptions::for_contracts(group_id, role, storage, rules)` to place several contracts in one group. All replicas of a group must agree on the mapping and rules. Create groups with `add_contract_group` and initialize each group once with `bootstrap_group`. A voter needs an explicit downstream sink. The benchmark opts into `NoopDownstream`.
+`GroupOptions::default_for(contract_id, role, storage)` assigns one contract to a group with the same ID. Use `GroupOptions::for_contracts(group_id, role, storage, rules)` to place several contracts in one group. All replicas of a group must agree on the mapping and rules. Create groups with `add_contract_group` and initialize each group once with `bootstrap_group`. A voter needs an explicit downstream sink that has a destination for every contract in the group. The benchmark opts into `NoopDownstream`. See [Downstream delivery](#downstream-delivery) for Kafka.
 
 Submit with `node.submit(contract_id, command)`. Inspect `response.rejection` for the individual business outcome. The group owns one log, one ordered Relay, one watermark and one snapshot. Each contract owns its book, sequence and recent order IDs. Reuse the original order ID and trusted timestamp on retries. The deduplication window covers the current minute plus ten preceding minutes of replicated order time.
 
 All contracts in a group share one bounded queue. One `client_write_many` call carries one log entry per represented contract. FIFO is scoped to a contract. After a leadership change only a prefix may survive. The receiving node rejects limit and market orders more than five seconds ahead of its Unix clock with `FutureTimestamp` before enqueueing them. This limit is fixed. A limit or market order that waits in the queue longer than `BatcherConfig::max_queue_wait`, five seconds by default, returns `QueueTimeout` before it reaches the log. That attempt did not execute and did not register its order ID. Cancels never expire. Replaying committed entries never checks the wall clock.
 
-Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. An MQ outage for any contract blocks subsequent deliveries in that group.
+Use `node.group_for(contract_id)` for business routing and `node.group(group_id)` for consensus operations. A shared group requires an explicit contract ID for orders and depth. A contract whose MQ partition is unavailable holds back the watermark of its whole group. Other contracts in the group keep delivering until the backlog limit is reached.
 
 Start each experiment with a fresh WAL root and, if used, a separate S3 prefix. The node directory holds `group.meta`, `snapshot.bin` and a separate `wal/` for log segments. Startup checks the node, role, group and rules recorded in `group.meta`. It rejects unmarked non-empty directories and missing segment directories.
 
 Group configuration version **5** covers the STP policy, the FOK preflight limit and the per-user open order limit. The configuration must match before replay or snapshot installation.
+
+## Downstream delivery
+
+`match-kafka` delivers to any broker that speaks the Kafka protocol, such as Kafka, Redpanda or AutoMQ. Each contract is written to one fixed partition.
+
+```rust
+let mut client = ClientConfig::new();
+client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
+let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]));
+node.add_contract_group(opts, Some(kafka), None).await?;
+```
+
+The adapter always sets `enable.idempotence=true`, `enable.gapless.guarantee=true`, `acks=all`, `message.timeout.ms=0` and `linger.ms=0`. Every other client setting comes from the caller. The build omits TLS and SASL. Enable the `ssl` or `sasl` feature of `rdkafka` if the brokers require them.
+
+- **Messages**. Each value is a Protobuf `EventBatch`, defined in [events.proto](./crates/match-wire/proto/events.proto). The sequence of event `i`, counted from zero, is `first_seq + i`. Rust consumers can use `match_wire::EventBatch::decode`.
+- **Consumers**. Process an event when its `seq` is the last one plus one. Skip it when `seq` is not greater than the last one. Stop and alert on a gap. A message can start with events you have already seen, so check every event.
+- **Message size**. `RelayConfig::max_record_bytes` defaults to 900,000. The client's `message.max.bytes` and the topic's `max.message.bytes` must both be larger. Raise all three for brokers with write latencies of hundreds of milliseconds.
+- **Topics**. Use three replicas with `min.insync.replicas=2`. Do not enable compaction. Messages carry no key.
+- **Backlog limits**. When unconfirmed events and their commands reach `order_reject_bytes`, 1 GiB per group by default, new limit and market orders return `DownstreamLagging` before they reach the log. Cancels keep running. At `apply_stall_bytes`, 2 GiB by default, the group stops applying log entries until the broker confirms more.
+
+The adapter has been tested against librdkafka's mock cluster, not against a real broker. See [DESIGN.md](./DESIGN.md#kafka-协议适配器) for the reasons behind these settings and the measured throughput. Implement `DownstreamSink` and `DownstreamSession` from `match-raft` to deliver elsewhere.
 
 ## Self-trade prevention and open orders
 
@@ -105,10 +126,10 @@ Requires Rust `1.88+` (Edition 2024).
 
 ### 1. Run the E2E tests
 
-The default E2E suite runs a loopback HTTP service that emulates S3 GET, PUT, ETags and conditional writes. It needs no AWS account, external storage or Docker. See [the scenario matrix](./DESIGN.md#23-e2e-验证).
+The default E2E suite runs a loopback HTTP service that emulates S3 GET, PUT, ETags and conditional writes. The Kafka tests run against librdkafka's built-in mock cluster. The suite needs no AWS account, external storage, broker or Docker. Building `match-kafka` compiles the bundled librdkafka and needs a C compiler and `make`. See [the scenario matrix](./DESIGN.md#23-e2e-验证).
 
 ```bash
-cargo test --locked -p match-bench --test '*'
+cargo test --locked -p match-bench -p match-kafka --test '*'
 ```
 
 For the million-order recovery check, use a release build. The test requires one successful installation RPC, Leader acknowledgement, replay of a later order and a matching state hash after restart. Set `MATCH_E2E_SNAPSHOT_ORDERS` to change the order count. To probe a shorter deadline, set `MATCH_E2E_INSTALL_TIMEOUT_MS=200`. A retry fails the check even if the receiver eventually catches up.
@@ -218,5 +239,7 @@ CRITERION_HOME="$PWD/target/criterion" cargo bench --locked -p match-core \
 |---|---|
 | `crates/match-telemetry` | Monotonic clock, `HdrHistogram` phase metrics, pre-allocated `WriteTrace`, `getrusage`, waterfall & A/B diff reporting |
 | `crates/match-core` | Pure synchronous, deterministic order book (`BTreeMap` + 64B `OrderPool` + `FxHashMap`), snapshots, SHA-256 state hash |
+| `crates/match-wire` | Protobuf definition and codec for downstream events |
 | `crates/match-raft` | OpenRaft `0.10` integration, `WalLogStore`/`MemLogStore`/`TracedLogStore`, `MatchStateMachine`, `Relay`, `CommandBatcher`, `MultiRaftNode`, `InMemoryRouter` & `GrpcRouter` |
+| `crates/match-kafka` | Kafka protocol adapter for the Relay, with E2E tests against a mock cluster |
 | `crates/match-bench` | CLI (`demo`, `bench`, `compare`), workload generator, and E2E integration tests (`bench_report`, `cluster`, `failover_watermark`, `grpc_transport`, `learner_snapshot`, `multi_contract`, `snapshot_tcp_install`) |

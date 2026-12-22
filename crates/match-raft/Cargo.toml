@@ -11,6 +11,7 @@ bytes.workspace = true
 futures.workspace = true
 match-core.workspace = true
 match-telemetry.workspace = true
+match-wire.workspace = true
 memmap2.workspace = true
 object_store.workspace = true
 openraft.workspace = true

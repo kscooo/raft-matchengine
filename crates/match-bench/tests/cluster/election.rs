@@ -238,6 +238,7 @@ async fn re_elected_leader_resends_retained_events_without_executing_twice() {
         let sink = Sink::new(downstream.clone());
         let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
         opts.relay_config.watermark_batch_interval = 1;
+        opts.relay_config.max_record_bytes = 1;
         let g = n
             .add_contract_group(opts, Some(sink.clone()), None)
             .await

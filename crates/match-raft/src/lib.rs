@@ -14,6 +14,9 @@ pub use multi_raft::{
 };
 pub use network::grpc::{GrpcRouter, spawn_grpc_server};
 pub use network::memory::InMemoryRouter;
-pub use relay::{DownstreamSink, MemoryDownstream, NoopDownstream, RelayConfig, spawn_relay};
-pub use state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};
+pub use relay::{
+    DeliveryFuture, DownstreamRecord, DownstreamSession, DownstreamSink, MemoryDownstream,
+    NoopDownstream, RelayConfig,
+};
+pub use state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
 pub use storage::{FlushObserver, MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};

@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/match-telemetry",
     "crates/match-core",
+    "crates/match-wire",
     "crates/match-raft",
+    "crates/match-kafka",
     "crates/match-bench",
 ]
 
@@ -30,9 +32,11 @@ object_store = { version = "0.12.5", default-features = false, features = ["aws"
 openraft = { version = "0.10.2", features = ["serde", "tokio-rt", "type-alias"] }
 parking_lot = "0.12"
 prost = "0.14"
+prost-build = { version = "0.14", default-features = false }
 protox = "0.10"
 raft-log = "0.4.8"
 rand = "0.8"
+rdkafka = { version = "0.40", default-features = false, features = ["tokio"] }
 rmp-serde = "1.3"
 roaring = "0.11"
 rustc-hash = "2.1"
@@ -52,6 +56,7 @@ zstd = { version = "0.14", default-features = false }
 
 match-telemetry = { path = "crates/match-telemetry" }
 match-core = { path = "crates/match-core" }
+match-wire = { path = "crates/match-wire" }
 match-raft = { path = "crates/match-raft" }
 
 [profile.release]

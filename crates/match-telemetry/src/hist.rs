@@ -102,6 +102,10 @@ pub struct GroupMetrics {
     pub write_errors: AtomicU64,
     pub future_timestamp_rejected: AtomicU64,
     pub queue_timeout_rejected: AtomicU64,
+    pub downstream_lagging_rejected: AtomicU64,
+    pub downstream_backlog_bytes: AtomicU64,
+    pub downstream_backlog_peak_bytes: AtomicU64,
+    pub downstream_session_failures: AtomicU64,
     contracts: Mutex<BTreeMap<u32, Arc<LatencyHist>>>,
 }
 
@@ -129,6 +133,14 @@ pub struct GroupSnapshot {
     pub future_timestamp_rejected: u64,
     #[serde(default)]
     pub queue_timeout_rejected: u64,
+    #[serde(default)]
+    pub downstream_lagging_rejected: u64,
+    #[serde(default)]
+    pub downstream_backlog_bytes: u64,
+    #[serde(default)]
+    pub downstream_backlog_peak_bytes: u64,
+    #[serde(default)]
+    pub downstream_session_failures: u64,
     pub contract_submit_ns: BTreeMap<u32, HistStats>,
 }
 
@@ -150,6 +162,10 @@ impl Default for GroupMetrics {
             write_errors: AtomicU64::new(0),
             future_timestamp_rejected: AtomicU64::new(0),
             queue_timeout_rejected: AtomicU64::new(0),
+            downstream_lagging_rejected: AtomicU64::new(0),
+            downstream_backlog_bytes: AtomicU64::new(0),
+            downstream_backlog_peak_bytes: AtomicU64::new(0),
+            downstream_session_failures: AtomicU64::new(0),
             contracts: Mutex::default(),
         }
     }
@@ -181,6 +197,12 @@ impl GroupMetrics {
             write_errors: self.write_errors.load(Ordering::Relaxed),
             future_timestamp_rejected: self.future_timestamp_rejected.load(Ordering::Relaxed),
             queue_timeout_rejected: self.queue_timeout_rejected.load(Ordering::Relaxed),
+            downstream_lagging_rejected: self.downstream_lagging_rejected.load(Ordering::Relaxed),
+            downstream_backlog_bytes: self.downstream_backlog_bytes.load(Ordering::Relaxed),
+            downstream_backlog_peak_bytes: self
+                .downstream_backlog_peak_bytes
+                .load(Ordering::Relaxed),
+            downstream_session_failures: self.downstream_session_failures.load(Ordering::Relaxed),
             contract_submit_ns: self
                 .contracts
                 .lock()

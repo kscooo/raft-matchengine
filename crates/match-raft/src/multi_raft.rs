@@ -9,15 +9,14 @@ use match_telemetry::{Telemetry, WalFlushSummary, WriteTrace};
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, ServerState, SnapshotPolicy};
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::batcher::{BatcherConfig, BatcherError, CommandBatcher};
 use crate::config::{GroupId, MatchRaft, NodeId, TypeConfig};
 use crate::network::grpc::{DispatchTable, DispatchTarget};
 use crate::network::{GroupNetworkFactory, GroupRouter, ReplicationObserver};
-use crate::relay::{DownstreamSink, RelayConfig, spawn_relay};
-use crate::state_machine::{DownstreamBatch, MarketDataSink, MatchStateMachine, NodeRole};
+use crate::relay::{Backlog, DownstreamSink, RelayConfig, RelaySender, spawn_relay};
+use crate::state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
 use crate::storage::recovery::RecoveryLog;
 use crate::storage::traced_log::AppendStartMap;
 use crate::storage::{MemLogStore, S3Snapshots, TracedLogStore, WalLogStore};
@@ -48,7 +47,6 @@ pub struct GroupOptions {
     pub install_snapshot_timeout_ms: u64,
     pub snapshot_schedule: Option<SnapshotSchedule>,
     pub max_in_snapshot_log_to_keep: u64,
-    pub relay_channel_capacity: usize,
     pub relay_config: RelayConfig,
     pub batcher_config: BatcherConfig,
 }
@@ -82,7 +80,6 @@ impl GroupOptions {
             install_snapshot_timeout_ms: 5_000,
             snapshot_schedule: Some(SnapshotSchedule::default()),
             max_in_snapshot_log_to_keep: 100,
-            relay_channel_capacity: 4096,
             relay_config: RelayConfig::default(),
             batcher_config: BatcherConfig::default(),
         }
@@ -200,13 +197,23 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             opts.role != NodeRole::Voter || downstream.is_some(),
             "voter requires an explicit downstream sink"
         );
+        if let Some(sink) = &downstream {
+            for &contract in opts.contracts.keys() {
+                anyhow::ensure!(
+                    sink.supports(contract),
+                    "downstream has no destination for contract {contract}"
+                );
+            }
+        }
         anyhow::ensure!(
             opts.batcher_config.queue_capacity > 0
                 && opts.batcher_config.max_batch_size > 0
                 && opts.batcher_config.max_batch_wait < opts.batcher_config.max_queue_wait
-                && opts.relay_channel_capacity > 0
-                && !opts.relay_config.watermark_time_interval.is_zero(),
-            "invalid queue limits or watermark interval"
+                && !opts.relay_config.watermark_time_interval.is_zero()
+                && opts.relay_config.max_record_bytes > 0
+                && opts.relay_config.order_reject_bytes > 0
+                && opts.relay_config.order_reject_bytes <= opts.relay_config.apply_stall_bytes,
+            "invalid queue or relay limits"
         );
         anyhow::ensure!(
             opts.install_snapshot_timeout_ms > 0,
@@ -234,8 +241,9 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             .validate()?,
         );
 
+        let backlog = Backlog::new(&opts.relay_config, self.telemetry.group(group_id));
         let (relay_tx, relay_rx) = if opts.role == NodeRole::Voter {
-            let (tx, rx) = mpsc::channel::<DownstreamBatch>(opts.relay_channel_capacity);
+            let (tx, rx) = RelaySender::channel(backlog.clone());
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -338,8 +346,10 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         if let (Some(rx), Some(sink)) = (relay_rx, downstream) {
             bg_tasks.push(spawn_relay(
                 raft.clone(),
+                group_id,
                 rx,
                 sink,
+                backlog.clone(),
                 opts.relay_config,
                 self.telemetry.clone(),
             ));
@@ -362,6 +372,7 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             opts.batcher_config,
             self.telemetry.clone(),
             observer,
+            backlog,
         );
         bg_tasks.push(batcher_task);
         for &contract_id in opts.contracts.keys() {

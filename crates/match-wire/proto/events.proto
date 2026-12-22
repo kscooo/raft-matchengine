@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package exchange.events.v1;
+
+message EventBatch {
+  uint32 contract_id = 1;
+  uint64 first_seq = 2;
+  uint64 leader_term = 3;
+  uint64 first_log_index = 4;
+  uint64 last_log_index = 5;
+  repeated Event events = 6;
+}
+
+message Event {
+  oneof kind {
+    OrderAccepted order_accepted = 1;
+    OrderRejected order_rejected = 2;
+    TradeExecuted trade_executed = 3;
+    OrderCanceled order_canceled = 4;
+    BookLevelDelta book_level_delta = 5;
+  }
+}
+
+message OrderAccepted {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  Side side = 3;
+  sint64 price = 4;
+  uint64 resting_qty = 5;
+}
+
+message OrderRejected {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  RejectReason reason = 3;
+}
+
+message TradeExecuted {
+  uint64 maker_order_id = 1;
+  uint64 maker_user_id = 2;
+  uint64 taker_order_id = 3;
+  uint64 taker_user_id = 4;
+  Side taker_side = 5;
+  sint64 price = 6;
+  uint64 qty = 7;
+  uint64 maker_remaining = 8;
+}
+
+message OrderCanceled {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  uint64 canceled_qty = 3;
+  CancelReason reason = 4;
+}
+
+message BookLevelDelta {
+  Side side = 1;
+  sint64 price = 2;
+  uint64 total_qty_low = 3;
+  uint64 total_qty_high = 4;
+  uint32 order_count = 5;
+}
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BID = 1;
+  SIDE_ASK = 2;
+}
+
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_INVALID_PRICE = 1;
+  REJECT_REASON_INVALID_QTY = 2;
+  REJECT_REASON_DUPLICATE_ORDER_ID = 3;
+  REJECT_REASON_ORDER_NOT_FOUND = 4;
+  REJECT_REASON_UNAUTHORIZED_CANCEL = 5;
+  REJECT_REASON_POST_ONLY_WOULD_CROSS = 6;
+  REJECT_REASON_FOK_INSUFFICIENT_LIQUIDITY = 7;
+  REJECT_REASON_NO_COUNTERPARTY_LIQUIDITY = 8;
+  REJECT_REASON_INVALID_SLIPPAGE = 9;
+  REJECT_REASON_NOTIONAL_TOO_SMALL = 10;
+  REJECT_REASON_STALE_ORDER = 11;
+  REJECT_REASON_MAKER_LIMIT_EXCEEDED = 12;
+  REJECT_REASON_OPEN_ORDER_LIMIT_EXCEEDED = 13;
+}
+
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  CANCEL_REASON_USER_REQUEST = 1;
+  CANCEL_REASON_IOC_REMAINDER = 2;
+  CANCEL_REASON_SELF_TRADE_PREVENTION = 3;
+  CANCEL_REASON_OPEN_ORDER_LIMIT_EXCEEDED = 4;
+}

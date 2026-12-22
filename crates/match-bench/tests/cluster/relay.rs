@@ -1,12 +1,12 @@
 use super::*;
 use match_raft::BatcherError;
+use tokio::sync::oneshot;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     let sink = Sink::new(MemoryDownstream::new());
     let mut n = node(1, &InMemoryRouter::new(Telemetry::new()));
     let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
-    opts.relay_channel_capacity = 1;
     opts.relay_config.watermark_batch_interval = 1;
     n.add_contract_group(opts, Some(sink.clone()), None)
         .await
@@ -26,23 +26,17 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     sink.blocked.store(true, Ordering::SeqCst);
     let second = submit(g, cmds[1]).await;
     let third = submit(g, cmds[2]).await;
-    let batcher = g.batcher(1).unwrap().clone();
-    let fourth = tokio::spawn(async move { batcher.submit(cmds[3]).await.unwrap() });
-    wait_until!(
-        g.state_machine.book_applied_index().await > third && sink.attempts.lock().len() >= 5
-    );
+    let fourth = submit(g, cmds[3]).await;
+    wait_until!(sink.attempts.lock().len() >= 5);
     assert!(sink.attempts.lock()[1..].iter().all(|&idx| idx == second));
     assert_eq!(g.state_machine.confirmed_watermark().await, first);
     assert_eq!(sink.downstream.snapshot_events(), expected(&cmds[..1]));
 
     sink.blocked.store(false, Ordering::SeqCst);
-    let fourth = timeout(WAIT, fourth)
-        .await
-        .unwrap()
-        .unwrap()
-        .applied_log_index;
     wait_until!(g.state_machine.confirmed_watermark().await == fourth);
-    assert!(sink.attempts.lock().ends_with(&[second, third, fourth]));
+    let mut attempts = sink.attempts.lock().clone();
+    attempts.dedup();
+    assert!(attempts.starts_with(&[first, second, third]) && attempts.is_sorted());
     assert_eq!(sink.downstream.snapshot_events(), expected(&cmds[..4]));
 
     sink.blocked.store(true, Ordering::SeqCst);
@@ -53,38 +47,188 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     wait_until!(g.state_machine.confirmed_watermark().await == last);
     assert_eq!(sink.downstream.snapshot_events(), expected(&cmds));
     assert_eq!(sink.downstream.duplicate_event_count(), 0);
+    assert!(n.telemetry.snapshot().groups[&1].downstream_session_failures >= 5);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix() {
+    #[derive(Default)]
+    struct Manual(Mutex<Vec<(DownstreamRecord, Option<oneshot::Sender<()>>)>>);
+    impl Manual {
+        fn len(&self) -> usize {
+            self.0.lock().len()
+        }
+        fn ack(&self, i: usize) {
+            self.0.lock()[i].1.take().unwrap().send(()).unwrap();
+        }
+    }
+    struct ManualSession(Arc<Manual>);
+    impl DownstreamSink for Manual {
+        fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+            Ok(Box::new(ManualSession(self)))
+        }
+    }
+    impl DownstreamSession for ManualSession {
+        fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
+            let (tx, rx) = oneshot::channel();
+            self.0.0.lock().push((record, Some(tx)));
+            Box::pin(async move { Ok(rx.await?) })
+        }
+    }
+
+    let mq = Arc::new(Manual::default());
+    let mut n = node(1, &InMemoryRouter::new(Telemetry::new()));
+    let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
+    opts.relay_config.watermark_batch_interval = 1;
+    n.add_contract_group(opts, Some(mq.clone()), None)
+        .await
+        .unwrap();
+    bootstrap(&n).await;
+    let g = n.group(1).unwrap();
+    let cmds: Vec<_> = (1..=8).map(|id| order(id, Side::Ask)).collect();
+    let mut logs = Vec::new();
+    for (i, &cmd) in cmds.iter().enumerate() {
+        logs.push(submit(g, cmd).await);
+        wait_until!(mq.len() == (i + 1).min(5));
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(mq.len(), 5);
+
+    mq.ack(2);
+    mq.ack(1);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(g.state_machine.confirmed_watermark().await, 0);
+    assert_eq!(mq.len(), 5);
+    mq.ack(0);
+    wait_until!(g.state_machine.confirmed_watermark().await == logs[2]);
+    wait_until!(mq.len() == 6);
+    {
+        let sent = mq.0.lock();
+        let merged = &sent[5].0;
+        assert_eq!(
+            (merged.first_log_index, merged.last_log_index),
+            (logs[5], logs[7])
+        );
+        let events: Vec<_> = sent
+            .iter()
+            .flat_map(|(r, _)| match_wire::EventBatch::decode(&r.payload).unwrap().events)
+            .collect();
+        assert_eq!(events, expected(&cmds));
+    }
+    for i in 3..6 {
+        mq.ack(i);
+    }
+    wait_until!(g.state_machine.confirmed_watermark().await == logs[7]);
+    assert_eq!(g.state_machine.pending_len().await, 0);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_limit() {
+    let sink = Sink::new(MemoryDownstream::new());
+    let mut n = node(1, &InMemoryRouter::new(Telemetry::new()));
+    let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
+    opts.relay_config.order_reject_bytes = 300;
+    opts.relay_config.apply_stall_bytes = 2_000;
+    n.add_contract_group(opts, Some(sink.clone()), None)
+        .await
+        .unwrap();
+    bootstrap(&n).await;
+    let g = n.group(1).unwrap();
+    let cancel = |id| MatchCommand::CancelOrder {
+        order_id: id,
+        user_id: id,
+    };
+    let mut cmds = vec![
+        order(1, Side::Ask),
+        order(2, Side::Ask),
+        order(3, Side::Ask),
+    ];
+    let mut last = 0;
+    for &cmd in &cmds[..1] {
+        last = submit(g, cmd).await;
+    }
+    wait_until!(g.state_machine.confirmed_watermark().await == last);
+    sink.blocked.store(true, Ordering::SeqCst);
+    for &cmd in &cmds[1..] {
+        submit(g, cmd).await;
+    }
+    assert!(matches!(
+        g.submit(order(4, Side::Bid)).await,
+        Err(BatcherError::DownstreamLagging)
+    ));
+    for id in 1..=2 {
+        cmds.push(cancel(id));
+        submit(g, cancel(id)).await;
+    }
+    assert_eq!(g.state_machine.active_orders().await, 1);
+    assert_eq!(g.state_machine.confirmed_watermark().await, last);
+
+    let batcher = g.batcher(1).unwrap().clone();
+    let repeated = tokio::spawn(async move {
+        for _ in 0..20 {
+            batcher.submit(cancel(1)).await.unwrap();
+        }
+    });
+    cmds.extend([cancel(1); 20]);
+    let backlog = || n.telemetry.snapshot().groups[&1].downstream_backlog_bytes;
+    wait_until!(backlog() >= 2_000);
+    sleep(Duration::from_millis(200)).await;
+    assert!(!repeated.is_finished());
+
+    sink.blocked.store(false, Ordering::SeqCst);
+    timeout(WAIT, repeated).await.unwrap().unwrap();
+    wait_until!(backlog() == 0);
+    cmds.push(order(4, Side::Bid));
+    last = submit(g, cmds[cmds.len() - 1]).await;
+    wait_until!(g.state_machine.confirmed_watermark().await == last);
+    assert_eq!(sink.downstream.snapshot_events(), expected(&cmds));
+    assert_eq!(sink.downstream.duplicate_event_count(), 0);
+    let metrics = &n.telemetry.snapshot().groups[&1];
+    assert_eq!(metrics.downstream_lagging_rejected, 1);
+    assert_eq!(metrics.write_errors, 0);
     n.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() {
     let sink = Sink::new(MemoryDownstream::new());
-    let mut n = node(1, &InMemoryRouter::new(Telemetry::new()));
-    let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
-    opts.relay_channel_capacity = 1;
-    opts.batcher_config.max_queue_wait = Duration::from_secs(2);
-    n.add_contract_group(opts, Some(sink.clone()), None)
+    let router = InMemoryRouter::new(Telemetry::new());
+    let mut nodes = Vec::new();
+    for id in 1..=2 {
+        let mut n = node(id, &router);
+        let mut opts = GroupOptions::default_for(1, NodeRole::Voter, StorageMode::Memory);
+        opts.batcher_config.max_queue_wait = Duration::from_secs(2);
+        let g = n
+            .add_contract_group(opts, Some(sink.clone()), None)
+            .await
+            .unwrap();
+        g.raft.runtime_config().elect(id == 1);
+        router.register(id, 1, g.raft.clone());
+        nodes.push(n);
+    }
+    let voters = (1..=2)
+        .map(|id| (id, BasicNode::new(format!("n{id}"))))
+        .collect();
+    nodes[0]
+        .bootstrap_group(1, voters, BTreeMap::new())
         .await
         .unwrap();
-    bootstrap(&n).await;
+    let n = &nodes[0];
     let g = n.group(1).unwrap();
     let batcher = g.batcher(1).unwrap();
     let send = |cmd| {
         let batcher = batcher.clone();
         tokio::spawn(async move { batcher.submit(cmd).await })
     };
-    for id in [1, 2] {
+    for id in 1..=5 {
         submit(g, order(id, Side::Ask)).await;
     }
-    let ready = submit(g, order(3, Side::Ask)).await;
-    wait_until!(g.state_machine.confirmed_watermark().await == ready);
 
-    sink.blocked.store(true, Ordering::SeqCst);
-    submit(g, order(4, Side::Ask)).await;
-    wait_until!(sink.attempts.lock().last() > Some(&ready));
-    let queued = submit(g, order(5, Side::Ask)).await;
+    router.isolate_node(2);
     let stalled = send(order(6, Side::Ask));
-    wait_until!(g.state_machine.book_applied_index().await > queued);
+    wait_until!(n.telemetry.snapshot().batch_size.count == 6);
 
     let ioc = limit(7, Side::Bid, 100, 1, TimeInForce::Ioc);
     let market = MatchCommand::PlaceMarket {
@@ -106,8 +250,8 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
         .map(|id| send(limit(id, Side::Ask, 200, 1, TimeInForce::Gtc)))
         .collect();
     wait_until!(n.telemetry.snapshot().commands_submitted == 309);
-    assert_eq!(g.state_machine.active_orders().await, 6);
-    sink.blocked.store(false, Ordering::SeqCst);
+    assert_eq!(g.state_machine.active_orders().await, 5);
+    router.heal_node(2);
 
     for reply in expired {
         assert!(matches!(
@@ -150,7 +294,9 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
             .iter()
             .any(|e| matches!(e, MatchEvent::OrderRejected { .. }))
     );
-    n.shutdown().await;
+    for n in nodes {
+        n.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -187,7 +333,23 @@ async fn slow_synchronous_mq_does_not_block_heartbeats_or_other_orders() {
         watchdog: AtomicBool,
     }
     impl DownstreamSink for Slow {
-        fn deliver(&self, _: &DownstreamBatch) -> bool {
+        fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+            Ok(Box::new(SlowSession(self)))
+        }
+    }
+    struct SlowSession(Arc<Slow>);
+    impl DownstreamSession for SlowSession {
+        fn send(&mut self, _: DownstreamRecord) -> DeliveryFuture {
+            let slow = self.0.clone();
+            Box::pin(async move {
+                let acked = tokio::task::spawn_blocking(move || slow.wait()).await?;
+                anyhow::ensure!(acked, "delivery timed out");
+                Ok(())
+            })
+        }
+    }
+    impl Slow {
+        fn wait(&self) -> bool {
             self.started.store(true, Ordering::SeqCst);
             let start = std::time::Instant::now();
             while !self.released.load(Ordering::SeqCst) {
@@ -260,11 +422,14 @@ async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
         attempts: Mutex<Vec<(u64, Vec<MatchEvent>)>>,
     }
     impl DownstreamSink for LostAck {
-        fn deliver(&self, batch: &DownstreamBatch) -> bool {
-            self.attempts
-                .lock()
-                .push((batch.log_index, batch.events.to_vec()));
-            self.mq.deliver(batch) && self.ack.load(Ordering::Acquire)
+        fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+            Ok(Session::boxed(move |record| {
+                let events = match_wire::EventBatch::decode(&record.payload)
+                    .unwrap()
+                    .events;
+                self.attempts.lock().push((record.first_log_index, events));
+                self.mq.deliver(record).is_ok() && self.ack.load(Ordering::Acquire)
+            }))
         }
     }
     let sink = Arc::new(LostAck {

@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use match_core::{MatchCommand, MatchEvent, OrderBook, Side, TimeInForce};
 use match_raft::{
-    ContractGroupHandle, DownstreamBatch, DownstreamSink, GroupOptions, InMemoryRouter,
-    MemoryDownstream, MultiRaftNode, NodeRole, StorageMode, wait_for_leader,
-    wait_until_this_node_is_leader,
+    ContractGroupHandle, DeliveryFuture, DownstreamRecord, DownstreamSession, DownstreamSink,
+    GroupId, GroupOptions, InMemoryRouter, MemoryDownstream, MultiRaftNode, NodeRole, StorageMode,
+    wait_for_leader, wait_until_this_node_is_leader,
 };
 use match_telemetry::{Telemetry, WriteTrace};
 use openraft::{BasicNode, async_runtime::WatchReceiver};
@@ -92,9 +92,36 @@ impl Sink {
 }
 
 impl DownstreamSink for Sink {
-    fn deliver(&self, batch: &DownstreamBatch) -> bool {
-        self.attempts.lock().push(batch.log_index);
-        !self.blocked.load(Ordering::SeqCst) && self.downstream.deliver(batch)
+    fn open(self: Arc<Self>, _: GroupId) -> anyhow::Result<Box<dyn DownstreamSession>> {
+        Ok(Session::boxed(move |record| {
+            self.attempts.lock().push(record.first_log_index);
+            !self.blocked.load(Ordering::SeqCst) && self.downstream.deliver(record).is_ok()
+        }))
+    }
+}
+
+struct Session<F> {
+    deliver: F,
+    failed: bool,
+}
+
+impl<F: FnMut(&DownstreamRecord) -> bool + Send + 'static> Session<F> {
+    fn boxed(deliver: F) -> Box<dyn DownstreamSession> {
+        Box::new(Self {
+            deliver,
+            failed: false,
+        })
+    }
+}
+
+impl<F: FnMut(&DownstreamRecord) -> bool + Send> DownstreamSession for Session<F> {
+    fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
+        self.failed = self.failed || !(self.deliver)(&record);
+        let failed = self.failed;
+        Box::pin(async move {
+            anyhow::ensure!(!failed, "delivery failed");
+            Ok(())
+        })
     }
 }
 
