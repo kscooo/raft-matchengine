@@ -1346,8 +1346,8 @@ dependencies = [
  "futures",
  "libc",
  "match-core",
+ "match-events",
  "match-raft",
- "match-wire",
  "mimalloc",
  "object_store",
  "openraft",
@@ -1381,14 +1381,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "match-events"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "match-core",
+ "prost",
+ "prost-build",
+ "protox",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "match-kafka"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
  "match-core",
+ "match-events",
  "match-raft",
- "match-wire",
  "openraft",
  "rdkafka",
  "tempfile",
@@ -1406,7 +1418,7 @@ dependencies = [
  "futures",
  "hdrhistogram",
  "match-core",
- "match-wire",
+ "match-events",
  "object_store",
  "openraft",
  "parking_lot",
@@ -1426,18 +1438,6 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "zstd",
-]
-
-[[package]]
-name = "match-wire"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "match-core",
- "prost",
- "prost-build",
- "protox",
- "thiserror 2.0.21",
 ]
 
 [[package]]

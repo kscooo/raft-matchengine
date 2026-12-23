@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, ready};
 use futures::stream::{FuturesUnordered, StreamExt};
 use match_core::{ContractId, MatchEvent, RaftPayload, SeqId};
-use match_wire::{BatchEncoder, EventBatch};
+use match_events::{BatchEncoder, EventBatch};
 use openraft::async_runtime::WatchReceiver;
 use openraft::impls::ProgressResponder;
 use openraft::vote::RaftLeaderId;

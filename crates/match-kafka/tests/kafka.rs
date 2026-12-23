@@ -8,13 +8,13 @@ use match_core::MatchCommand::{self, CancelOrder, PlaceLimit, PlaceMarket};
 use match_core::Side::{self, *};
 use match_core::TimeInForce::{self, *};
 use match_core::{ContractId, ContractRules, MatchEvent, OrderBook, RaftResponse};
+use match_events::EventBatch;
 use match_kafka::KafkaDownstream;
 use match_raft::metrics::GroupSnapshot;
 use match_raft::{
     BatcherError, ContractGroupHandle, GroupOptions, GrpcRouter, MultiRaftNode, NodeRole,
     wait_for_leader,
 };
-use match_wire::EventBatch;
 use rdkafka::admin::TopicReplication::Fixed;
 use rdkafka::admin::{AdminClient, AdminOptions, AlterConfig, NewTopic, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;

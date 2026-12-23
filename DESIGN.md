@@ -65,7 +65,7 @@ Delivery is **at least once**. Consumers durably deduplicate by `(contract_id, s
 - **First message alone**　In a new session each contract sends its first message alone and opens up to 5 after the ack. A broker without a record of a producer accepts any sequence. If the first message were rejected after later ones were written, consumers would see a gap.
 - **Standby sessions**　Every voter opens its session at startup. A new idempotent producer needs about 0.5 s before its first ack.
 
-An adapter must follow three rules: `send` does not block; within a session, messages of one contract are written in call order; after a failed message, no later message of the session is written. The payload is defined in [events.proto](./crates/match-wire/proto/events.proto).
+An adapter must follow three rules: `send` does not block; within a session, messages of one contract are written in call order; after a failed message, no later message of the session is written. The payload is defined in [events.proto](./crates/match-events/proto/events.proto).
 
 Unconfirmed events are limited in bytes per group.
 
@@ -280,5 +280,5 @@ The repository has only E2E tests and no unit tests. Every node runs real OpenRa
 |---|---|
 | `match-core` | Order book, commands, events and state hash |
 | `match-raft` | Batching, delivery, state machine, WAL, snapshots, S3, transport between nodes, the market data interface and metrics |
-| `match-wire`, `match-kafka` | Protobuf codec for events and the Kafka adapter |
+| `match-events`, `match-kafka` | Protobuf codec for events and the Kafka adapter |
 | `match-bench` | `demo`, `bench` and the E2E tests |

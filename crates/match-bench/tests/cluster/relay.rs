@@ -1,5 +1,5 @@
 use super::*;
-use match_wire::EventBatch;
+use match_events::EventBatch;
 use tokio::sync::oneshot;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

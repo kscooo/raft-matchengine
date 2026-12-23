@@ -65,7 +65,7 @@ Raft 日志只记录输入指令。所有副本在提交后按相同顺序执行
 - **首条单发**　每个合约在新会话中先单独发送第一条，确认后才放开到 5 条。broker 没有某个生产者的记录时会接受任意序号，第一条被拒绝而后面的已经写入，下游就会缺号。
 - **备用会话**　每个投票节点启动时就打开会话。幂等生产者新建后约需 0.5 秒才能确认第一条消息。
 
-适配器须遵守三条约定：`send` 不阻塞；同一会话内，同一合约的消息按调用顺序写入；某条失败后，本会话之后的消息不得写入。正文格式见 [events.proto](./crates/match-wire/proto/events.proto)。
+适配器须遵守三条约定：`send` 不阻塞；同一会话内，同一合约的消息按调用顺序写入；某条失败后，本会话之后的消息不得写入。正文格式见 [events.proto](./crates/match-events/proto/events.proto)。
 
 每组按字节限制未确认的回报。
 
@@ -280,5 +280,5 @@ Learner 用单独的进程运行，可以与投票节点同机，所以最少三
 |---|---|
 | `match-core` | 订单簿、指令、事件和状态哈希 |
 | `match-raft` | 攒批、投递、状态机、WAL、快照、S3、节点间传输、行情接口和指标 |
-| `match-wire`、`match-kafka` | 回报的 Protobuf 编解码和 Kafka 适配器 |
+| `match-events`、`match-kafka` | 回报的 Protobuf 编解码和 Kafka 适配器 |
 | `match-bench` | `demo`、`bench` 和 E2E 用例 |

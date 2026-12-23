@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "crates/match-core",
-    "crates/match-wire",
+    "crates/match-events",
     "crates/match-raft",
     "crates/match-kafka",
     "crates/match-bench",
@@ -54,7 +54,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = { version = "0.14", default-features = false }
 
 match-core = { path = "crates/match-core" }
-match-wire = { path = "crates/match-wire" }
+match-events = { path = "crates/match-events" }
 match-raft = { path = "crates/match-raft" }
 
 [profile.release]

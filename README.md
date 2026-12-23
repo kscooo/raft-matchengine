@@ -56,7 +56,7 @@ Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_gro
 
 ## Downstream
 
-- **Consuming**　Decode with `match_wire::EventBatch::decode`. Process an event when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap. Sometimes only the second half of a message is new, so check every event.
+- **Consuming**　Decode with `match_events::EventBatch::decode`. Process an event when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap. Sometimes only the second half of a message is new, so check every event.
 - **Topic**　3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topic` returns every problem it finds.
 - **Message size**　`max_record_bytes` < client `message.max.bytes` ≤ topic `max.message.bytes`. The defaults satisfy this.
 - **Backlog**　When a group has 1 GiB of unconfirmed events, new orders return `DownstreamLagging` and cancels still work. At 2 GiB the group stops applying its log.

@@ -56,7 +56,7 @@ let reply = batcher.submit(7, command).await?;
 
 ## 下游
 
-- **消费**　用 `match_wire::EventBatch::decode` 解码。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。一条消息可能只有后半段是新的，需要逐条判断。
+- **消费**　用 `match_events::EventBatch::decode` 解码。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。一条消息可能只有后半段是新的，需要逐条判断。
 - **主题**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topic` 会返回全部不合格项。
 - **消息大小**　须满足 `max_record_bytes` < 客户端 `message.max.bytes` ≤ 主题 `max.message.bytes`，默认值已经满足。
 - **积压**　每组未确认的回报达到 1 GiB 时，新单返回 `DownstreamLagging`，撤单照常。达到 2 GiB 时停止应用日志。
