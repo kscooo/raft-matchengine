@@ -5,11 +5,12 @@ use match_raft::market_data::proto::{self, ContractRequest, Level, UpdateBatch, 
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status, Streaming};
 
+use super::fills::Fills;
 use super::*;
 
 const WINDOW: u32 = 65_535;
 
-type Client = MarketDataClient<Channel>;
+pub(super) type Client = MarketDataClient<Channel>;
 
 fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
     let mut book = OrderBook::new(1, 64);
@@ -87,7 +88,7 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
     events.collect()
 }
 
-async fn dial(n: &MultiRaftNode) -> Client {
+pub(super) async fn dial(n: &MultiRaftNode) -> Client {
     let bind = "127.0.0.1:0".parse().unwrap();
     let (addr, _) = n.serve_market_data(bind).await.unwrap();
     let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
@@ -333,6 +334,7 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
     let client = dial(&nodes[1]).await;
     let mut slow = Feed::open(&client, 1).await.unwrap();
     let mut fast = Feed::open(&client, 1).await.unwrap();
+    let mut slow_fills = Fills::open(&client, 1, None).await.unwrap();
     let mut cmds = vec![];
     for round in 0..8 {
         let first = round * 10_000 + 1;
@@ -348,6 +350,8 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
     assert_eq!(slow.end().await, Code::Aborted);
     assert!(slow.last() < fast.last(), "{:?}", slow.last());
     assert_eq!(slow.events[..], fast.events[..slow.events.len()]);
+    assert_eq!(slow_fills.end().await, Code::Aborted);
+    assert!((1..8 * LEVELS as usize).contains(&slow_fills.events.len()));
     let book = pull(&client, 1).await.unwrap();
     assert_eq!(book, follow(Depth::default(), &fast.events));
     g.settle(&nodes).await;

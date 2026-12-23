@@ -50,7 +50,7 @@ impl OrderBookSnapshot {
                     && (1..=o.original_qty).contains(&o.remaining)
                     && o.remaining.is_multiple_of(rules.qty_step)
                     && ids.insert(o.order_id)
-                    && (open_orders.try_add(o.user_id, rules.max_open_orders_per_user)).is_some()
+                    && (open_orders.try_add(o.user_id, rules.max_open_orders(o.user_id))).is_some()
             })
             && !matches!((prices(Side::Bid).max(), prices(Side::Ask).min()), (Some(b), Some(a)) if b >= a)
     }
@@ -72,7 +72,7 @@ impl OrderBook {
             }));
         }
         OrderBookSnapshot {
-            rules: self.rules,
+            rules: self.rules.clone(),
             recent: self.recent.clone(),
             contract_id: self.contract_id,
             next_seq: self.next_seq,
@@ -88,7 +88,7 @@ impl OrderBook {
         let capacity = min_pool_capacity
             .max(snap.orders.len().saturating_mul(2))
             .max(64);
-        let mut book = Self::with_rules(snap.contract_id, capacity, snap.rules);
+        let mut book = Self::with_rules(snap.contract_id, capacity, snap.rules.clone());
         book.recent = snap.recent.clone();
         book.next_seq = snap.next_seq;
         book.public.next_seq = snap.next_public_seq;
@@ -118,7 +118,14 @@ impl OrderBook {
             r.min_notional,
             r.max_slippage_bps
         );
-        hash!(r.max_fok_makers, r.max_open_orders_per_user);
+        hash!(
+            r.max_fok_makers,
+            r.max_open_orders_per_user,
+            r.max_open_orders_by_user.len() as u64
+        );
+        for (user, max) in &r.max_open_orders_by_user {
+            hash!(user, max);
+        }
         hash!(self.recent.len() as u64);
         for (minute, ids) in &self.recent {
             hash!(minute, ids.len());

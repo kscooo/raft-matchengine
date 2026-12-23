@@ -126,7 +126,9 @@ impl Service {
         };
         let e_tag = self.e_tag();
         if !head {
-            assert_eq!(headers[header::IF_MATCH], e_tag.as_str());
+            if headers[header::IF_MATCH] != e_tag.as_str() {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
             self.downloads += 1;
             if self.corrupt_downloads {
                 let mut bytes = body.to_vec();

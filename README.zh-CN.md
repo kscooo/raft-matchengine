@@ -44,7 +44,7 @@ let reply = batcher.submit(7, command).await?;
 - **快照**　Learner 需要 S3 读写权限，其他节点只读。S3 或 Learner 离线时撮合照常，但投票节点的 WAL 会持续增长，需要监控磁盘。
 - **消费回报**　用 `match_events::EventBatch::decode` 解码后逐条判断。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。
 - **主题**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topic` 会返回全部不合格项。
-- **行情**　先 `Subscribe` 再 `GetDepth`，断开后重做一遍，见[行情](./DESIGN.zh-CN.md#行情)。
+- **行情**　先 `Subscribe` 再 `GetDepth`，断开后重做一遍。做市商用 `SubscribeFills` 直接收成交，见[行情](./DESIGN.zh-CN.md#行情)。
 
 ## 压测和更多验证
 

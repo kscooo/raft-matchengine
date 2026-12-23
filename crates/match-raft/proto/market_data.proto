@@ -5,6 +5,7 @@ package exchange.market.v1;
 service MarketData {
   rpc GetDepth(ContractRequest) returns (Depth);
   rpc Subscribe(ContractRequest) returns (stream UpdateBatch);
+  rpc SubscribeFills(FillsRequest) returns (stream FillBatch);
 }
 
 message ContractRequest {
@@ -41,6 +42,28 @@ message Trade {
   Side taker_side = 1;
   sint64 price = 2;
   uint64 qty = 3;
+}
+
+message FillsRequest {
+  uint32 contract_id = 1;
+  optional uint64 user_id = 2;
+}
+
+message FillBatch {
+  uint64 last_seq = 1;
+  repeated Fill fills = 2;
+}
+
+message Fill {
+  uint64 seq = 1;
+  uint64 maker_order_id = 2;
+  uint64 maker_user_id = 3;
+  uint64 taker_order_id = 4;
+  uint64 taker_user_id = 5;
+  Side taker_side = 6;
+  sint64 price = 7;
+  uint64 qty = 8;
+  uint64 maker_remaining = 9;
 }
 
 enum Side {

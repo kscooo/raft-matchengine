@@ -305,9 +305,11 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
 async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
     const ENTRIES: u64 = 12;
     let net = Net::new();
+    let sink = Sink::new(MemoryDownstream::new());
+    sink.block(true);
     let mut nodes = vec![];
     for id in 1..=3 {
-        let n = open(id, net.opts(Voter), MemoryDownstream::new()).await;
+        let n = open(id, net.opts(Voter), sink.clone()).await;
         let served = n.serve("127.0.0.1:0".parse().unwrap()).await;
         let mut addr = served.unwrap().0;
         if id == 3 {
@@ -349,6 +351,7 @@ async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
     leader.reconnect(3).await;
     wait_until!(received() > before);
     assert!(received() <= before + ENTRIES / 2, "sent in one step");
+    sink.block(false);
     leader.settle(&nodes).await;
     stop(nodes).await;
 }

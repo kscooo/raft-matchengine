@@ -111,11 +111,16 @@ async fn conflicting_routes_and_rules_fail_before_bootstrap() {
         qty_step: 0,
         ..Default::default()
     };
+    let blocked = ContractRules {
+        max_open_orders_by_user: [(1, 0)].into(),
+        ..Default::default()
+    };
     for (group_id, contracts) in [
         (41, [(9, ContractRules::default())].into()),
         (42, two_books()),
         (42, BTreeMap::new()),
         (42, [(9, invalid)].into()),
+        (42, [(9, blocked)].into()),
     ] {
         let opts = GroupOptions {
             contracts,

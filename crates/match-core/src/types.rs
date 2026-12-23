@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub type ContractId = u32;
@@ -14,7 +16,7 @@ pub struct Depth {
     pub asks: Vec<(Price, u128, u32)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractRules {
     pub tick_size: Price,
     pub qty_step: Qty,
@@ -25,6 +27,7 @@ pub struct ContractRules {
     pub max_slippage_bps: u32,
     pub max_fok_makers: u32,
     pub max_open_orders_per_user: u32,
+    pub max_open_orders_by_user: BTreeMap<UserId, u32>,
 }
 
 impl Default for ContractRules {
@@ -39,6 +42,7 @@ impl Default for ContractRules {
             max_slippage_bps: 9999,
             max_fok_makers: 1_000,
             max_open_orders_per_user: 500,
+            max_open_orders_by_user: BTreeMap::new(),
         }
     }
 }
@@ -53,6 +57,12 @@ impl ContractRules {
             && self.max_slippage_bps < 10_000
             && self.max_fok_makers > 0
             && self.max_open_orders_per_user > 0
+            && self.max_open_orders_by_user.values().all(|&max| max > 0)
+    }
+
+    pub(crate) fn max_open_orders(&self, user: UserId) -> u32 {
+        let own = self.max_open_orders_by_user.get(&user);
+        own.copied().unwrap_or(self.max_open_orders_per_user)
     }
 
     pub(crate) fn accepts_qty(&self, qty: Qty, max: Qty) -> bool {

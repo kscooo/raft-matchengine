@@ -166,10 +166,11 @@ async fn random_faults_never_change_what_was_matched() {
     let rules = ContractRules {
         max_fok_makers: 4,
         max_open_orders_per_user: 25,
+        max_open_orders_by_user: [(1, 60), (2, 5)].into(),
         ..Default::default()
     };
     let configure = |opts: &mut GroupOptions| {
-        opts.contracts = [(1, rules), (2, rules)].into();
+        opts.contracts = [1, 2].map(|id| (id, rules.clone())).into();
         opts.snapshot_schedule = None;
         opts.relay_config.max_record_bytes = 1500;
     };
@@ -246,16 +247,19 @@ async fn random_faults_never_change_what_was_matched() {
                     }
                     sink.down.store(true, SeqCst);
                     sleep(Duration::from_millis(150)).await;
-                    let last = group(&nodes[other]).raft.metrics();
-                    let last = last.borrow_watched().last_log_index;
+                    let ends = nodes.iter().map(|n| {
+                        let metrics = group(n).raft.metrics();
+                        metrics.borrow_watched().last_log_index.unwrap_or(0)
+                    });
+                    let stopped = ends.max().unwrap();
                     let learner = group(&nodes[3]);
+                    wait_until!(learner.applied() > stopped);
                     let held = learner.pending();
-                    wait_until!(learner.pending() > held + 1);
-                    wait_until!(Some(learner.applied()) > last.map(|last| last + 1));
+                    wait_until!(learner.pending() > held);
                     let tip = learner.applied();
                     learner.trigger_snapshot().await;
                     if install {
-                        wait_until!(group(&nodes[first]).purged() > last);
+                        wait_until!(group(&nodes[first]).purged() > Some(stopped));
                         net.heal(id);
                         group(&nodes[first]).reconnect(id).await;
                     } else {
@@ -271,7 +275,7 @@ async fn random_faults_never_change_what_was_matched() {
                         }
                         leader(&nodes) == Some(other)
                     });
-                    assert!(target.watermark() < tip && target.pending() > 0);
+                    assert!(target.watermark() <= stopped && target.pending() > 0);
                 }
             }
             sink.down.store(false, SeqCst);
@@ -294,7 +298,7 @@ async fn random_faults_never_change_what_was_matched() {
     let mut digest = Sha256::new_with_prefix(config_id);
     let mut executed = HashMap::new();
     for (contract, mut stream) in [(1, &events[..second]), (2, &events[second..])] {
-        let mut book = OrderBook::with_rules(contract, 64, rules);
+        let mut book = OrderBook::with_rules(contract, 64, rules.clone());
         while !stream.is_empty() {
             let cmd = load.command(contract, stream);
             let mut model = vec![];

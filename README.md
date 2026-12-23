@@ -44,7 +44,7 @@ Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_gro
 - **Snapshots**　Learners need read and write access to S3, other nodes read only. While S3 or the learner is down, matching continues but the WAL of the voters keeps growing, so monitor the disk.
 - **Consuming events**　Decode with `match_events::EventBatch::decode` and check every event. Process it when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap.
 - **Topic**　3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topic` returns every problem it finds.
-- **Market data**　Call `Subscribe`, then `GetDepth`, and repeat both after a disconnect, see [market data](./DESIGN.md#market-data).
+- **Market data**　Call `Subscribe`, then `GetDepth`, and repeat both after a disconnect. Market makers receive fills directly through `SubscribeFills`, see [market data](./DESIGN.md#market-data).
 
 ## Benchmarks and further checks
 

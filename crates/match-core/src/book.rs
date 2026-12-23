@@ -496,7 +496,7 @@ impl OrderBook {
 
     pub(crate) fn insert(&mut self, order: &SnapshotOrder) -> Option<PriceLevel> {
         let user_slot =
-            (self.open_orders).try_add(order.user_id, self.rules.max_open_orders_per_user)?;
+            (self.open_orders).try_add(order.user_id, self.rules.max_open_orders(order.user_id))?;
         let level = self.levels[order.side as usize]
             .entry(order.price)
             .or_insert(PriceLevel::EMPTY);

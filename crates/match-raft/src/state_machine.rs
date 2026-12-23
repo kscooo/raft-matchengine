@@ -28,7 +28,7 @@ use crate::config::{
     TypeConfig, cluster_id,
 };
 use crate::invalid;
-use crate::market_data::{Events, Subscribers};
+use crate::market_data::Feeds;
 use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::network::PeerInfo;
 use crate::relay::RelaySender;
@@ -79,7 +79,7 @@ struct Inner {
     confirmed_watermark: u64,
     pending: VecDeque<DownstreamBatch>,
     event_buf: Vec<MatchEvent>,
-    subscribers: BTreeMap<ContractId, Subscribers>,
+    feeds: BTreeMap<ContractId, Feeds>,
     metrics_rx: Option<Metrics>,
 }
 
@@ -109,7 +109,8 @@ impl MatchStateMachine {
     ) -> anyhow::Result<Self> {
         let capacity = options.initial_pool_capacity;
         let books = options.contracts.iter();
-        let books = books.map(|(&id, &rules)| (id, OrderBook::with_rules(id, capacity, rules)));
+        let books =
+            books.map(|(&id, rules)| (id, OrderBook::with_rules(id, capacity, rules.clone())));
         let sm = Self {
             observer,
             rules: Arc::new(options.contracts.clone()),
@@ -128,7 +129,7 @@ impl MatchStateMachine {
                 confirmed_watermark: 0,
                 pending: VecDeque::new(),
                 event_buf: Vec::new(),
-                subscribers: BTreeMap::new(),
+                feeds: BTreeMap::new(),
                 metrics_rx: None,
             })),
             relay_tx,
@@ -197,16 +198,19 @@ impl MatchStateMachine {
         self.inner.lock().leader_term.is_some()
     }
 
-    pub(crate) fn subscribe(
+    pub(crate) fn subscribe<S>(
         &self,
         contract_id: ContractId,
-    ) -> Option<impl Stream<Item = Events> + use<>> {
-        let mut inner = self.inner.lock();
+        open: impl FnOnce(&mut Feeds, &OrderBook) -> S,
+    ) -> Option<S> {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
         if inner.leader_term.is_some() {
             return None;
         }
-        let subscribers = inner.subscribers.entry(contract_id).or_default();
-        Some(subscribers.subscribe())
+        let book = inner.books.get(&contract_id)?;
+        let feeds = inner.feeds.entry(contract_id).or_default();
+        Some(open(feeds, book))
     }
 
     fn snapshot_index(&self) -> u64 {
@@ -232,9 +236,8 @@ impl MatchStateMachine {
         let book = book.expect("validated contract");
         let events = &mut inner.event_buf;
         events.clear();
-        let subscribers = inner.subscribers.get_mut(&contract_id);
-        let subscribers = subscribers.filter(|s| !s.is_empty());
-        book.public.events = subscribers.is_some().then(Vec::new);
+        let feeds = inner.feeds.entry(contract_id).or_default();
+        book.public.events = (!feeds.updates.is_empty()).then(Vec::new);
         let mut responses = Vec::new();
         for &cmd in commands {
             let first = events.len();
@@ -256,9 +259,12 @@ impl MatchStateMachine {
         let metrics = &self.observer.metrics;
         metrics.match_batch_ns.record_since(start_ns);
         metrics.commands_executed.add(commands.len() as u64);
-        let public = book.public.events.take().filter(|p| !p.is_empty());
-        if let (Some(public), Some(subscribers)) = (public, subscribers) {
-            subscribers.publish(public, self.subscriber_backlog);
+        let updates = book.public.events.take().unwrap_or_default();
+        feeds.updates.publish(updates, self.subscriber_backlog);
+        if !feeds.fills.is_empty() {
+            let fills = events.iter().copied();
+            let fills = fills.filter(|e| matches!(e, MatchEvent::TradeExecuted { .. }));
+            (feeds.fills).publish(fills.collect(), self.subscriber_backlog);
         }
         let batch = (!events.is_empty() && self.role != NodeRole::MarketDataLearner).then(|| {
             DownstreamBatch {
@@ -289,7 +295,7 @@ impl MatchStateMachine {
         if std::mem::replace(&mut inner.leader_term, term) != term
             && let Some(term) = term
         {
-            inner.subscribers.clear();
+            inner.feeds.clear();
             inner.pending.iter_mut().for_each(|b| b.leader_term = term);
             downstream.extend(inner.pending.iter().cloned());
         }
@@ -606,7 +612,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         inner.membership = header.meta.last_membership;
         inner.leader_term = None;
         inner.books = books;
-        inner.subscribers.clear();
+        inner.feeds.clear();
         inner.confirmed_watermark = header.confirmed_watermark;
         inner.pending = match self.role {
             NodeRole::MarketDataLearner => VecDeque::new(),

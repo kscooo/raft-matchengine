@@ -32,7 +32,7 @@ pub(super) fn encode(out: &mut Vec<u8>, state: &State) -> io::Result<()> {
     for b in state.books.values() {
         let book = Book {
             contract_id: b.contract_id,
-            rules: b.rules,
+            rules: b.rules.clone(),
             next_seq: b.next_seq,
             next_public_seq: b.next_public_seq,
             buckets: b.recent.len().try_into().map_err(invalid)?,

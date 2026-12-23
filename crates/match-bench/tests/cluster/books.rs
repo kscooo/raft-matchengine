@@ -17,7 +17,7 @@ fn rules(change: impl FnOnce(&mut ContractRules)) -> ContractRules {
 }
 
 fn cases() -> Vec<Case> {
-    let any = ContractRules::default();
+    let any = ContractRules::default;
     let tick = rules(|r| r.tick_size = 5);
     let strict = ContractRules {
         tick_size: 5,
@@ -27,7 +27,7 @@ fn cases() -> Vec<Case> {
         max_market_qty: 8,
         min_notional: 400,
         max_slippage_bps: 500,
-        ..any
+        ..any()
     };
     let fok = |n| rules(|r| r.max_fok_makers = n);
     let open = |n| rules(|r| r.max_open_orders_per_user = n);
@@ -39,7 +39,7 @@ fn cases() -> Vec<Case> {
     let mut cases = vec![
         (
             "price-time priority and every order type",
-            any,
+            any(),
             steps![
                 gtc(1, Ask, 1100, 10) => "accept 1 10, Ask 1100 10/1",
                 gtc(2, Ask, 1000, 5) => "accept 2 5, Ask 1000 5/1",
@@ -55,7 +55,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "market sell rounds its protection price up",
-            any,
+            any(),
             steps![
                 gtc(1, Bid, 3, 1) => "accept 1 1, Bid 3 1/1",
                 gtc(2, Bid, 2, 100) => "accept 2 100, Bid 2 100/1",
@@ -103,7 +103,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "level quantity above u64::MAX",
-            any,
+            any(),
             steps![
                 gtc(1, Ask, top, big) => "accept 1 18446744073709551615, Ask 9223372036854775807 18446744073709551615/1",
                 gtc(2, Ask, top, 10) => "accept 2 10, Ask 9223372036854775807 18446744073709551625/2",
@@ -114,7 +114,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "cancel and fill in both orders",
-            any,
+            any(),
             steps![
                 gtc(1, Ask, 100, 10) => "accept 1 10, Ask 100 10/1",
                 cancel(1, 1) => "cancel 1 10 UserRequest, Ask 100 0/0",
@@ -129,7 +129,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "retries are rejected until the replicated clock forgets them",
-            any,
+            any(),
             steps![
                 gtc(1, Ask, 100, 40) => "accept 1 40, Ask 100 40/1",
                 retry(777, 0) => "trade 777x1 10@100 left 30, Ask 100 30/1",
@@ -150,7 +150,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "old orders are accepted until the clock moves two hours",
-            any,
+            any(),
             steps![
                 retry(7, 0) => "cancel 7 10 IocRemainder",
                 ask_at(1, 0) => "accept 1 1, Ask 100 1/1",
@@ -166,7 +166,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "out-of-order timestamps expire at the eleventh minute",
-            any,
+            any(),
             steps![
                 ask_at(1, 0) => "accept 1 1, Ask 100 1/1",
                 ask_at(2, 11 * MINUTE - 1) => "accept 2 1, Ask 101 1/1",
@@ -219,6 +219,28 @@ fn cases() -> Vec<Case> {
             ],
         ),
         (
+            "one user with a higher limit and one with a lower limit",
+            rules(|r| {
+                r.max_open_orders_per_user = 2;
+                r.max_open_orders_by_user = [(1, 3), (2, 1)].into();
+            }),
+            steps![
+                by_user(1, gtc(1, Bid, 99, 1)) => "accept 1 1, Bid 99 1/1",
+                by_user(1, gtc(2, Bid, 98, 1)) => "accept 2 1, Bid 98 1/1",
+                by_user(1, gtc(3, Ask, 101, 1)) => "accept 3 1, Ask 101 1/1",
+                by_user(1, gtc(4, Ask, 101, 1)) => "reject 4 OpenOrderLimitExceeded",
+                by_user(2, gtc(5, Bid, 99, 1)) => "accept 5 1, Bid 99 2/2",
+                by_user(2, gtc(6, Ask, 101, 1)) => "reject 6 OpenOrderLimitExceeded",
+                by_user(1, gtc(7, Ask, 101, 1)) => "reject 7 OpenOrderLimitExceeded",
+                cancel(2, 1) => "cancel 2 1 UserRequest, Bid 98 0/0",
+                by_user(1, gtc(8, Ask, 101, 1)) => "accept 8 1, Ask 101 2/2",
+                by_user(2, gtc(9, Ask, 101, 1)) => "reject 9 OpenOrderLimitExceeded",
+                by_user(3, gtc(10, Bid, 99, 1)) => "accept 10 1, Bid 99 3/3",
+                by_user(3, gtc(11, Bid, 99, 1)) => "accept 11 1, Bid 99 4/4",
+                by_user(3, gtc(12, Bid, 99, 1)) => "reject 12 OpenOrderLimitExceeded",
+            ],
+        ),
+        (
             "a user at the limit may still take",
             open(1),
             steps![
@@ -249,7 +271,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "post-only keeps the own maker and market orders do not reprice",
-            any,
+            any(),
             steps![
                 gtc(1, Ask, 100, 5) => "accept 1 5, Ask 100 5/1",
                 gtc(2, Ask, 101, 4) => "accept 2 4, Ask 101 4/1",
@@ -261,7 +283,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "self-trade prevention keeps the FIFO order of other users",
-            any,
+            any(),
             steps![
                 own(1, Ask, 1) => "accept 1 1, Ask 100 1/1",
                 own(2, Ask, 1) => "accept 2 1, Ask 100 2/2",
@@ -298,7 +320,7 @@ fn cases() -> Vec<Case> {
             gtc(3, Ask, 102, 10) => "accept 3 10, Ask 102 10/1",
             by_user(1, market(4, Bid, 15, 200, cap)) => format!("cancel 1 10 SelfTradePrevention, Ask 100 0/0, trade 4x2 10@101 left 0, Ask 101 0/0, {last}"),
         ];
-        cases.push(("own quotes do not use up a market order", any, steps));
+        cases.push(("own quotes do not use up a market order", any(), steps));
     }
     for (side, worse) in [(Ask, 101), (Bid, 99)] {
         let take =
@@ -322,7 +344,7 @@ fn cases() -> Vec<Case> {
             take(5, 2, 100, 6) => "reject 5 FokInsufficientLiquidity",
             take(6, 2, worse, 6) => format!("trade 6x1 2@100 left 0, cancel 2 9 SelfTradePrevention, trade 6x3 3@100 left 0, {side:?} 100 0/0, trade 6x4 1@{worse} left 0, {side:?} {worse} 0/0"),
         ];
-        cases.push(("FOK liquidity excludes own makers", any, steps));
+        cases.push(("FOK liquidity excludes own makers", any(), steps));
     }
     cases
 }
@@ -381,10 +403,10 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
     let net = Net::with(&endpoint);
     let mq = MemoryDownstream::new();
     let cases = cases();
-    let contracts: BTreeMap<_, _> = (1..).zip(cases.iter().map(|case| case.1)).collect();
+    let contracts: BTreeMap<_, _> = (1..).zip(cases.iter().map(|case| case.1.clone())).collect();
     let mut models: BTreeMap<_, _> = contracts
         .iter()
-        .map(|(&id, &rules)| (id, OrderBook::with_rules(id, 64, rules)))
+        .map(|(&id, rules)| (id, OrderBook::with_rules(id, 64, rules.clone())))
         .collect();
     let mut run = |contract: u32, cmd: MatchCommand| {
         let model = models.get_mut(&contract).unwrap();
@@ -460,7 +482,7 @@ async fn default_limits_allow_sweeps_of_more_than_a_thousand_makers() {
     let (net, mq) = (Net::new(), MemoryDownstream::new());
     let nodes = net.start(PAIR, plain, |_| mq.clone()).await;
     let [g, f] = groups(&nodes);
-    let rules = g.contracts[&1];
+    let rules = &g.contracts[&1];
     assert_eq!(
         (rules.max_fok_makers, rules.max_open_orders_per_user),
         (1000, 500)

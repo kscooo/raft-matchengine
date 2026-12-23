@@ -69,11 +69,14 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 |---|---|
 | `Subscribe` pushes changes | Public trades, and the current total and order count of each changed price. A count of 0 removes the price |
 | `GetDepth` returns the full book | All prices, and `seq`, the last market data number included |
+| `SubscribeFills` pushes fills | Fills with the order IDs and `user_id` of both sides, numbered with the `seq` of the MQ events. With a `user_id` only the fills of that user, without one all fills |
 
-- **Numbering**　Each contract is numbered from 1 without gaps, independent of the event `seq`. All nodes use the same numbers, so they continue after a restart or on another node.
+- **Market data numbers**　Each contract is numbered from 1 without gaps, independent of the event `seq`. All nodes use the same numbers, so they continue after a restart or on another node.
 - **Alignment**　Subscribe first, then pull the full book and drop changes numbered up to `seq`. Pull again on a gap.
 - **Interruptions**　Changes are not resent. A subscription ends with `ABORTED` when the node installs a snapshot, becomes leader or shuts down, or when `subscriber_backlog` (65,536) changes are waiting for the client, which then aligns again. It stays open when the node loses the leader, so monitor the lag.
-- **Not on the leader**　The leader answers both calls with `UNAVAILABLE`.
+- **Missed fills**　`SubscribeFills` does not wait for the MQ. It first returns the starting number `last_seq` and then pushes every later fill. Fills missed while disconnected, after the last number received and up to the new `last_seq`, come from the MQ events.
+- **Fills are private**　There is no authentication, and `user_id` is only a filter. Fills show who both sides are, so keep them internal and never forward them to retail users.
+- **Not on the leader**　The leader answers all three calls with `UNAVAILABLE`.
 
 The deployment configuration assigns each use to a node, the engine does not elect one. A learner runs in its own process and can share a machine with a voter, so three machines are enough.
 
@@ -133,7 +136,7 @@ Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one pr
 - **Market orders**　Run as IOC with a protection price. For buys it is `ask1 × (10000 + bps) / 10000` rounded down to a tick, for sells `bid1 × (10000 − bps) / 10000` rounded up, and the stricter of it and `price_limit` applies. An empty opposite side is a rejection.
 - **Self-trades**　The own resting order is cancelled and the taker continues, matched by `user_id`.
 - **FOK**　Only the first `max_fok_makers` orders (1,000) within the limit price are checked. Own orders use up a place but do not count as liquidity. If these are not enough and more follow, the result is `MakerLimitExceeded`.
-- **Open orders per user**　`max_open_orders_per_user` is 500 by default for both sides together. A user at the limit can still take but not rest, and a partly filled GTC order loses its remainder.
+- **Open orders per user**　`max_open_orders_per_user` is 500 by default for both sides together, and `max_open_orders_by_user` sets it for single users such as market makers. Both are trading rules and cannot change once the group exists. A user at the limit can still take but not rest, and a partly filled GTC order loses its remainder.
 - **Other rules**　See `ContractRules`. The defaults are loose, so set them per contract.
 
 ### Order time and deduplication
