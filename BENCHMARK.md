@@ -51,7 +51,7 @@ Nodes use gRPC over loopback. See [restart.csv](./benchmarks/restart.csv) and [s
 
 ## Real Kafka and Redpanda
 
-Measured on 2026-12-23 with Kafka 4.4.0 and Redpanda 26.2.2 with the build before the simplification. The simplified build repeated the failovers and the first two and the last fault for both brokers in Docker on one machine, again without a gap. Both used three nodes, 3 replicas, `min.insync.replicas=2` and one partition. In the tables below they ran on different machines and differ in whether they flush before the ack, so **do not compare them with each other**.
+Measured on 2026-12-23 with Kafka 4.4.0 and Redpanda 26.2.2 with the build before the simplification. The simplified build repeated the failovers and the first two and the last fault for both brokers in Docker on one machine, again without a gap. Book changes have since been removed from the events, which has not been measured again. Both used three nodes, 3 replicas, `min.insync.replicas=2` and one partition. In the tables below they ran on different machines and differ in whether they flush before the ack, so **do not compare them with each other**.
 
 | Broker | Concurrency | Accepted and delivered (per second) | Ack P50 ms | Ack P99 ms |
 |---|---:|---:|---:|---:|
@@ -80,6 +80,7 @@ Measured on 2026-12-23 with Kafka 4.4.0 and Redpanda 26.2.2 with the build befor
 - About 5% of new orders are aggressive IOC and the rest GTC. Each task targets a depth of 8 per side and then starts to cancel. The downstream is `NoopDownstream`.
 - There were no submission errors, `Busy` replies or shed commands. All business rejections were cancels of orders no longer on the book.
 - Runs alternated with `e463d97`, the build before the simplification. TPS changed by -1.6% to +2.1% and P99 by -1.8% to +7.6%, depending on the configuration.
+- After book changes left the MQ, alternating with the previous `2e7ca55` for 4 to 10 runs, the TPS of each configuration changes by +0.1% to +3.2% and P99 by -3.9% to +4.1%. Events per command drop from 2.0 to 1.0, and the peak memory of unconfirmed events drops by 54% to 57%. The tables above were not measured again.
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --locked -p match-bench -- bench \

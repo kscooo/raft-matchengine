@@ -327,6 +327,29 @@ fn cases() -> Vec<Case> {
     cases
 }
 
+fn quote(event: PublicMarketEvent) -> String {
+    match event {
+        PublicMarketEvent::Trade { price, qty, .. } => format!("{qty}@{price}"),
+        PublicMarketEvent::BookLevelDelta {
+            side,
+            price,
+            total_qty,
+            order_count,
+            ..
+        } => format!("{side:?} {price} {total_qty}/{order_count}"),
+    }
+}
+
+fn split(events: &str) -> (Vec<&str>, Vec<&str>) {
+    let level = |e: &&str| e.starts_with("Ask") || e.starts_with("Bid");
+    let public = events.split(", ").filter_map(|e| match e {
+        e if level(&e) => Some(e),
+        e => e.strip_prefix("trade")?.split(' ').nth(2),
+    });
+    let private = events.split(", ").filter(|e| !level(e));
+    (private.collect(), public.collect())
+}
+
 struct Step {
     contract: u32,
     cmd: MatchCommand,
@@ -366,21 +389,27 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
     let mut run = |contract: u32, cmd: MatchCommand| {
         let model = models.get_mut(&contract).unwrap();
         let mut events = vec![];
+        model.public.events = Some(vec![]);
         model.execute(cmd, &mut events);
+        let public = model.public.events.take().unwrap();
+        let public: Vec<_> = public.into_iter().map(quote).collect();
         let last_seq = events.last().unwrap().seq();
         let events = events.into_iter().map(describe).collect();
-        Step {
+        let step = Step {
             contract,
             cmd,
             events,
             last_seq,
-        }
+        };
+        (step, public)
     };
     let (mut before, mut after, mut again) = (vec![], vec![], vec![]);
     for (contract, (name, _, steps)) in (1..).zip(&cases) {
         for (i, (cmd, events)) in steps.iter().enumerate() {
-            let step = run(contract, *cmd);
-            assert_eq!(step.events.join(", "), *events, "{name}: {cmd:?}");
+            let (step, public) = run(contract, *cmd);
+            let (events, quotes) = split(events);
+            assert_eq!(step.events, events, "{name}: {cmd:?}");
+            assert_eq!(public, quotes, "{name}: {cmd:?}");
             let half = if i < steps.len() / 2 {
                 &mut before
             } else {
@@ -388,7 +417,7 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
             };
             half.push(step);
         }
-        again.extend(steps.iter().map(|(cmd, _)| run(contract, *cmd)));
+        again.extend(steps.iter().map(|(cmd, _)| run(contract, *cmd).0));
     }
 
     let configure = |opts: &mut GroupOptions| {

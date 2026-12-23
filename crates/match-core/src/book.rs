@@ -8,7 +8,8 @@ use crate::pool::{OrderNode, OrderPool};
 use crate::snapshot::SnapshotOrder;
 use crate::types::{
     CancelReason, ContractId, ContractRules, Depth, INVALID_SLOT, MatchCommand, MatchEvent,
-    OrderId, Price, Qty, RejectReason, SeqId, Side, SlotIdx, TimeInForce, UserId,
+    OrderId, Price, PublicMarketEvent, Qty, RejectReason, SeqId, Side, SlotIdx, TimeInForce,
+    UserId,
 };
 
 const MINUTE_NS: u64 = 60_000_000_000;
@@ -93,9 +94,25 @@ impl OpenOrders {
     }
 }
 
+pub struct PublicFeed {
+    pub next_seq: SeqId,
+    pub events: Option<Vec<PublicMarketEvent>>,
+}
+
+impl PublicFeed {
+    #[inline]
+    fn push(&mut self, event: impl FnOnce(SeqId) -> PublicMarketEvent) {
+        if let Some(events) = &mut self.events {
+            events.push(event(self.next_seq));
+        }
+        self.next_seq += 1;
+    }
+}
+
 pub struct OrderBook {
     pub contract_id: ContractId,
     pub next_seq: SeqId,
+    pub public: PublicFeed,
     pub pool: OrderPool,
     pub(crate) rules: ContractRules,
     pub(crate) recent: BTreeMap<u64, Arc<RoaringTreemap>>,
@@ -114,6 +131,10 @@ impl OrderBook {
         Self {
             contract_id,
             next_seq: 1,
+            public: PublicFeed {
+                next_seq: 1,
+                events: None,
+            },
             pool: OrderPool::with_capacity(capacity),
             rules,
             recent: BTreeMap::new(),
@@ -127,13 +148,14 @@ impl OrderBook {
         self.pool.active_count()
     }
 
-    pub fn depth(&self, max_levels: usize) -> Depth {
+    pub fn depth(&self) -> Depth {
         let [bids, asks] = &self.levels;
-        let view = |(&price, level): (&Price, &PriceLevel)| (price, level.total_qty);
-        (
-            bids.iter().rev().take(max_levels).map(view).collect(),
-            asks.iter().take(max_levels).map(view).collect(),
-        )
+        let view = |(&price, l): (&Price, &PriceLevel)| (price, l.total_qty, l.order_count);
+        Depth {
+            seq: self.public.next_seq - 1,
+            bids: bids.iter().rev().map(view).collect(),
+            asks: asks.iter().map(view).collect(),
+        }
     }
 
     pub fn execute(&mut self, cmd: MatchCommand, out: &mut Vec<MatchEvent>) -> u32 {
@@ -310,7 +332,7 @@ impl OrderBook {
                         price: order.price,
                         resting_qty: order.remaining,
                     });
-                    self.emit_level(order.side, order.price, level, out);
+                    self.publish_level(order.side, order.price, level);
                     return Ok(trades);
                 }
                 if order.remaining == order.original_qty {
@@ -415,6 +437,13 @@ impl OrderBook {
                         qty,
                         maker_remaining: maker.remaining,
                     });
+                    self.public.push(|seq| PublicMarketEvent::Trade {
+                        seq,
+                        contract_id,
+                        taker_side: order.side,
+                        price,
+                        qty,
+                    });
                     if maker.remaining > 0 {
                         break;
                     }
@@ -427,7 +456,7 @@ impl OrderBook {
             if level.order_count == 0 {
                 entry.remove();
             }
-            self.emit_level(side, price, level, out);
+            self.publish_level(side, price, level);
         }
         trades
     }
@@ -462,7 +491,7 @@ impl OrderBook {
             CancelReason::UserRequest,
             out,
         );
-        self.emit_level(node.side, node.price, level, out);
+        self.publish_level(node.side, node.price, level);
         Ok(0)
     }
 
@@ -534,16 +563,10 @@ impl OrderBook {
         });
     }
 
-    fn emit_level(
-        &mut self,
-        side: Side,
-        price: Price,
-        level: PriceLevel,
-        out: &mut Vec<MatchEvent>,
-    ) {
-        self.emit(out, |seq, contract_id| MatchEvent::BookLevelDelta {
+    fn publish_level(&mut self, side: Side, price: Price, level: PriceLevel) {
+        self.public.push(|seq| PublicMarketEvent::BookLevelDelta {
             seq,
-            contract_id,
+            contract_id: self.contract_id,
             side,
             price,
             total_qty: level.total_qty,

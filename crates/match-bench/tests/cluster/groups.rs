@@ -168,7 +168,7 @@ async fn dedicated_learners_cannot_bootstrap_or_promote_and_voter_keeps_deliveri
         let voters: Vec<_> = metrics.membership_config.voter_ids().collect();
         assert_eq!((voters, g.active()), (vec![1], 2));
     }
-    assert_eq!(mq.assert_contiguous_no_gaps(), Ok(4));
+    assert_eq!(mq.assert_contiguous_no_gaps(), Ok(2));
     let raft = &a.group(42).unwrap().raft;
     let forced = raft.change_membership([1, 2], true);
     let _ = timeout(Duration::from_millis(200), forced).await;

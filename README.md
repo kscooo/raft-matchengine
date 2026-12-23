@@ -10,7 +10,7 @@ A matching engine built with **Rust, OpenRaft 0.10 and in-memory order books**. 
 - **Consistency**　Every replica matches the same log right after commit and reaches the same books, events and state hash.
 - **Delivery**　Events reach Kafka or Redpanda in order per contract, at least once. Consumers deduplicate by `(contract_id, seq)`.
 - **Recovery**　Only the Snapshot Learner builds snapshots. They are verified and then published to S3, so the leader never pauses for them.
-- **Market data**　The Market Data Learner emits public trades and book changes.
+- **Market data**　The Market Data Learner pushes public trades and book changes and serves the full book. Both share one contiguous numbering, outside the MQ.
 
 ## Quick start
 

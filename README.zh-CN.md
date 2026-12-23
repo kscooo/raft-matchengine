@@ -10,7 +10,7 @@
 - **一致性**　所有副本在提交后按同一份日志撮合，得到相同的订单簿、事件和状态哈希。
 - **投递**　每个合约按序、至少一次写入 Kafka 或 Redpanda，下游按 `(contract_id, seq)` 去重。
 - **恢复**　只有 Snapshot Learner 构建快照，校验后发布到 S3，Leader 不为快照停顿。
-- **行情**　Market Data Learner 输出公开成交和盘口变化。
+- **行情**　Market Data Learner 推送公开成交和盘口变化，也可以拉取全量盘口。两者用同一套连续编号对齐，不经过 MQ。
 
 ## 快速开始
 

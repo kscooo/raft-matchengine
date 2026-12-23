@@ -29,6 +29,7 @@ pub struct OrderBookSnapshot {
     pub recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     pub contract_id: ContractId,
     pub next_seq: SeqId,
+    pub next_public_seq: SeqId,
     pub orders: Vec<SnapshotOrder>,
 }
 
@@ -42,7 +43,7 @@ impl OrderBookSnapshot {
             orders.map(|o| o.price)
         };
         rules.valid()
-            && self.next_seq > 0
+            && self.next_seq.min(self.next_public_seq) > 0
             && self.orders.iter().all(|o| {
                 matches!(o.tif, TimeInForce::Gtc | TimeInForce::PostOnly)
                     && rules.check_limit(o.price, o.original_qty).is_ok()
@@ -75,6 +76,7 @@ impl OrderBook {
             recent: self.recent.clone(),
             contract_id: self.contract_id,
             next_seq: self.next_seq,
+            next_public_seq: self.public.next_seq,
             orders,
         }
     }
@@ -89,6 +91,7 @@ impl OrderBook {
         let mut book = Self::with_rules(snap.contract_id, capacity, snap.rules);
         book.recent = snap.recent.clone();
         book.next_seq = snap.next_seq;
+        book.public.next_seq = snap.next_public_seq;
         for order in &snap.orders {
             book.insert(order)?;
         }
@@ -104,6 +107,7 @@ impl OrderBook {
         hash!(
             self.contract_id,
             self.next_seq,
+            self.public.next_seq,
             r.tick_size,
             r.qty_step,
             r.min_qty

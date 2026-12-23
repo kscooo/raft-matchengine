@@ -11,7 +11,9 @@ use match_core::MatchCommand::{self, CancelOrder, PlaceLimit, PlaceMarket};
 use match_core::RejectReason::{self, *};
 use match_core::Side::{self, *};
 use match_core::TimeInForce::{self, *};
-use match_core::{ContractRules, Depth, MatchEvent, OrderBook, RaftPayload, RaftResponse};
+use match_core::{
+    ContractRules, Depth, MatchEvent, OrderBook, PublicMarketEvent, RaftPayload, RaftResponse,
+};
 use match_raft::NodeRole::{self, *};
 use match_raft::config::{SnapshotData, SnapshotMeta};
 use match_raft::metrics::GroupSnapshot;
@@ -151,13 +153,6 @@ fn describe(event: MatchEvent) -> String {
             reason,
             ..
         } => format!("cancel {order_id} {canceled_qty} {reason:?}"),
-        MatchEvent::BookLevelDelta {
-            side,
-            price,
-            total_qty,
-            order_count,
-            ..
-        } => format!("{side:?} {price} {total_qty}/{order_count}"),
     }
 }
 
@@ -227,6 +222,8 @@ impl<F: FnMut(&DownstreamRecord) -> bool + Send> DownstreamSession for Session<F
     }
 }
 
+type Levels = Vec<(i64, u128)>;
+
 #[derive(Clone, Copy)]
 struct Group<'a>(&'a ContractGroupHandle);
 
@@ -274,8 +271,10 @@ impl Group<'_> {
         self.state_machine.state_hash()
     }
 
-    fn depth(self, contract: u32) -> Depth {
-        self.state_machine.depth(contract, 5).unwrap()
+    fn depth(self, contract: u32) -> (Levels, Levels) {
+        let Depth { bids, asks, .. } = self.state_machine.depth(contract).unwrap();
+        let total = |side: Vec<_>| side.into_iter().map(|(price, qty, _)| (price, qty));
+        (total(bids).collect(), total(asks).collect())
     }
 
     fn active(self) -> usize {

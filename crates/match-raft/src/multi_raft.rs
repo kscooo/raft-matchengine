@@ -25,7 +25,7 @@ use crate::state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 
-const GROUP_CONFIG_VERSION: u32 = 5;
+const GROUP_CONFIG_VERSION: u32 = 6;
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy)]

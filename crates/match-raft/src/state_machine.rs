@@ -188,9 +188,9 @@ impl MatchStateMachine {
         inner.books.values().map(OrderBook::active_orders).sum()
     }
 
-    pub fn depth(&self, contract_id: ContractId, levels: usize) -> Option<Depth> {
+    pub fn depth(&self, contract_id: ContractId) -> Option<Depth> {
         let inner = self.inner.lock();
-        Some(inner.books.get(&contract_id)?.depth(levels))
+        Some(inner.books.get(&contract_id)?.depth())
     }
 
     fn snapshot_index(&self) -> u64 {
@@ -216,6 +216,8 @@ impl MatchStateMachine {
         let book = book.expect("validated contract");
         let events = &mut inner.event_buf;
         events.clear();
+        let sink = (self.md_sink.as_ref()).filter(|_| inner.metrics_rx.is_some());
+        book.public.events = sink.map(|_| Vec::new());
         let mut responses = Vec::new();
         let mut trades = 0;
         for &cmd in commands {
@@ -248,11 +250,9 @@ impl MatchStateMachine {
         metrics.pool_peak_orders.fetch_max(peak, Relaxed);
         metrics.pool_grow_count.fetch_max(grown, Relaxed);
 
-        if let (Some(sink), Some(_)) = (&self.md_sink, &inner.metrics_rx) {
-            let public: Vec<_> = events.iter().filter_map(MatchEvent::to_public).collect();
-            if !public.is_empty() {
-                sink(index, &public);
-            }
+        let public = book.public.events.take().filter(|p| !p.is_empty());
+        if let (Some(sink), Some(public)) = (sink, public) {
+            sink(index, &public);
         }
         let batch = (!events.is_empty() && self.role != NodeRole::MarketDataLearner).then(|| {
             DownstreamBatch {

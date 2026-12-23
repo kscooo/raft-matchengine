@@ -6,7 +6,13 @@ pub type UserId = u64;
 pub type SeqId = u64;
 pub type Price = i64;
 pub type Qty = u64;
-pub type Depth = (Vec<(Price, u128)>, Vec<(Price, u128)>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Depth {
+    pub seq: SeqId,
+    pub bids: Vec<(Price, u128, u32)>,
+    pub asks: Vec<(Price, u128, u32)>,
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,14 +252,6 @@ pub enum MatchEvent {
         canceled_qty: Qty,
         reason: CancelReason,
     },
-    BookLevelDelta {
-        seq: SeqId,
-        contract_id: ContractId,
-        side: Side,
-        price: Price,
-        total_qty: u128,
-        order_count: u32,
-    },
 }
 
 impl MatchEvent {
@@ -263,44 +261,7 @@ impl MatchEvent {
             MatchEvent::OrderAccepted { seq, .. }
             | MatchEvent::OrderRejected { seq, .. }
             | MatchEvent::TradeExecuted { seq, .. }
-            | MatchEvent::OrderCanceled { seq, .. }
-            | MatchEvent::BookLevelDelta { seq, .. } => seq,
-        }
-    }
-
-    #[inline]
-    pub const fn to_public(&self) -> Option<PublicMarketEvent> {
-        match *self {
-            MatchEvent::TradeExecuted {
-                seq,
-                contract_id,
-                taker_side,
-                price,
-                qty,
-                ..
-            } => Some(PublicMarketEvent::Trade {
-                seq,
-                contract_id,
-                taker_side,
-                price,
-                qty,
-            }),
-            MatchEvent::BookLevelDelta {
-                seq,
-                contract_id,
-                side,
-                price,
-                total_qty,
-                order_count,
-            } => Some(PublicMarketEvent::BookLevelDelta {
-                seq,
-                contract_id,
-                side,
-                price,
-                total_qty,
-                order_count,
-            }),
-            _ => None,
+            | MatchEvent::OrderCanceled { seq, .. } => seq,
         }
     }
 }
@@ -322,4 +283,14 @@ pub enum PublicMarketEvent {
         total_qty: u128,
         order_count: u32,
     },
+}
+
+impl PublicMarketEvent {
+    #[inline]
+    pub const fn seq(&self) -> SeqId {
+        match *self {
+            PublicMarketEvent::Trade { seq, .. }
+            | PublicMarketEvent::BookLevelDelta { seq, .. } => seq,
+        }
+    }
 }

@@ -141,15 +141,6 @@ macro_rules! wire_events {
                 $(MatchEvent::$name { $($field,)+ .. } => Kind::$name(proto::$name {
                     $($field: Wire::encode($field),)+
                 }),)+
-                MatchEvent::BookLevelDelta { side, price, total_qty, order_count, .. } => {
-                    Kind::BookLevelDelta(proto::BookLevelDelta {
-                        side: Wire::encode(side),
-                        price,
-                        total_qty_low: total_qty as u64,
-                        total_qty_high: (total_qty >> 64) as u64,
-                        order_count,
-                    })
-                }
             }
         }
 
@@ -164,14 +155,6 @@ macro_rules! wire_events {
                     contract_id,
                     $($field: Wire::decode(e.$field)?,)+
                 },)+
-                Kind::BookLevelDelta(e) => MatchEvent::BookLevelDelta {
-                    seq,
-                    contract_id,
-                    side: Wire::decode(e.side)?,
-                    price: e.price,
-                    total_qty: u128::from(e.total_qty_high) << 64 | u128::from(e.total_qty_low),
-                    order_count: e.order_count,
-                },
             })
         }
     };

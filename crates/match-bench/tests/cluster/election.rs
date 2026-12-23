@@ -71,8 +71,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     assert_eq!(mq.snapshot_events(), expected(&cmds));
     assert!(trail(&mq).ends_with(&[
         "cancel 1 1 SelfTradePrevention".into(),
-        "trade 6x2 1@100 left 0".into(),
-        "Ask 100 3/3".into()
+        "trade 6x2 1@100 left 0".into()
     ]));
     cmds.push(order(7, Bid));
     let last = lagging.send(cmds[6]).await;
@@ -214,8 +213,8 @@ async fn run_stalled_leader(failover: bool) {
     let configure = |opts: &mut GroupOptions| {
         opts.contracts = (1..=30).map(|id| (id, Default::default())).collect();
         opts.snapshot_schedule = None;
-        opts.relay_config.order_reject_bytes = 1_500;
-        opts.relay_config.apply_stall_bytes = 2_000;
+        opts.relay_config.order_reject_bytes = 700;
+        opts.relay_config.apply_stall_bytes = 900;
         opts.batcher_config.max_batch_wait = Duration::from_millis(100);
     };
     let nodes = net.start(CLUSTER, configure, |i| sinks[i].clone()).await;
@@ -244,7 +243,7 @@ async fn run_stalled_leader(failover: bool) {
     assert!(leader.applied() < tip && leader.active() > 0);
     assert_eq!((leader.snapshot_index(), leader.purged()), (None, None));
     assert!(!net.file(leader.node_id, "snapshot.bin").exists());
-    assert_eq!((next.pending(), mq.unique_event_count()), (30, 60));
+    assert_eq!((next.pending(), mq.unique_event_count()), (30, 30));
     assert!(sinks[to].attempts.lock().is_empty());
 
     if failover {
@@ -261,16 +260,7 @@ async fn run_stalled_leader(failover: bool) {
         leader.settle(&nodes).await;
     }
     wait_until!(leader.snapshot_index() == Some(tip));
-    let all = (1..=30).flat_map(|c| {
-        let canceled = format!("cancel {c} 1 UserRequest");
-        let accepted = format!("accept {c} 1");
-        [
-            accepted,
-            "Ask 100 1/1".into(),
-            canceled,
-            "Ask 100 0/0".into(),
-        ]
-    });
+    let all = (1..=30).flat_map(|c| [format!("accept {c} 1"), format!("cancel {c} 1 UserRequest")]);
     assert_eq!(trail(&mq), all.collect::<Vec<_>>());
     timeout(WAIT, stuck.join_all()).await.unwrap();
     stop(nodes).await;

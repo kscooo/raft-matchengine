@@ -95,7 +95,7 @@ impl Link {
 
 fn sealed(len: usize) -> Vec<u8> {
     let header = (7u32, [0u8; 32], 0u64, SnapshotMeta::default());
-    let mut data = b"MATCH-SNAPSHOT-4\n".to_vec();
+    let mut data = b"MATCH-SNAPSHOT-5\n".to_vec();
     bincode::serialize_into(&mut data, &header).unwrap();
     data.resize(data.len() + len, FILL);
     let checksum = Sha256::digest(&data);

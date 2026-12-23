@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use match_core::{MatchCommand, RejectReason, Side, TimeInForce};
+use match_core::{Depth, MatchCommand, RejectReason, Side, TimeInForce};
 use match_raft::{
     DownstreamSink, GroupOptions, GrpcRouter, MarketDataSink, MemoryDownstream, MultiRaftNode,
     NodeRole, S3Snapshots, wait_for_leader,
@@ -150,13 +150,13 @@ pub async fn run(s3_bucket: Option<String>) -> Result<()> {
         );
         ensure!(hash == expected, "state hash mismatch on node {id}");
     }
-    let depth = leader.state_machine.depth(CONTRACT, 5);
-    let (bids, asks) = depth.context("missing contract")?;
+    let depth = leader.state_machine.depth(CONTRACT);
+    let Depth { seq, bids, asks } = depth.context("missing contract")?;
     ensure!(
-        bids == [(99_900, 15)] && asks == [(100_200, 18)],
+        bids == [(99_900, 15, 1)] && asks == [(100_200, 18, 1)],
         "unexpected depth after retry"
     );
-    println!("Depth bids={bids:?} asks={asks:?}");
+    println!("Depth seq={seq} bids={bids:?} asks={asks:?}");
     println!(
         "Downstream contiguous seqs=1..={max_seq} | MarketDataLearner emitted {} public events",
         published.load(Ordering::Relaxed)

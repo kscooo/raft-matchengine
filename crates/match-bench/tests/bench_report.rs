@@ -97,5 +97,5 @@ async fn five_node_demo_rejects_replayed_market_order_and_converges() {
     let stdout = run("demo").await;
     assert!(stdout.contains("DuplicateOrderId"));
     assert_eq!(stdout.matches("pending=0 active_orders=2").count(), 5);
-    assert!(stdout.contains("Downstream contiguous seqs=1..=11"));
+    assert!(stdout.contains("Downstream contiguous seqs=1..=6"));
 }

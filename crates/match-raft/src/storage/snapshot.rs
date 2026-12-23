@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use crate::config::{GroupId, Snapshot, SnapshotMeta};
 use crate::invalid;
 
-const MAGIC: &[u8] = b"MATCH-SNAPSHOT-4\n";
+const MAGIC: &[u8] = b"MATCH-SNAPSHOT-5\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Header {

@@ -17,7 +17,6 @@ message Event {
     OrderRejected order_rejected = 2;
     TradeExecuted trade_executed = 3;
     OrderCanceled order_canceled = 4;
-    BookLevelDelta book_level_delta = 5;
   }
 }
 
@@ -51,14 +50,6 @@ message OrderCanceled {
   uint64 user_id = 2;
   uint64 canceled_qty = 3;
   CancelReason reason = 4;
-}
-
-message BookLevelDelta {
-  Side side = 1;
-  sint64 price = 2;
-  uint64 total_qty_low = 3;
-  uint64 total_qty_high = 4;
-  uint32 order_count = 5;
 }
 
 enum Side {

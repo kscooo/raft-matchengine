@@ -113,8 +113,7 @@ impl Load {
                 reason: CancelReason::UserRequest,
                 ..
             } => Some(cancel(order_id, user_id)),
-            MatchEvent::BookLevelDelta { .. }
-            | MatchEvent::OrderCanceled {
+            MatchEvent::OrderCanceled {
                 reason: CancelReason::SelfTradePrevention,
                 ..
             } => None,

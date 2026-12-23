@@ -99,8 +99,8 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
 async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_limit() {
     let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
     let tight = |opts: &mut GroupOptions| {
-        opts.relay_config.order_reject_bytes = 300;
-        opts.relay_config.apply_stall_bytes = 2_000;
+        opts.relay_config.order_reject_bytes = 140;
+        opts.relay_config.apply_stall_bytes = 1_000;
     };
     let nodes = net.start([Voter], tight, |_| sink.clone()).await;
     let [g] = groups(&nodes);
@@ -124,7 +124,7 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
             batcher.submit(1, cancel(1, 1)).await.unwrap();
         }
     });
-    wait_until!(stats().downstream_backlog_bytes >= 2_000);
+    wait_until!(stats().downstream_backlog_bytes >= 1_000);
     sleep(Duration::from_millis(200)).await;
     assert!(!repeated.is_finished());
     sink.block(false);
@@ -206,16 +206,16 @@ async fn timer_writes_only_the_successful_prefix_while_the_next_batch_retries() 
     let nodes = net.start([Voter], timed, |_| sink.clone()).await;
     let [g] = groups(&nodes);
     let first = g.send(order(1, Ask)).await;
-    wait_until!(sink.downstream.unique_event_count() == 2);
+    wait_until!(sink.downstream.unique_event_count() == 1);
     sink.block(true);
     let second = g.send(order(2, Bid)).await;
     sink.stuck_on(second).await;
     g.confirm(first).await;
     assert_eq!(g.pending(), 1);
-    assert_eq!(sink.downstream.unique_event_count(), 2);
+    assert_eq!(sink.downstream.unique_event_count(), 1);
     sink.block(false);
     g.confirm(second).await;
-    assert_eq!(sink.downstream.unique_event_count(), 4);
+    assert_eq!(sink.downstream.unique_event_count(), 2);
     finish(nodes, &sink.downstream).await;
 }
 
@@ -311,7 +311,7 @@ async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
     let (last, repeated) = attempts[1..].split_last().unwrap();
     assert_eq!((repeated[0].0, last.0), (trade, retry));
     assert!(repeated.iter().all(|batch| batch == &repeated[0]));
-    assert_eq!(sink.mq.assert_contiguous_no_gaps(), Ok(5));
+    assert_eq!(sink.mq.assert_contiguous_no_gaps(), Ok(3));
     assert_eq!(only("trade", &sink.mq).len(), 1);
     stop(nodes).await;
 }

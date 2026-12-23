@@ -620,7 +620,7 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
         let magic = [0x28, 0xb5, 0x2f, 0xfd];
         let at = b.windows(4).position(|w| w == magic).unwrap();
         let mut body = zstd::decode_all(&b[at..]).unwrap();
-        let last = body.len() - 44;
+        let last = body.len() - 72;
         assert_eq!(body[last..last + 8], trade.last_seq.to_le_bytes());
         body[last] ^= 1;
         b.truncate(at);

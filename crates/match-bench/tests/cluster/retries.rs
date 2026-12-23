@@ -60,6 +60,6 @@ async fn wal_replay_preserves_an_order_even_when_the_same_retry_is_too_far_ahead
     assert!(too_early(g.try_on(1, early).await));
     assert_eq!(stats(&n).commands_submitted, 0);
     assert_eq!((g.hash(), g.depth(1).1), (hash, vec![(100, 1)]));
-    assert_eq!(trail(&mq), ["accept 1 1", "Ask 100 1/1"]);
+    assert_eq!(trail(&mq), ["accept 1 1"]);
     finish([n], &mq).await;
 }

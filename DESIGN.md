@@ -33,9 +33,9 @@ The Raft log records input commands only. Every replica executes them in the sam
 
 ### Contracts and Raft groups
 
-A group carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, event sequence and order ID space.
+A group carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, event and market data numbering, and order ID space.
 
-The group digest is the SHA-256 of `(GROUP_CONFIG_VERSION, group_id, rules ordered by contract)`. Every business log entry, every snapshot and `group.meta` carry it, and a mismatch stops recovery or execution. Any change that could make the same commands produce a different result must raise `GROUP_CONFIG_VERSION`, currently 5. Changing rules or moving groups online needs a separate design.
+The group digest is the SHA-256 of `(GROUP_CONFIG_VERSION, group_id, rules ordered by contract)`. Every business log entry, every snapshot and `group.meta` carry it, and a mismatch stops recovery or execution. Any change that could make the same commands produce a different result must raise `GROUP_CONFIG_VERSION`, currently 6. Changing rules or moving groups online needs a separate design.
 
 Creating a group rejects duplicate groups or contracts, empty groups, invalid rules and voters without a sink. `bootstrap_group` and `change_membership` check the node ID, digest and voting eligibility of the peers. Neither kind of learner can become a voter. The underlying OpenRaft handle does not make these checks.
 
@@ -86,6 +86,19 @@ Unconfirmed events are limited in bytes per group.
 
 `check_topic` does not run at startup, because nodes could then not restart during an MQ outage. Transactions are not used. Consumers remove the duplicates of a failover.
 
+### Market data
+
+The MQ receives four kinds of events only: `OrderAccepted`, `OrderRejected`, `TradeExecuted` and `OrderCanceled`. Book changes stay out of the MQ. The Market Data Learner provides them to an external market data service.
+
+| Way | Interface | Content |
+|---|---|---|
+| Push changes | `MarketDataSink` | Public trades, and the current total and order count of each changed price. A count of 0 removes the price |
+| Pull the full book | `state_machine.depth(contract_id)` | All prices, and `seq`, the last market data number included |
+
+- **Own numbering**　Market data of each contract is numbered from 1 without gaps, independent of the event `seq`. Every replica counts, and the counter is part of the snapshot and the state hash. A restarted learner continues the numbers, and all learners use the same ones.
+- **Alignment**　Changes are neither kept nor resent, so a learner that is down or installs a snapshot misses some. The service buffers changes, pulls the full book, drops changes numbered up to `seq` and continues from `seq + 1`. After a gap it pulls again.
+- **Division of work**　The service handles user subscriptions, merged pushes and depth limits. The push callback holds the state machine lock, so it must not call `depth`.
+
 ### Failover
 
 - Every voter matches as soon as an entry is committed, without waiting for the MQ. The MQ decides when events arrive, never what was matched.
@@ -132,7 +145,7 @@ Building a snapshot of a million orders holds the lock for more than 0.1 s, so o
 
 It also builds once right after a restart that replayed beyond the local snapshot. `snapshot_schedule = None` turns automatic builds off.
 
-**Format**　`MATCH-SNAPSHOT-4`, metadata, a zstd body and a final SHA-256. Disk, S3 and node transfers use the same bytes. Orders are sorted by price and FIFO, and every 1,024 fixed 56-byte rows are regrouped by byte column. This shrinks a million orders from 58 MB to 12 MB.
+**Format**　`MATCH-SNAPSHOT-5`, metadata, a zstd body and a final SHA-256. Disk, S3 and node transfers use the same bytes. Orders are sorted by price and FIFO, and every 1,024 fixed 56-byte rows are regrouped by byte column. This shrinks a million orders from 58 MB to 12 MB.
 
 **Verify, then publish**　The learner reads the bytes back with the recovery decoder before writing them. It checks that the group and rules match, `W <= S`, the unconfirmed events have contiguous indices and sequences, every order is valid and the book is not crossed, and that the result equals the frozen state field by field. On any failure the group on this learner stops and the published snapshot stays.
 
@@ -226,7 +239,7 @@ The repository has only E2E tests and no unit tests. Every node runs real OpenRa
 | `cluster/groups.rs`, `retries.rs`, `partial_commit.rs` | Shared batches, backpressure, config conflicts, retries, failover after only a prefix was replicated |
 | `cluster/relay.rs`, `election.rs` | Pipelining and resends, backlog limits, unconfirmed trades across two failovers, snapshots and Followers ahead of a stalled Leader |
 | `cluster/chaos.rs` | Random partitions, failovers, restarts and MQ outages under concurrent load. Every event, reply and state hash is then checked against a single book |
-| `cluster/snapshot.rs`, `large_snapshot.rs`, `learners.rs`, `process.rs` | Scheduling, publication, damaged snapshots, S3 outages, installing a million orders, killing the learner |
+| `cluster/snapshot.rs`, `large_snapshot.rs`, `learners.rs`, `process.rs` | Scheduling, publication, damaged snapshots, S3 outages, installing a million orders, killing the learner, catching up on missed market data with the full book |
 | `cluster/transport.rs` | Late replies, broken and silent connections, damaged snapshot streams, a Follower behind a slow link catching up in steps |
 | `match-kafka/tests/kafka.rs` | Broker outages and hangs, permanently rejected messages, isolated leaders. The mock does not check idempotent sequences, so there is also a test for real clusters, ignored by default |
 
