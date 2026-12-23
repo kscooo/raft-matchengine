@@ -19,21 +19,9 @@ use tracing_subscriber::EnvFilter;
 
 use report::{GroupReport, Report, cpu_and_rss};
 
-cfg_if::cfg_if! {
-    if #[cfg(all(not(target_os = "macos"), feature = "alloc-jemalloc"))] {
-        #[global_allocator]
-        static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-        const ALLOCATOR: &str = "jemalloc";
-    } else if #[cfg(all(target_os = "macos", feature = "alloc-mimalloc"))] {
-        #[global_allocator]
-        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-        const ALLOCATOR: &str = "mimalloc";
-    } else if #[cfg(any(feature = "alloc-jemalloc", feature = "alloc-mimalloc"))] {
-        compile_error!("unsupported allocator for this target, use the default features");
-    } else {
-        const ALLOCATOR: &str = "system";
-    }
-}
+#[cfg(not(target_os = "macos"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser)]
 #[command(
@@ -138,8 +126,8 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
                 watermark_time_interval: Duration::from_millis(20),
                 ..Default::default()
             };
-            let added = node.add_contract_group(opts, Some(Arc::new(NoopDownstream)), None);
-            added.await?;
+            let sink = Arc::new(NoopDownstream);
+            node.add_contract_group(opts, Some(sink)).await?;
         }
         serve(&node).await?;
         nodes.push(node);
@@ -172,7 +160,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
         let group = leader.group(id).context("missing group")?;
         let wal = group.wal_metrics().await;
         let report = GroupReport {
-            metrics: leader.telemetry.group(id).snapshot(),
+            metrics: group.metrics.snapshot(),
             wal_syncs: wal.sync_batch_count,
             wal_bytes: wal.write_bytes,
         };
@@ -182,7 +170,6 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     let scheduled = counts.scheduled.iter();
     let report = Report {
         tag: args.tag,
-        allocator: ALLOCATOR,
         contracts: args.contracts,
         concurrency: args.concurrency,
         duration_secs: elapsed,

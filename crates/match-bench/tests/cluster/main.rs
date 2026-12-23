@@ -19,8 +19,8 @@ use match_raft::config::{SnapshotData, SnapshotMeta};
 use match_raft::metrics::GroupSnapshot;
 use match_raft::{
     BatcherError, ContractGroupHandle, DeliveryFuture, DownstreamRecord, DownstreamSession,
-    DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, SnapshotSchedule,
-    wait_for_leader, wait_until_this_node_is_leader,
+    DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, RelayConfig,
+    SnapshotSchedule, wait_for_leader,
 };
 use openraft::{BasicNode, async_runtime::WatchReceiver};
 use parking_lot::Mutex;
@@ -51,8 +51,8 @@ mod books;
 mod chaos;
 mod election;
 mod groups;
+mod kafka;
 mod large_snapshot;
-mod learners;
 mod market_data;
 mod partial_commit;
 mod process;
@@ -120,7 +120,11 @@ fn unix_ns() -> u64 {
 }
 
 fn expected(commands: &[MatchCommand]) -> Vec<MatchEvent> {
-    let mut book = OrderBook::new(1, 64);
+    replay(1, commands)
+}
+
+fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
+    let mut book = OrderBook::new(contract, 64);
     let mut events = vec![];
     for &cmd in commands {
         book.execute(cmd, &mut events);
@@ -343,8 +347,12 @@ impl Group<'_> {
     }
 
     async fn leads(self) {
-        let ready = wait_until_this_node_is_leader(&self.raft, WAIT).await;
-        ready.unwrap();
+        let metrics = self.raft.metrics();
+        wait_until!({
+            let m = metrics.borrow_watched();
+            let term = m.last_applied.map(|id| id.committed_leader_id().term);
+            m.state.is_leader() && term == Some(m.current_term)
+        });
     }
 }
 
@@ -362,7 +370,7 @@ async fn ring(all: &[Group<'_>]) -> [usize; 3] {
 }
 
 fn stats(n: &MultiRaftNode) -> GroupSnapshot {
-    n.telemetry.snapshot().into_values().next().unwrap()
+    group(n).metrics.snapshot()
 }
 
 fn builds(n: &MultiRaftNode) -> u64 {
@@ -492,13 +500,13 @@ fn node(id: u64) -> MultiRaftNode {
 }
 
 async fn refused(n: &mut MultiRaftNode, opts: GroupOptions) -> String {
-    let added = n.add_contract_group(opts, Some(MemoryDownstream::new()), None);
+    let added = n.add_contract_group(opts, Some(MemoryDownstream::new()));
     format!("{:#}", added.await.err().expect("group accepted"))
 }
 
 async fn open(id: u64, opts: GroupOptions, sink: Arc<dyn DownstreamSink>) -> MultiRaftNode {
     let mut n = node(id);
-    n.add_contract_group(opts, Some(sink), None).await.unwrap();
+    n.add_contract_group(opts, Some(sink)).await.unwrap();
     n
 }
 

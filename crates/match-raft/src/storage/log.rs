@@ -255,7 +255,6 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             log.save_user_data(Some(MsgPack(id)))?;
         }
         log.flush(true, Some(Flushed(Box::new(flushed))))?;
-        self.metrics.wal_append_ns.record_since(start_ns);
         Ok(())
     }
 

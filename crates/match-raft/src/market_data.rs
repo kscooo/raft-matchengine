@@ -39,7 +39,7 @@ impl Subscribers {
         self.0.is_empty()
     }
 
-    pub fn publish(&mut self, events: &[PublicMarketEvent], limit: usize) {
+    pub fn publish(&mut self, events: Vec<PublicMarketEvent>, limit: usize) {
         let events = Events::from(events);
         self.0.retain(|s| {
             s.queued.fetch_add(events.len(), Relaxed) < limit && s.tx.send(events.clone()).is_ok()

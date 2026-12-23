@@ -31,8 +31,6 @@ fn count(hist: &Value) -> u64 {
 #[tokio::test]
 async fn cli_measures_each_accepted_command_and_separates_placements() {
     let (r, stdout) = bench("--concurrency 16 --depth 1 --cross-pct 0").await;
-    #[cfg(all(feature = "alloc-platform", target_os = "linux"))]
-    assert!(stdout.contains("alloc jemalloc"), "{stdout}");
     assert!(
         stdout.contains("contracts 4 | groups 2 | workers 16"),
         "{stdout}"
@@ -54,12 +52,7 @@ async fn cli_measures_each_accepted_command_and_separates_placements() {
         assert_eq!(g["write_errors"], 0);
         assert!(g["wal_syncs"].as_u64() > Some(0) && g["wal_bytes"].as_u64() > Some(0));
         submitted += g["commands_submitted"].as_u64().unwrap();
-        for hist in [
-            "submit_to_first_rpc_ns",
-            "replication_rpc_ns",
-            "wal_flush_ns",
-            "commit_to_apply_ns",
-        ] {
+        for hist in ["replication_rpc_ns", "wal_flush_ns", "commit_to_apply_ns"] {
             let at = |p| g[hist][p].as_u64().unwrap();
             let ordered = at("p50") > 0 && at("p50") <= at("p99") && at("p99") <= at("max");
             assert!(ordered, "{hist}");

@@ -8,7 +8,7 @@ use anyhow::{Context, ensure};
 use futures::{Stream, TryStreamExt};
 use match_core::{
     ContractId, ContractRules, Depth, MatchCommand, MatchEvent, OrderBook, OrderBookSnapshot,
-    PublicMarketEvent, RaftPayload, RaftResponse,
+    RaftPayload, RaftResponse,
 };
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -63,8 +63,6 @@ impl DownstreamBatch {
     }
 }
 
-pub type MarketDataSink = Arc<dyn Fn(u64, &[PublicMarketEvent]) + Send + Sync>;
-
 type Metrics = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +96,6 @@ pub struct MatchStateMachine {
     commits: CommitTimes,
     inner: Arc<Mutex<Inner>>,
     relay_tx: Option<RelaySender>,
-    md_sink: Option<MarketDataSink>,
     subscriber_backlog: usize,
 }
 
@@ -109,7 +106,6 @@ impl MatchStateMachine {
         observer: Arc<GroupObserver>,
         log: &mut LogStore,
         relay_tx: Option<RelaySender>,
-        md_sink: Option<MarketDataSink>,
     ) -> anyhow::Result<Self> {
         let capacity = options.initial_pool_capacity;
         let books = options.contracts.iter();
@@ -136,7 +132,6 @@ impl MatchStateMachine {
                 metrics_rx: None,
             })),
             relay_tx,
-            md_sink,
             subscriber_backlog: options.subscriber_backlog,
         };
         let path = sm.snapshot_path.clone();
@@ -237,17 +232,13 @@ impl MatchStateMachine {
         let book = book.expect("validated contract");
         let events = &mut inner.event_buf;
         events.clear();
-        let sink = (self.md_sink.as_ref()).filter(|_| inner.metrics_rx.is_some());
         let subscribers = inner.subscribers.get_mut(&contract_id);
         let subscribers = subscribers.filter(|s| !s.is_empty());
-        let wanted = sink.is_some() || subscribers.is_some();
-        book.public.events = wanted.then(Vec::new);
+        book.public.events = subscribers.is_some().then(Vec::new);
         let mut responses = Vec::new();
-        let mut trades = 0;
         for &cmd in commands {
             let first = events.len();
             let filled = book.execute(cmd, events);
-            trades += u64::from(filled);
             if inner.leader_term.is_some() {
                 let rejection = match events.get(first) {
                     Some(MatchEvent::OrderRejected { reason, .. }) => Some(*reason),
@@ -262,26 +253,12 @@ impl MatchStateMachine {
             }
         }
 
-        let elapsed = monotonic_ns().saturating_sub(start_ns);
         let metrics = &self.observer.metrics;
-        let count = commands.len() as u64;
-        metrics.match_batch_ns.record(elapsed);
-        metrics.match_cmd_ns.record(elapsed / count.max(1));
-        metrics.commands_executed.add(count);
-        metrics.trades_executed.add(trades);
-        metrics.events_emitted.add(events.len() as u64);
-        let (peak, grown) = (book.pool.peak_count() as u64, book.pool.grow_count());
-        metrics.pool_peak_orders.fetch_max(peak, Relaxed);
-        metrics.pool_grow_count.fetch_max(grown, Relaxed);
-
+        metrics.match_batch_ns.record_since(start_ns);
+        metrics.commands_executed.add(commands.len() as u64);
         let public = book.public.events.take().filter(|p| !p.is_empty());
-        if let Some(public) = public {
-            if let Some(sink) = sink {
-                sink(index, &public);
-            }
-            if let Some(subscribers) = subscribers {
-                subscribers.publish(&public, self.subscriber_backlog);
-            }
+        if let (Some(public), Some(subscribers)) = (public, subscribers) {
+            subscribers.publish(public, self.subscriber_backlog);
         }
         let batch = (!events.is_empty() && self.role != NodeRole::MarketDataLearner).then(|| {
             DownstreamBatch {

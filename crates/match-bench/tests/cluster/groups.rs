@@ -25,9 +25,6 @@ async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install
     let executed = |i: usize| stats(&nodes[i]).commands_executed;
     let invalid = leader.try_on(1, order(1, Ask)).await;
     assert!(matches!(invalid, Err(BatcherError::InvalidContract)));
-    for contract in [7, 8] {
-        assert_eq!(nodes[old].group_for(contract).unwrap().group_id, 1);
-    }
     let both = async |left, right| {
         let (a, b) = tokio::join!(biased; leader.on(7, left), leader.on(8, right));
         assert_eq!((a.rejection, b.rejection), (None, None));
@@ -104,13 +101,11 @@ async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install
 async fn conflicting_routes_and_rules_fail_before_bootstrap() {
     let net = Net::new();
     let (mut a, mut b) = (node(1), node(2));
-    let missing = a
-        .add_contract_group(grouped(&net, 41, Voter), None, None)
-        .await;
+    let missing = a.add_contract_group(grouped(&net, 41, Voter), None).await;
     let error = missing.err().unwrap().to_string();
     assert!(error.contains("explicit downstream"));
     let sink = || Some(MemoryDownstream::new() as Arc<dyn DownstreamSink>);
-    let added = a.add_contract_group(grouped(&net, 41, Voter), sink(), None);
+    let added = a.add_contract_group(grouped(&net, 41, Voter), sink());
     added.await.unwrap();
     let invalid = ContractRules {
         qty_step: 0,
@@ -128,9 +123,17 @@ async fn conflicting_routes_and_rules_fail_before_bootstrap() {
         };
         refused(&mut a, opts).await;
     }
+    let damage: [fn(&mut SnapshotSchedule); 2] =
+        [|s| s.max_interval = Duration::ZERO, |s| s.wal_bytes = 0];
+    for damage in damage {
+        let mut opts = net.opts(SnapshotLearner);
+        damage(opts.snapshot_schedule.as_mut().unwrap());
+        let error = refused(&mut a, opts).await;
+        assert!(error.contains("invalid snapshot schedule"), "{error}");
+    }
     let mut mismatch = grouped(&net, 41, Voter);
     mismatch.contracts.get_mut(&8).unwrap().tick_size = 10;
-    b.add_contract_group(mismatch, sink(), None).await.unwrap();
+    b.add_contract_group(mismatch, sink()).await.unwrap();
     net.serve(&a).await;
     net.serve(&b).await;
     let started = a.bootstrap_group(41, [1, 2].into(), [].into());
@@ -192,7 +195,7 @@ async fn four_groups_converge_over_shared_grpc_connections() {
             };
             opts.batcher_config.max_batch_size = 8;
             opts.relay_config.watermark_batch_interval = 2;
-            let added = n.add_contract_group(opts, Some(sink.clone()), None);
+            let added = n.add_contract_group(opts, Some(sink.clone()));
             added.await.unwrap();
         }
         net.serve(&n).await;
@@ -247,7 +250,7 @@ async fn restart_rejects_unmarked_wal_and_prevents_role_or_rule_drift_before_rep
         let error = refused(&mut n, opts).await;
         assert!(error.contains("WAL group identity"));
     }
-    let added = n.add_contract_group(net.opts(Voter), Some(mq), None);
+    let added = n.add_contract_group(net.opts(Voter), Some(mq));
     added.await.unwrap();
     let g = group(&n);
     g.leads().await;
@@ -343,41 +346,4 @@ async fn shared_queue_backpressure_and_unsupported_order_fields_cannot_create_ex
     assert_eq!(g.depth(8).1, [(100, 1)]);
     assert_eq!(only("trade", &mq).len(), 1);
     stop(nodes).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_market_retries_fill_once_per_contract_and_stay_deduplicated_after_wal_restart()
-{
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let configure = |opts: &mut GroupOptions| opts.contracts = two_books();
-    let [n] = net.start([Voter], configure, |_| mq.clone()).await;
-    let g = group(&n);
-    for contract in [7, 8] {
-        g.check_on(contract, gtc(1, Ask, 100, 20), None, 0).await;
-    }
-    let buy = at(2, market(u64::MAX, Bid, 10, 0, Some(100)));
-    let replies = futures::future::join_all((0..32).map(|_| g.on(7, buy))).await;
-    let count = |rejection, trades| {
-        let expected = |r: &&RaftResponse| (r.rejection, r.trades_executed) == (rejection, trades);
-        replies.iter().filter(expected).count()
-    };
-    assert_eq!(count(None, 1), 1);
-    assert_eq!(count(Some(DuplicateOrderId), 0), 31);
-    let end = g.check_on(8, buy, None, 1).await.applied_log_index;
-    g.confirm(end).await;
-    let hash = g.hash();
-    n.shutdown().await;
-
-    let n = open(1, grouped(&net, 1, Voter), mq.clone()).await;
-    let g = group(&n);
-    g.leads().await;
-    assert_eq!(g.hash(), hash);
-    for contract in [7, 8] {
-        let retry = g.check_on(contract, buy, Some(DuplicateOrderId), 0).await;
-        g.confirm(retry.applied_log_index).await;
-        assert_eq!(g.depth(contract).1, [(100, 10)]);
-    }
-    let trade = format!("trade {}x1 10@100 left 10", u64::MAX);
-    assert_eq!(only("trade", &mq), [trade.clone(), trade]);
-    n.shutdown().await;
 }

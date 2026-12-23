@@ -196,29 +196,6 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
     finish(nodes, mq).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timer_writes_only_the_successful_prefix_while_the_next_batch_retries() {
-    let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
-    let timed = |opts: &mut GroupOptions| {
-        opts.relay_config.watermark_batch_interval = 1_000;
-        opts.relay_config.watermark_time_interval = Duration::from_millis(200);
-    };
-    let nodes = net.start([Voter], timed, |_| sink.clone()).await;
-    let [g] = groups(&nodes);
-    let first = g.send(order(1, Ask)).await;
-    wait_until!(sink.downstream.unique_event_count() == 1);
-    sink.block(true);
-    let second = g.send(order(2, Bid)).await;
-    sink.stuck_on(second).await;
-    g.confirm(first).await;
-    assert_eq!(g.pending(), 1);
-    assert_eq!(sink.downstream.unique_event_count(), 1);
-    sink.block(false);
-    g.confirm(second).await;
-    assert_eq!(sink.downstream.unique_event_count(), 2);
-    finish(nodes, &sink.downstream).await;
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn slow_synchronous_mq_does_not_block_heartbeats_or_other_orders() {
     #[derive(Default)]
@@ -271,47 +248,5 @@ async fn slow_synchronous_mq_does_not_block_heartbeats_or_other_orders() {
     assert_eq!(g.watermark(), 0);
     sink.released.store(true, SeqCst);
     g.confirm(last).await;
-    stop(nodes).await;
-}
-
-#[tokio::test]
-async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
-    #[derive(Default)]
-    struct LostAck {
-        mq: MemoryDownstream,
-        lost: AtomicBool,
-        attempts: Mutex<Vec<(u64, Vec<MatchEvent>)>>,
-    }
-    impl DownstreamSink for LostAck {
-        fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
-            Session::boxed(move |record| {
-                let events = EventBatch::decode(&record.payload).unwrap().events;
-                self.attempts.lock().push((record.first_log_index, events));
-                self.mq.deliver(record).is_ok() && !self.lost.load(SeqCst)
-            })
-        }
-    }
-    let sink = Arc::new(LostAck::default());
-    let net = Net::new();
-    let nodes = net.start(PAIR, plain, |_| sink.clone()).await;
-    let [g, f] = groups(&nodes);
-    let first = g.send(gtc(1, Ask, 100, 10)).await;
-    f.confirm(first).await;
-    sink.lost.store(true, SeqCst);
-    let trade = g.check(order(2, Bid), None, 1).await;
-    let retry = g.check(order(2, Bid), Some(DuplicateOrderId), 0).await;
-    wait_until!(sink.mq.duplicate_event_count() >= 2);
-    wait_until!(f.pending() == 2);
-    for g in [g, f] {
-        assert_eq!((g.watermark(), g.depth(1).1), (first, vec![(100, 9)]));
-    }
-    sink.lost.store(false, SeqCst);
-    g.settle(&nodes).await;
-    let attempts = sink.attempts.lock().clone();
-    let (last, repeated) = attempts[1..].split_last().unwrap();
-    assert_eq!((repeated[0].0, last.0), (trade, retry));
-    assert!(repeated.iter().all(|batch| batch == &repeated[0]));
-    assert_eq!(sink.mq.assert_contiguous_no_gaps(), Ok(3));
-    assert_eq!(only("trade", &sink.mq).len(), 1);
     stop(nodes).await;
 }

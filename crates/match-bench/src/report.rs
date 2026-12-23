@@ -15,7 +15,6 @@ pub struct GroupReport {
 #[derive(Serialize)]
 pub struct Report {
     pub tag: String,
-    pub allocator: &'static str,
     pub contracts: usize,
     pub concurrency: usize,
     pub duration_secs: f64,
@@ -50,9 +49,8 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "{} | alloc {} | contracts {} | groups {} | workers {} | {:.1}s",
+            "{} | contracts {} | groups {} | workers {} | {:.1}s",
             self.tag,
-            self.allocator,
             self.contracts,
             self.groups.len(),
             self.concurrency,

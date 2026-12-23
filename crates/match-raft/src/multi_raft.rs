@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use match_core::{ContractId, ContractRules};
 use openraft::async_runtime::WatchReceiver;
-use openraft::{Config, RaftMetrics, SnapshotPolicy};
+use openraft::{Config, SnapshotPolicy};
 use raft_log::FlushMetrics;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::unbounded_channel;
@@ -15,14 +15,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::batcher::{BatcherConfig, CommandBatcher};
-use crate::config::{GroupId, LogId, MatchRaft, NodeId, TypeConfig, new_cluster_node};
+use crate::config::{GroupId, LogId, MatchRaft, NodeId, new_cluster_node};
 use crate::market_data::{ServedContracts, market_data_service};
-use crate::metrics::{GroupObserver, Telemetry};
+use crate::metrics::{GroupMetrics, GroupObserver};
 use crate::network::{
     DispatchTable, GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, raft_service, spawn_grpc_server,
 };
 use crate::relay::{Backlog, DownstreamSink, RelayConfig, RelaySender, relay};
-use crate::state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
+use crate::state_machine::{MatchStateMachine, NodeRole};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 
@@ -174,6 +174,7 @@ pub struct ContractGroupHandle {
     pub raft: MatchRaft,
     pub state_machine: MatchStateMachine,
     pub batcher: CommandBatcher,
+    pub metrics: Arc<GroupMetrics>,
     log: LogStore,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -198,9 +199,7 @@ impl ContractGroupHandle {
 pub struct MultiRaftNode {
     pub node_id: NodeId,
     pub router: GrpcRouter,
-    pub telemetry: Arc<Telemetry>,
     pub groups: BTreeMap<GroupId, ContractGroupHandle>,
-    routes: BTreeMap<ContractId, GroupId>,
     dispatch_table: DispatchTable,
     market_data: ServedContracts,
 }
@@ -210,9 +209,7 @@ impl MultiRaftNode {
         Self {
             node_id,
             router,
-            telemetry: Default::default(),
             groups: BTreeMap::new(),
-            routes: BTreeMap::new(),
             dispatch_table: Default::default(),
             market_data: Default::default(),
         }
@@ -235,7 +232,6 @@ impl MultiRaftNode {
         &mut self,
         opts: GroupOptions,
         downstream: Option<Arc<dyn DownstreamSink>>,
-        md_sink: Option<MarketDataSink>,
     ) -> Result<&ContractGroupHandle> {
         let (node_id, group_id, role) = (self.node_id, opts.group_id, opts.role);
         ensure!(
@@ -249,7 +245,7 @@ impl MultiRaftNode {
         );
         for &contract in opts.contracts.keys() {
             ensure!(
-                !self.routes.contains_key(&contract),
+                !self.market_data.read().contains_key(&contract),
                 "contract {contract} already assigned"
             );
             ensure!(
@@ -264,25 +260,22 @@ impl MultiRaftNode {
         let observer = Arc::new(GroupObserver {
             node_id,
             group_id,
-            metrics: self.telemetry.group(group_id),
-            unsent_batch: Default::default(),
+            metrics: Default::default(),
         });
         let dir = opts
             .root_dir
             .join(format!("node-{node_id}-market-{group_id}"));
         let identity = (b"MATCH-WAL-2", node_id, group_id, role, config_id);
         let metrics = observer.metrics.clone();
-        let mut log = LogStore::open(&dir, &identity, opts.wal_flush_wait, metrics)?;
+        let mut log = LogStore::open(&dir, &identity, opts.wal_flush_wait, metrics.clone())?;
         let backlog = Backlog::new(opts.relay_config, observer.clone());
         let (tx, relay_rx) = unbounded_channel();
         let relay_tx = downstream.is_some().then(|| RelaySender {
             tx,
             backlog: backlog.clone(),
         });
-        let md_sink = md_sink.filter(|_| role == NodeRole::MarketDataLearner);
-        let opened =
-            MatchStateMachine::open(&opts, &dir, observer.clone(), &mut log, relay_tx, md_sink);
-        let sm = opened.await?;
+        let sm = MatchStateMachine::open(&opts, &dir, observer.clone(), &mut log, relay_tx);
+        let sm = sm.await?;
         let network = GroupNetwork::new(self.router.clone(), observer.clone());
         let raft = MatchRaft::build(node_id, raft_config, network, log.clone(), sm.clone()).await?;
         sm.attach_metrics(raft.metrics());
@@ -316,8 +309,6 @@ impl MultiRaftNode {
             backlog,
         );
         tasks.push(writer);
-        self.routes
-            .extend(contracts.clone().map(|id| (id, group_id)));
         self.dispatch_table.write().insert(group_id, raft.clone());
         let served = contracts.map(|id| (id, sm.clone()));
         self.market_data.write().extend(served);
@@ -328,6 +319,7 @@ impl MultiRaftNode {
             raft,
             state_machine: sm,
             batcher,
+            metrics,
             contracts: opts.contracts,
             log,
             tasks,
@@ -337,10 +329,6 @@ impl MultiRaftNode {
 
     pub fn group(&self, group_id: GroupId) -> Option<&ContractGroupHandle> {
         self.groups.get(&group_id)
-    }
-
-    pub fn group_for(&self, contract_id: ContractId) -> Option<&ContractGroupHandle> {
-        self.group(*self.routes.get(&contract_id)?)
     }
 
     fn local_group(&self, group_id: GroupId) -> Result<&ContractGroupHandle> {
@@ -416,27 +404,14 @@ impl MultiRaftNode {
     }
 }
 
-async fn wait_ready(
-    raft: &MatchRaft,
-    timeout: Duration,
-    ready: impl Fn(&RaftMetrics<TypeConfig>) -> bool + Send + Sync,
-) -> Result<NodeId> {
-    let applied = |m: &RaftMetrics<TypeConfig>| {
-        m.last_applied
-            .is_some_and(|id| id.committed_leader_id().term == m.current_term && id.index >= 1)
-    };
-    let wait = raft.wait(Some(timeout));
-    let metrics = wait
-        .metrics(|m| ready(m) && applied(m), "leader ready")
-        .await?;
-    metrics.current_leader.context("no leader")
-}
-
 pub async fn wait_for_leader(raft: &MatchRaft, timeout: Duration) -> Result<NodeId> {
-    wait_ready(raft, timeout, |m| m.current_leader.is_some()).await
-}
-
-pub async fn wait_until_this_node_is_leader(raft: &MatchRaft, timeout: Duration) -> Result<()> {
-    wait_ready(raft, timeout, |m| m.state.is_leader()).await?;
-    Ok(())
+    let wait = raft.wait(Some(timeout));
+    let ready = wait.metrics(
+        |m| {
+            let term = m.last_applied.map(|id| id.committed_leader_id().term);
+            m.current_leader.is_some() && term == Some(m.current_term)
+        },
+        "leader ready",
+    );
+    ready.await?.current_leader.context("no leader")
 }

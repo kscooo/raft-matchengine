@@ -1,30 +1,22 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use match_core::{Depth, MatchCommand, RejectReason, Side, TimeInForce};
 use match_raft::{
-    DownstreamSink, GroupOptions, GrpcRouter, MarketDataSink, MemoryDownstream, MultiRaftNode,
-    NodeRole, S3Snapshots, wait_for_leader,
+    DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, NodeRole,
+    S3Snapshots, wait_for_leader,
 };
 use tokio::time::{sleep, timeout};
 
-use crate::{ALLOCATOR, serve, workload};
+use crate::{serve, workload};
 
 const CONTRACT: u32 = 1;
 
 pub async fn run(s3_bucket: Option<String>) -> Result<()> {
-    println!(
-        "Starting 5-node cluster (3 Voters + 1 SnapshotLearner + 1 MarketDataLearner), allocator={ALLOCATOR}"
-    );
+    println!("Starting 3 Voters, 1 SnapshotLearner and 1 MarketDataLearner");
     let router = GrpcRouter::default();
     let downstream = MemoryDownstream::new();
-    let published = Arc::new(AtomicU64::new(0));
-    let published_by_sink = published.clone();
-    let md_sink: MarketDataSink = Arc::new(move |_, events| {
-        published_by_sink.fetch_add(events.len() as u64, Ordering::Relaxed);
-    });
     let dir = tempfile::tempdir()?;
     let mut s3 = None;
     if let Some(bucket) = s3_bucket {
@@ -51,8 +43,7 @@ pub async fn run(s3_bucket: Option<String>) -> Result<()> {
         opts.s3_snapshots = s3.clone();
         opts.relay_config.watermark_batch_interval = 1;
         let sink: Arc<dyn DownstreamSink> = downstream.clone();
-        let added = node.add_contract_group(opts, Some(sink), Some(md_sink.clone()));
-        added.await?;
+        node.add_contract_group(opts, Some(sink)).await?;
         serve(&node).await?;
         nodes.push(node);
     }
@@ -157,10 +148,7 @@ pub async fn run(s3_bucket: Option<String>) -> Result<()> {
         "unexpected depth after retry"
     );
     println!("Depth seq={seq} bids={bids:?} asks={asks:?}");
-    println!(
-        "Downstream contiguous seqs=1..={max_seq} | MarketDataLearner emitted {} public events",
-        published.load(Ordering::Relaxed)
-    );
+    println!("Downstream contiguous seqs=1..={max_seq}");
     for node in nodes {
         node.shutdown().await;
     }

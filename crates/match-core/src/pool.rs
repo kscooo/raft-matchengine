@@ -38,8 +38,6 @@ pub struct OrderPool {
     slots: Vec<OrderNode>,
     free_head: SlotIdx,
     active_count: usize,
-    peak_count: usize,
-    grow_count: u64,
 }
 
 impl OrderPool {
@@ -50,8 +48,6 @@ impl OrderPool {
             slots,
             free_head: INVALID_SLOT,
             active_count: 0,
-            peak_count: 0,
-            grow_count: 0,
         }
     }
 
@@ -59,18 +55,9 @@ impl OrderPool {
         self.active_count
     }
 
-    pub fn peak_count(&self) -> usize {
-        self.peak_count
-    }
-
-    pub fn grow_count(&self) -> u64 {
-        self.grow_count
-    }
-
     #[inline]
     pub(crate) fn alloc(&mut self, node: OrderNode) -> SlotIdx {
         self.active_count += 1;
-        self.peak_count = self.peak_count.max(self.active_count);
         let slot = self.free_head;
         if slot != INVALID_SLOT {
             self.free_head = std::mem::replace(self.get_mut(slot), node).next;
@@ -88,7 +75,6 @@ impl OrderPool {
         let add = self.slots.len().max(1024);
         assert!(self.slots.len() + add < INVALID_SLOT as usize);
         self.slots.reserve(add);
-        self.grow_count += 1;
     }
 
     #[inline]

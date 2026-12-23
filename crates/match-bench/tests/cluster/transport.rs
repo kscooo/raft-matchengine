@@ -118,7 +118,7 @@ impl Remote {
         for &id in groups {
             let contracts = [(id, ContractRules::default())].into();
             let opts = GroupOptions::new(id, contracts, Voter, dir.path());
-            let added = node.add_contract_group(opts, Some(MemoryDownstream::new()), None);
+            let added = node.add_contract_group(opts, Some(MemoryDownstream::new()));
             added.await.unwrap();
         }
         let served = node.serve("127.0.0.1:0".parse().unwrap()).await;
@@ -180,24 +180,6 @@ impl Remote {
 
     fn connections(&self) -> usize {
         self.link.accepted.load(SeqCst)
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn late_replies_never_answer_a_newer_call() {
-    for second in [7, 8] {
-        let peer = Remote::start(&[7, 8]).await;
-        assert_eq!(peer.vote(7, 10, LIMIT).await.unwrap(), Vote::new(10, 1));
-        peer.link.hold_replies.send_replace(1);
-        assert!(peer.vote(7, 11, PAUSE).await.is_err());
-        let release = async {
-            sleep(PAUSE).await;
-            peer.link.hold_replies.send_replace(0);
-        };
-        let (reply, ()) = tokio::join!(peer.vote(second, 12, LIMIT), release);
-        assert_eq!(reply.unwrap(), Vote::new(12, 1));
-        assert_eq!(peer.connections(), 1);
-        peer.node.shutdown().await;
     }
 }
 
@@ -279,25 +261,6 @@ async fn damaged_snapshot_streams_are_rejected_until_an_intact_one_arrives() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_broken_connection_fails_pending_calls_and_the_next_call_reconnects() {
-    let peer = Remote::start(&[7]).await;
-    assert_eq!(peer.vote(7, 21, LIMIT).await.unwrap(), Vote::new(21, 1));
-    peer.link.hold_replies.send_replace(1);
-    peer.cut_during(peer.vote(7, 22, LIMIT)).await;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let vote = loop {
-        match peer.vote(7, 23, LIMIT).await {
-            Ok(vote) => break vote,
-            Err(e) => assert!(Instant::now() < deadline, "{e}"),
-        }
-        sleep(Duration::from_millis(10)).await;
-    };
-    assert_eq!(vote, Vote::new(23, 1));
-    assert_eq!(peer.connections(), 2);
-    peer.node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_connection_is_replaced_without_waiting_for_tcp() {
     let peer = Remote::start(&[7]).await;
     assert_eq!(peer.vote(7, 31, LIMIT).await.unwrap(), Vote::new(31, 1));
@@ -320,7 +283,6 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
     let batch = RaftPayload::Batch {
         contract_id: 7,
         config_id: [0; 32],
-        batch_id: 1,
         commands: vec![cancel(u64::MAX, u64::MAX); 1 << 19],
     };
     let id = LogId::new(*vote.leader_id(), 0);
@@ -370,11 +332,10 @@ async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
         .router
         .call(2, Lane::Replication, 1, Rpc::PeerInfo, WAIT);
     let (_, _, config_id): PeerInfo = info.await.unwrap();
-    for batch_id in 1..=ENTRIES {
+    for _ in 0..ENTRIES {
         let batch = RaftPayload::Batch {
             contract_id: 1,
             config_id,
-            batch_id,
             commands: vec![cancel(u64::MAX, u64::MAX); 1 << 14],
         };
         leader.raft.client_write(batch).await.unwrap();

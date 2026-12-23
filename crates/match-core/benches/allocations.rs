@@ -38,7 +38,6 @@ fn main() {
     let mut events = Vec::with_capacity(64);
     support::fill(&mut book, &mut events, 200, 100);
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
-    let growths = book.pool.grow_count();
     for round in 0..1000u64 {
         let id = 10_000 + round * 4;
         for cmd in [
@@ -52,9 +51,7 @@ fn main() {
         }
     }
     println!(
-        "allocator={} steady_state_allocations={} pool_growths={}",
-        support::NAME,
-        ALLOCATIONS.load(Ordering::Relaxed) - allocations,
-        book.pool.grow_count() - growths
+        "steady_state_allocations={}",
+        ALLOCATIONS.load(Ordering::Relaxed) - allocations
     );
 }

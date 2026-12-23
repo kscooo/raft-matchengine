@@ -1,15 +1,9 @@
 use match_core::{MatchCommand, MatchEvent, OrderBook, Side, TimeInForce};
 
 #[cfg(target_os = "macos")]
-pub use mimalloc::MiMalloc as Allocator;
+pub use std::alloc::System as Allocator;
 #[cfg(not(target_os = "macos"))]
 pub use tikv_jemallocator::Jemalloc as Allocator;
-
-pub const NAME: &str = if cfg!(target_os = "macos") {
-    "mimalloc"
-} else {
-    "jemalloc"
-};
 
 pub fn place(id: u64, side: Side, price: i64, qty: u64, tif: TimeInForce) -> MatchCommand {
     MatchCommand::PlaceLimit {

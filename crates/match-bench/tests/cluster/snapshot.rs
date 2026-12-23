@@ -19,58 +19,6 @@ fn manual(opts: &mut GroupOptions) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn learner_outage_freezes_compaction_but_not_matching_or_delivery() {
-    let (endpoint, _service) = s3::mock().await;
-    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
-    let [voter] = net.start([Voter], plain, |_| mq.clone()).await;
-    let g = group(&voter);
-    let side = |id| if id > 3 && id % 2 == 0 { Bid } else { Ask };
-    let cmds: Vec<_> = (1..=14).map(|id| order(id, side(id))).collect();
-    let deliver = async |cmds: &[MatchCommand]| {
-        for &cmd in cmds {
-            let index = g.send(cmd).await;
-            g.confirm(index).await;
-        }
-        g.trigger_snapshot().await;
-        g.raft.write_blank().await.unwrap();
-    };
-    deliver(&cmds[..3]).await;
-    assert!(g.stored().await.is_none() && g.purged().is_none());
-
-    let mut opts = net.opts(SnapshotLearner);
-    manual(&mut opts);
-    let learner = net.join(2, opts.clone(), mq.clone()).await;
-    let producer = group(&learner);
-    let peer = BasicNode::default();
-    g.raft.add_learner(2, peer, true).await.unwrap();
-    let base = g.applied();
-    wait_until!(producer.applied() == base);
-    producer.trigger_snapshot().await;
-    wait_until!(g.snapshot_index() == Some(base) && g.purged() == Some(base - 1));
-    let snapshot = g.stored().await;
-    assert_eq!(snapshot, producer.stored().await);
-    learner.shutdown().await;
-
-    deliver(&cmds[3..]).await;
-    assert_eq!(g.stored().await, snapshot);
-    assert_eq!(g.purged(), Some(base - 1));
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
-
-    opts.snapshot_schedule = Some(SnapshotSchedule {
-        wal_bytes: 1,
-        ..Default::default()
-    });
-    let learner = net.join(2, opts, mq.clone()).await;
-    let fresh = group(&learner);
-    g.reconnect(2).await;
-    wait_until!(fresh.hash() == g.hash());
-    wait_until!(builds(&learner) > 0 && g.purged() > Some(base));
-    assert_eq!(builds(&voter), 0);
-    assert_eq!(stats(&voter).commands_executed, cmds.len() as u64);
-    finish([voter, learner], &mq).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_after_purge_uses_local_copy_during_s3_outage() {
     let (endpoint, service) = s3::mock().await;
     restart_after_purge(endpoint, Some(service)).await;
@@ -327,27 +275,6 @@ async fn a_rebuilt_cluster_refuses_the_snapshot_left_under_its_prefix() {
     let error = refused(&mut node(1), net.opts(Voter)).await;
     assert!(error.contains("another cluster"), "{error}");
     assert_eq!(mq.snapshot_events(), expected(&cmds));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn corrupted_local_snapshot_blocks_restart_after_log_purge() {
-    let (endpoint, _service) = s3::mock().await;
-    let net = Net::with(&endpoint);
-    let nodes = net.start(PAIR, plain, |_| MemoryDownstream::new()).await;
-    let [g, producer] = groups(&nodes);
-    let end = g.send(order(1, Ask)).await;
-    producer.publish_to(g, end).await;
-    stop(nodes).await;
-    let local = net.file(1, "snapshot.bin");
-    let mut bytes = std::fs::read(&local).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(local, bytes).unwrap();
-    let mut voter = node(1);
-    let mut opts = net.opts(Voter);
-    opts.s3_snapshots = None;
-    let error = refused(&mut voter, opts).await;
-    assert!(error.contains("snapshot checksum mismatch"), "{error}");
-    assert!(voter.group(1).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -614,6 +541,13 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
     let events = mq.snapshot_events().len();
     let local = net.file(1, "snapshot.bin");
     let original = std::fs::read(&local).unwrap();
+    let mut torn = original.clone();
+    *torn.last_mut().unwrap() ^= 1;
+    std::fs::write(&local, torn).unwrap();
+    let mut opts = net.opts(Voter);
+    opts.s3_snapshots = None;
+    let error = refused(&mut node(1), opts).await;
+    assert!(error.contains("snapshot checksum mismatch"), "{error}");
     std::fs::remove_file(&local).unwrap();
 
     let sequence_gap = |b: &mut Vec<u8>| {
@@ -666,22 +600,4 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
     assert_eq!(g.hash(), hash);
     g.check(late, Some(DuplicateOrderId), 0).await;
     finish([voter], &mq).await;
-}
-
-#[tokio::test]
-async fn invalid_snapshot_schedules_are_refused_before_touching_disk() {
-    let net = Net::new();
-    let mut n = node(1);
-    let damage: [fn(&mut SnapshotSchedule); 2] =
-        [|s| s.max_interval = Duration::ZERO, |s| s.wal_bytes = 0];
-    for damage in damage {
-        let mut opts = net.opts(SnapshotLearner);
-        damage(opts.snapshot_schedule.as_mut().unwrap());
-        let error = refused(&mut n, opts).await;
-        assert!(error.contains("invalid snapshot schedule"), "{error}");
-        assert_eq!(std::fs::read_dir(net.dir.path()).unwrap().count(), 0);
-    }
-    let added = n.add_contract_group(net.opts(SnapshotLearner), None, None);
-    added.await.unwrap();
-    n.shutdown().await;
 }

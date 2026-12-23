@@ -118,11 +118,7 @@ impl OrderBook {
             r.min_notional,
             r.max_slippage_bps
         );
-        hash!(
-            r.stp_mode as u8,
-            r.max_fok_makers,
-            r.max_open_orders_per_user
-        );
+        hash!(r.max_fok_makers, r.max_open_orders_per_user);
         hash!(self.recent.len() as u64);
         for (minute, ids) in &self.recent {
             hash!(minute, ids.len());

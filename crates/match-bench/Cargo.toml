@@ -5,22 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-default = ["alloc-platform"]
-alloc-platform = ["alloc-jemalloc", "alloc-mimalloc"]
-alloc-mimalloc = ["dep:mimalloc"]
-alloc-jemalloc = ["dep:tikv-jemallocator"]
-alloc-system = []
-
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-tikv-jemallocator = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-mimalloc = { workspace = true, optional = true }
+tikv-jemallocator.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-cfg-if.workspace = true
 clap.workspace = true
 futures.workspace = true
 libc.workspace = true
@@ -39,8 +28,10 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 axum.workspace = true
 bincode.workspace = true
+match-kafka.workspace = true
 match-events.workspace = true
 object_store.workspace = true
+rdkafka.workspace = true
 rmp-serde.workspace = true
 sha2.workspace = true
 tonic.workspace = true

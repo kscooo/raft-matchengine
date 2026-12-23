@@ -123,15 +123,13 @@ macro_rules! metrics {
 }
 
 metrics! {
-    hists: queue_wait_ns, batch_size, entries_per_batch, raft_write_ns, submit_to_first_rpc_ns,
-        replication_rpc_ns, wal_append_ns, wal_flush_ns, commit_to_apply_ns, match_batch_ns,
-        match_cmd_ns, relay_deliver_ns, watermark_rt_ns, snapshot_freeze_ns, snapshot_build_ns,
-        snapshot_rpc_ns;
-    counters: commands_submitted, commands_executed, trades_executed, events_emitted,
-        busy_rejected, future_timestamp_rejected, queue_timeout_rejected,
-        downstream_lagging_rejected, write_errors, downstream_backlog_bytes,
-        downstream_backlog_peak_bytes, downstream_session_failures, snapshot_bytes_last,
-        snapshot_rpc_errors, pool_peak_orders, pool_grow_count;
+    hists: queue_wait_ns, batch_size, entries_per_batch, raft_write_ns, replication_rpc_ns,
+        wal_flush_ns, commit_to_apply_ns, match_batch_ns, relay_deliver_ns, watermark_rt_ns,
+        snapshot_freeze_ns, snapshot_build_ns, snapshot_rpc_ns;
+    counters: commands_submitted, commands_executed, busy_rejected, future_timestamp_rejected,
+        queue_timeout_rejected, downstream_lagging_rejected, write_errors,
+        downstream_backlog_bytes, downstream_session_failures, snapshot_bytes_last,
+        snapshot_rpc_errors;
 }
 
 impl GroupMetrics {
@@ -140,23 +138,8 @@ impl GroupMetrics {
     }
 }
 
-#[derive(Default)]
-pub struct Telemetry(Mutex<BTreeMap<GroupId, Arc<GroupMetrics>>>);
-
-impl Telemetry {
-    pub fn group(&self, id: GroupId) -> Arc<GroupMetrics> {
-        self.0.lock().entry(id).or_default().clone()
-    }
-
-    pub fn snapshot(&self) -> BTreeMap<GroupId, GroupSnapshot> {
-        let groups = self.0.lock();
-        groups.iter().map(|(&id, g)| (id, g.snapshot())).collect()
-    }
-}
-
 pub(crate) struct GroupObserver {
     pub node_id: NodeId,
     pub group_id: GroupId,
     pub metrics: Arc<GroupMetrics>,
-    pub unsent_batch: AtomicU64,
 }

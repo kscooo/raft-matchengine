@@ -113,7 +113,7 @@ pub struct OrderBook {
     pub contract_id: ContractId,
     pub next_seq: SeqId,
     pub public: PublicFeed,
-    pub pool: OrderPool,
+    pub(crate) pool: OrderPool,
     pub(crate) rules: ContractRules,
     pub(crate) recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     pub(crate) levels: [BTreeMap<Price, PriceLevel>; 2],
@@ -439,7 +439,6 @@ impl OrderBook {
                     });
                     self.public.push(|seq| PublicMarketEvent::Trade {
                         seq,
-                        contract_id,
                         taker_side: order.side,
                         price,
                         qty,
@@ -566,7 +565,6 @@ impl OrderBook {
     fn publish_level(&mut self, side: Side, price: Price, level: PriceLevel) {
         self.public.push(|seq| PublicMarketEvent::BookLevelDelta {
             seq,
-            contract_id: self.contract_id,
             side,
             price,
             total_qty: level.total_qty,

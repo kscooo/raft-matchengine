@@ -27,7 +27,7 @@ async fn serve_learner(root: &Path) {
     };
     let mut learner = node(2);
     let opts = options(root, SnapshotLearner, &endpoint);
-    learner.add_contract_group(opts, None, None).await.unwrap();
+    learner.add_contract_group(opts, None).await.unwrap();
     let g = group(&learner);
     assert_eq!(g.watermark(), number("MATCH_E2E_PREVIOUS"));
     let served = learner.serve("127.0.0.1:0".parse().unwrap()).await;
@@ -82,7 +82,7 @@ async fn learner_crash_over_grpc() {
     let served = voter.serve("127.0.0.1:0".parse().unwrap()).await;
     router.add_peer(1, served.unwrap().0);
     let opts = options(root, Voter, &endpoint);
-    let added = voter.add_contract_group(opts, Some(mq.clone()), None);
+    let added = voter.add_contract_group(opts, Some(mq.clone()));
     added.await.unwrap();
     let mut child = launch(root, &router, &endpoint, 0, 1).await;
     let started = voter.bootstrap_group(1, [1].into(), [2].into());

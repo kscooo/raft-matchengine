@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
@@ -23,8 +22,6 @@ pub enum BatcherError {
     InvalidContract,
     #[error("order timestamp exceeds server time by more than 5 seconds")]
     FutureTimestamp,
-    #[error("server clock is before the Unix epoch")]
-    ClockUnavailable,
     #[error("ingress queue full (backpressure)")]
     Busy,
     #[error("order waited in the ingress queue past the limit and was not executed")]
@@ -128,13 +125,11 @@ impl GroupWriter {
                 let batch = RaftPayload::Batch {
                     contract_id,
                     config_id: self.config_id,
-                    batch_id: start_ns,
                     commands,
                 };
                 (batch, replies)
             });
         let (payloads, replies): (Vec<_>, Vec<_>) = batches.unzip();
-        self.observer.unsent_batch.store(start_ns, Relaxed);
         let written = self
             .raft
             .client_write_many(payloads, Default::default())
@@ -166,7 +161,6 @@ impl GroupWriter {
                 }
             }
         }
-        self.observer.unsent_batch.store(0, Relaxed);
         metrics.raft_write_ns.record_since(start_ns);
     }
 }
@@ -218,8 +212,8 @@ impl CommandBatcher {
         | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
         {
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.map_err(|_| BatcherError::ClockUnavailable)?;
-            if Duration::from_nanos(timestamp_ns) > now.saturating_add(MAX_CLOCK_SKEW) {
+            let limit = now.unwrap_or_default() + MAX_CLOCK_SKEW;
+            if Duration::from_nanos(timestamp_ns) > limit {
                 metrics.future_timestamp_rejected.add(1);
                 return Err(BatcherError::FutureTimestamp);
             }

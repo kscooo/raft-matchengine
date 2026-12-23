@@ -44,7 +44,6 @@ async fn wal_replay_preserves_an_order_even_when_the_same_retry_is_too_far_ahead
     let batch = RaftPayload::Batch {
         contract_id: 1,
         config_id,
-        batch_id: 0,
         commands: vec![early],
     };
     let committed = g.raft.client_write(batch).await.unwrap();

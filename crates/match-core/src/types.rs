@@ -14,12 +14,6 @@ pub struct Depth {
     pub asks: Vec<(Price, u128, u32)>,
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StpMode {
-    CancelMaker = 0,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractRules {
     pub tick_size: Price,
@@ -29,7 +23,6 @@ pub struct ContractRules {
     pub max_market_qty: Qty,
     pub min_notional: u128,
     pub max_slippage_bps: u32,
-    pub stp_mode: StpMode,
     pub max_fok_makers: u32,
     pub max_open_orders_per_user: u32,
 }
@@ -44,7 +37,6 @@ impl Default for ContractRules {
             max_market_qty: Qty::MAX,
             min_notional: 0,
             max_slippage_bps: 9999,
-            stp_mode: StpMode::CancelMaker,
             max_fok_makers: 1_000,
             max_open_orders_per_user: 500,
         }
@@ -183,7 +175,6 @@ pub enum RaftPayload {
     Batch {
         contract_id: ContractId,
         config_id: [u8; 32],
-        batch_id: u64,
         commands: Vec<MatchCommand>,
     },
     AdvanceWatermark {
@@ -270,14 +261,12 @@ impl MatchEvent {
 pub enum PublicMarketEvent {
     Trade {
         seq: SeqId,
-        contract_id: ContractId,
         taker_side: Side,
         price: Price,
         qty: Qty,
     },
     BookLevelDelta {
         seq: SeqId,
-        contract_id: ContractId,
         side: Side,
         price: Price,
         total_qty: u128,

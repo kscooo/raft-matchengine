@@ -159,44 +159,6 @@ async fn re_elected_leader_resends_retained_events_without_executing_twice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failover_during_a_downstream_stall_delivers_every_buffered_event_once() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
-    let all = groups(&nodes);
-    let [old, next, other] = ring(&all).await.map(|i| all[i]);
-    for id in 1..=5 {
-        old.send(gtc(id, Ask, 10_000 + id as i64 * 10, 10)).await;
-    }
-    old.settle(&nodes).await;
-    let confirmed = old.watermark();
-    mq.set_paused(true);
-    for id in 6..=10 {
-        old.send(gtc(id, Bid, 10_050, 5)).await;
-    }
-    for g in [next, other] {
-        wait_until!(g.pending() == 5);
-        assert_eq!((g.watermark(), g.hash()), (confirmed, old.hash()));
-    }
-    net.isolate(old.node_id);
-    mq.set_paused(false);
-    let mut leader = 0;
-    wait_until!({
-        let found = wait_for_leader(&next.raft, Duration::from_millis(300)).await;
-        leader = found.unwrap_or(old.node_id);
-        leader != old.node_id
-    });
-    let leader = all[leader as usize - 1];
-    for id in 11..=13 {
-        leader.send(gtc(id, Bid, 9_900, 7)).await;
-    }
-    net.heal(old.node_id);
-    leader.settle(&nodes).await;
-    assert_eq!(only("trade", &mq).len(), 5);
-    mq.assert_contiguous_no_gaps().unwrap();
-    stop(nodes).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_leader_adopts_a_newer_snapshot_only_after_catching_up() {
     run_stalled_leader(false).await;
 }

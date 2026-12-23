@@ -5,12 +5,53 @@ use match_raft::market_data::proto::{self, ContractRequest, Level, UpdateBatch, 
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status, Streaming};
 
-use super::learners::{follow, quotes};
 use super::*;
 
 const WINDOW: u32 = 65_535;
 
 type Client = MarketDataClient<Channel>;
+
+fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
+    let mut book = OrderBook::new(1, 64);
+    book.public.events = Some(vec![]);
+    for &cmd in commands {
+        book.execute(cmd, &mut vec![]);
+    }
+    book.public.events.unwrap()
+}
+
+fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
+    let mut seq = full.seq;
+    let mut levels = [full.bids, full.asks].map(|side| {
+        let levels = side
+            .into_iter()
+            .map(|(price, qty, orders)| (price, (qty, orders)));
+        levels.collect::<BTreeMap<_, _>>()
+    });
+    for event in events.iter().filter(|event| event.seq() > full.seq) {
+        seq += 1;
+        assert_eq!(event.seq(), seq);
+        if let PublicMarketEvent::BookLevelDelta {
+            side,
+            price,
+            total_qty,
+            order_count,
+            ..
+        } = *event
+        {
+            levels[side as usize].insert(price, (total_qty, order_count));
+        }
+    }
+    let [bids, asks] = levels.map(|side| {
+        let kept = side.into_iter().filter(|(_, (_, orders))| *orders > 0);
+        kept.map(|(price, (qty, orders))| (price, qty, orders))
+    });
+    Depth {
+        seq,
+        bids: bids.rev().collect(),
+        asks: asks.collect(),
+    }
+}
 
 fn total(level: &Level) -> u128 {
     u128::from(level.qty_high) << 64 | u128::from(level.qty_low)
@@ -25,7 +66,6 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
             Kind::Trade(trade) => {
                 return PublicMarketEvent::Trade {
                     seq,
-                    contract_id: 1,
                     taker_side: match trade.taker_side() {
                         proto::Side::Bid => Bid,
                         proto::Side::Ask => Ask,
@@ -38,7 +78,6 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
         };
         PublicMarketEvent::BookLevelDelta {
             seq,
-            contract_id: 1,
             side,
             price: level.price,
             total_qty: total(&level),
@@ -200,6 +239,25 @@ async fn full_books_and_updates_align_and_match_on_every_learner() {
         feed.until(1).await;
         assert_eq!(follow(Depth::default(), &feed.events), full(g, 8));
     }
+    let trades = feeds[0].events.iter().filter_map(|event| match *event {
+        PublicMarketEvent::Trade {
+            taker_side,
+            price,
+            qty,
+            ..
+        } => Some((taker_side, price, qty)),
+        _ => None,
+    });
+    let reported = mq.snapshot_events().into_iter().filter_map(|e| match e {
+        MatchEvent::TradeExecuted {
+            taker_side,
+            price,
+            qty,
+            ..
+        } => Some((taker_side, price, qty)),
+        _ => None,
+    });
+    assert!(trades.eq(reported));
     finish(nodes, &mq).await;
 }
 
@@ -250,7 +308,18 @@ async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
     g.send(order(32, Bid)).await;
     backup.until(32).await;
     assert_eq!(follow(Depth::default(), &backup.events), full(g, 1));
-    finish([a, b, d], &mq).await;
+
+    let c = net.join(3, net.opts(MarketDataLearner), mq.clone()).await;
+    g.reconnect(3).await;
+    wait_until!(group(&c).applied() == g.applied());
+    let main = dial(&c).await;
+    let mut feed = Feed::open(&main, 1).await.unwrap();
+    assert_eq!(pull(&main, 1).await.unwrap(), full(g, 1));
+    g.send(order(33, Bid)).await;
+    feed.until(33).await;
+    backup.until(33).await;
+    assert_eq!(feed.events[..], backup.events[32..]);
+    finish([a, b, c, d], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

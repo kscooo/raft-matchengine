@@ -3,11 +3,9 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use bytes::Bytes;
-use match_core::RaftPayload;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
@@ -15,7 +13,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, EntryPayload, OptionalSend};
+use openraft::{BasicNode, OptionalSend};
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -286,21 +284,6 @@ impl GroupNetwork {
         let reply = self.router.call(self.target, self.lane, group_id, rpc, ttl);
         Ok(reply.await?)
     }
-
-    fn record_first_send(&self, rpc: &AppendEntriesRequest<TypeConfig>) {
-        let unsent = &self.observer.unsent_batch;
-        let id = unsent.load(Relaxed);
-        let carries = |entry: &crate::config::Entry| matches!(&entry.payload, EntryPayload::Normal(RaftPayload::Batch { batch_id, .. }) if *batch_id == id);
-        if id != 0
-            && rpc.entries.iter().any(carries)
-            && unsent.compare_exchange(id, 0, Relaxed, Relaxed).is_ok()
-        {
-            self.observer
-                .metrics
-                .submit_to_first_rpc_ns
-                .record_since(id);
-        }
-    }
 }
 
 impl RaftNetworkV2<TypeConfig> for GroupNetwork {
@@ -317,7 +300,6 @@ impl RaftNetworkV2<TypeConfig> for GroupNetwork {
         } else {
             option
         };
-        self.record_first_send(&rpc);
         let start_ns = monotonic_ns();
         let reply: AppendReply = self.call(Rpc::AppendEntries(rpc), option).await?;
         if replicates {

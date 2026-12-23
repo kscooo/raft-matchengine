@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, ready};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -68,7 +68,6 @@ impl DownstreamSession for NoopDownstream {
 
 #[derive(Default)]
 pub struct MemoryDownstream {
-    paused: AtomicBool,
     events: Mutex<BTreeMap<(ContractId, SeqId), MatchEvent>>,
     duplicates: AtomicU64,
 }
@@ -79,7 +78,6 @@ impl MemoryDownstream {
     }
 
     pub fn deliver(&self, record: &DownstreamRecord) -> Result<()> {
-        ensure!(!self.paused.load(Ordering::Acquire), "downstream paused");
         let batch = EventBatch::decode(&record.payload)?;
         let mut stored = self.events.lock();
         let next = stored.range(..=(batch.contract_id, SeqId::MAX)).next_back();
@@ -97,21 +95,12 @@ impl MemoryDownstream {
         Ok(())
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
-    }
-
     pub fn unique_event_count(&self) -> usize {
         self.events.lock().len()
     }
 
     pub fn duplicate_event_count(&self) -> u64 {
         self.duplicates.load(Ordering::Relaxed)
-    }
-
-    pub fn max_seq(&self) -> SeqId {
-        let events = self.events.lock();
-        events.keys().map(|&(_, seq)| seq).max().unwrap_or(0)
     }
 
     pub fn assert_contiguous_no_gaps(&self) -> Result<SeqId, String> {
@@ -215,11 +204,8 @@ impl Backlog {
     }
 
     fn add(&self, bytes: u64) {
-        let total = self.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        let metrics = &self.observer.metrics;
-        metrics.downstream_backlog_bytes.add(bytes);
-        let peak = &metrics.downstream_backlog_peak_bytes;
-        peak.fetch_max(total, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.observer.metrics.downstream_backlog_bytes.add(bytes);
     }
 
     fn release(&self, bytes: u64) {
