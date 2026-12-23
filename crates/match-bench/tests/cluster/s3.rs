@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +12,8 @@ use object_store::aws::AmazonS3Builder;
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+
+const INDEX: &str = "x-amz-meta-log-index";
 
 pub struct Endpoint {
     pub port: u16,
@@ -49,24 +50,26 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone)]
+pub struct Object {
+    index: String,
+    pub body: Bytes,
+}
+
 #[derive(Default)]
 pub struct Service {
-    pub objects: HashMap<String, (String, Bytes)>,
-    writes: u64,
-    pub offline: bool,
-    pub omit_verification: bool,
-    pub unverified_reads: usize,
-    pub block_manifest: bool,
-    pub corrupt_downloads: bool,
-    pub failed_requests: usize,
-    pub failed_manifests: usize,
-    pub corrupted_reads: usize,
-    pub delay_next_manifest: Option<Arc<Notify>>,
-    pub stale_manifests: usize,
+    pub object: Option<Object>,
     pub published: usize,
-    pub bodies: usize,
-    pub manifest_reads: usize,
-    pub body_reads: usize,
+    pub offline: bool,
+    pub failed_requests: usize,
+    pub block_uploads: bool,
+    pub failed_uploads: usize,
+    pub delay_next_upload: Option<Arc<Notify>>,
+    pub stale_uploads: usize,
+    pub corrupt_downloads: bool,
+    pub corrupted_reads: usize,
+    pub polls: usize,
+    pub downloads: usize,
 }
 
 pub async fn mock() -> (Endpoint, Arc<Mutex<Service>>) {
@@ -75,16 +78,11 @@ pub async fn mock() -> (Endpoint, Arc<Mutex<Service>>) {
     let service = Arc::new(Mutex::new(Service::default()));
     let router = Router::new()
         .fallback(request)
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(128 << 20))
         .with_state(service.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (
-        Endpoint {
-            port,
-            prefix: "test-cluster".into(),
-        },
-        service,
-    )
+    let prefix = "test-cluster".into();
+    (Endpoint { port, prefix }, service)
 }
 
 async fn request(
@@ -94,15 +92,12 @@ async fn request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let path = uri.path();
-    let manifest = path.ends_with("/latest.json");
-    if !path.starts_with("/matching-e2e/test-cluster/market-1/")
-        || !headers.contains_key(header::AUTHORIZATION)
-    {
+    let known = uri.path() == "/matching-e2e/test-cluster/market-1.snapshot";
+    if !known || !headers.contains_key(header::AUTHORIZATION) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if method == Method::PUT && manifest {
-        let delay = service.lock().delay_next_manifest.take();
+    if method == Method::PUT {
+        let delay = service.lock().delay_next_upload.take();
         if let Some(release) = delay {
             release.notified().await;
         }
@@ -113,70 +108,59 @@ async fn request(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match method {
-        Method::GET => s.get(path, manifest),
-        Method::PUT => s.put(path, manifest, &headers, body),
+        Method::HEAD | Method::GET => s.get(method == Method::HEAD, &headers),
+        Method::PUT => s.put(&headers, body),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
 }
 
 impl Service {
-    fn get(&mut self, path: &str, manifest: bool) -> Response {
-        let Some((etag, mut data)) = self.objects.get(path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if manifest {
-            self.manifest_reads += 1;
-        } else {
-            self.body_reads += 1;
-        }
-        if manifest && self.omit_verification {
-            let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
-            let verified = json.as_object_mut().unwrap().remove("learner_verified");
-            assert_eq!(verified, Some(true.into()));
-            data = serde_json::to_vec(&json).unwrap().into();
-            self.unverified_reads += 1;
-        }
-        if !manifest && self.corrupt_downloads {
-            let mut bytes = data.to_vec();
-            *bytes.last_mut().unwrap() ^= 1;
-            data = bytes.into();
-            self.corrupted_reads += 1;
-        }
-        let modified = "Mon, 01 Jan 2024 00:00:00 GMT".to_owned();
-        let headers = [(header::ETAG, etag), (header::LAST_MODIFIED, modified)];
-        (headers, data).into_response()
+    fn e_tag(&self) -> String {
+        format!("\"{}\"", self.published)
     }
 
-    fn put(&mut self, path: &str, manifest: bool, headers: &HeaderMap, body: Bytes) -> Response {
-        if manifest && self.block_manifest {
-            self.failed_manifests += 1;
+    fn get(&mut self, head: bool, headers: &HeaderMap) -> Response {
+        self.polls += usize::from(head);
+        let Some(Object { index, mut body }) = self.object.clone() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let e_tag = self.e_tag();
+        if !head {
+            assert_eq!(headers[header::IF_MATCH], e_tag.as_str());
+            self.downloads += 1;
+            if self.corrupt_downloads {
+                let mut bytes = body.to_vec();
+                *bytes.last_mut().unwrap() ^= 1;
+                body = bytes.into();
+                self.corrupted_reads += 1;
+            }
+        }
+        let headers = [
+            (header::ETAG.as_str(), e_tag),
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT".to_owned()),
+            ("content-length", body.len().to_string()),
+            (INDEX, index),
+        ];
+        (headers, body).into_response()
+    }
+
+    fn put(&mut self, headers: &HeaderMap, body: Bytes) -> Response {
+        if self.block_uploads {
+            self.failed_uploads += 1;
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         let has = |name, value: &str| headers.get(name).is_some_and(|v| v == value);
-        let allowed = match self.objects.get(path) {
-            Some((etag, _)) => manifest && has(header::IF_MATCH, etag),
+        let allowed = match self.object {
+            Some(_) => has(header::IF_MATCH, &self.e_tag()),
             None => has(header::IF_NONE_MATCH, "*"),
         };
         if !allowed {
-            self.stale_manifests += usize::from(manifest);
+            self.stale_uploads += 1;
             return StatusCode::PRECONDITION_FAILED.into_response();
         }
-        if manifest {
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            if json["group_id"] != 1 || json["version"] != 3 || json["learner_verified"] != true {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            let key = json["key"].as_str().unwrap();
-            if !self.objects.contains_key(&format!("/matching-e2e/{key}")) {
-                return StatusCode::CONFLICT.into_response();
-            }
-            self.published += 1;
-        } else {
-            self.bodies += 1;
-        }
-        self.writes += 1;
-        let etag = format!("\"{}\"", self.writes);
-        self.objects.insert(path.to_owned(), (etag.clone(), body));
-        ([(header::ETAG, etag)], ()).into_response()
+        let index = headers[INDEX].to_str().unwrap().to_owned();
+        self.object = Some(Object { index, body });
+        self.published += 1;
+        ([(header::ETAG, self.e_tag())], ()).into_response()
     }
 }

@@ -359,11 +359,7 @@ impl OrderBook {
             if visited == limit {
                 return Err(RejectReason::MakerLimitExceeded);
             }
-            if !self
-                .rules
-                .stp_mode
-                .cancels_maker(maker.user_id, order.user_id)
-            {
+            if maker.user_id != order.user_id {
                 available += u128::from(maker.remaining);
                 if available >= need {
                     return Ok(());
@@ -392,7 +388,7 @@ impl OrderBook {
                 let maker = self.pool.get_mut(slot);
                 let (seq, contract_id) = (self.next_seq, self.contract_id);
                 self.next_seq += 1;
-                if (self.rules.stp_mode).cancels_maker(maker.user_id, order.user_id) {
+                if maker.user_id == order.user_id {
                     out.push(MatchEvent::OrderCanceled {
                         seq,
                         contract_id,

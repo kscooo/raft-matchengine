@@ -1,38 +1,28 @@
 use super::*;
-use match_core::PublicMarketEvent;
 use match_raft::MarketDataSink;
-use std::sync::atomic::AtomicU64;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn learners_offload_snapshots_and_market_data_without_affecting_quorum() {
-    let dir = tempdir().unwrap();
-    let router = InMemoryRouter::default();
-    let mq = MemoryDownstream::new();
-    let counts = Arc::new([const { AtomicU64::new(0) }; 2]);
-    let counted = counts.clone();
+    let (endpoint, _service) = s3::mock().await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let seen = Arc::new(Mutex::new(vec![]));
+    let collected = seen.clone();
     let market_data: MarketDataSink = Arc::new(move |_, events| {
-        for event in events {
-            let deltas = matches!(event, PublicMarketEvent::BookLevelDelta { .. });
-            counted[usize::from(deltas)].fetch_add(1, SeqCst);
-        }
+        collected.lock().extend_from_slice(events);
     });
-    let opts = |role| GroupOptions {
-        max_in_snapshot_log_to_keep: 5,
-        snapshot_schedule: Some(SnapshotSchedule {
-            min_interval: Duration::ZERO,
-            wal_bytes: 1,
-            ..Default::default()
-        }),
-        ..wal(&dir, role)
+    let public = || -> Vec<_> {
+        let events = mq.snapshot_events();
+        events.iter().filter_map(MatchEvent::to_public).collect()
     };
     let mut nodes = vec![];
     let roles = CLUSTER.into_iter().chain([MarketDataLearner]);
     for (id, role) in (1..).zip(roles) {
-        let mut n = node(id, &router);
-        let sink = (role == MarketDataLearner).then(|| market_data.clone());
-        let added = n.add_contract_group(opts(role), Some(mq.clone()), sink);
+        let mut n = node(id);
+        let mut opts = net.opts(role);
+        opts.snapshot_schedule.as_mut().unwrap().wal_bytes = 1;
+        let added = n.add_contract_group(opts, Some(mq.clone()), Some(market_data.clone()));
         added.await.unwrap();
-        register(&n);
+        net.serve(&n).await;
         nodes.push(n);
     }
     bootstrap(&nodes, 1).await;
@@ -47,18 +37,23 @@ async fn learners_offload_snapshots_and_market_data_without_affecting_quorum() {
         })
         .await;
     }
-    let count = |i: usize| counts[i].load(SeqCst);
-    wait_until!(g.purged().is_some() && count(0) >= 5 && count(1) >= 20);
+    g.settle(&nodes).await;
+    assert_eq!(*seen.lock(), public());
+    wait_until!(g.purged().is_some());
 
-    router.isolate_node(5);
+    net.isolate(5);
     for id in 41..=50 {
         g.send(gtc(id, Bid, 9_800, 10)).await;
     }
-    let joiner = join(6, &router, wal(&dir, SnapshotLearner), mq.clone()).await;
-    g.admit(&joiner).await;
-    router.heal_node(5);
+    let joiner = net.join(6, net.opts(SnapshotLearner), mq.clone()).await;
+    let peer = BasicNode::default();
+    g.raft.add_learner(6, peer, true).await.unwrap();
+    net.heal(5);
     g.settle(&nodes).await;
     g.settle(std::slice::from_ref(&joiner)).await;
     assert!(group(&joiner).snapshot_index().is_some());
+    let (all, seen) = (public(), seen.lock().clone());
+    let mut rest = all.iter();
+    assert!(seen.iter().all(|event| rest.any(|next| next == event)));
     finish(nodes.into_iter().chain([joiner]), &mq).await;
 }

@@ -1,6 +1,6 @@
-use match_telemetry::BenchSummary;
 use std::time::Duration;
-use tempfile::{TempDir, tempdir};
+
+use serde_json::Value;
 use tokio::process::Command;
 
 async fn run(args: &str) -> String {
@@ -15,104 +15,80 @@ async fn run(args: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-async fn bench(dir: &TempDir, args: &str) -> (BenchSummary, String) {
+async fn bench(args: &str) -> (Value, String) {
+    let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("summary.json");
-    let common = "bench --storage wal --transport grpc --contracts 4 --contracts-per-group 2";
-    let args = format!(
-        "{common} --duration-secs 1 --out {} {args}",
-        report.display()
-    );
-    let stdout = run(&args).await;
-    (BenchSummary::load_json(report).unwrap(), stdout)
+    let common = "bench --contracts 4 --contracts-per-group 2 --duration-secs 1";
+    let stdout = run(&format!("{common} --out {} {args}", report.display())).await;
+    let json = std::fs::read(report).unwrap();
+    (serde_json::from_slice(&json).unwrap(), stdout)
+}
+
+fn count(hist: &Value) -> u64 {
+    hist["count"].as_u64().unwrap()
 }
 
 #[tokio::test]
-async fn grpc_wal_cli_measures_each_accepted_command_and_separates_placements() {
-    let dir = tempdir().unwrap();
-    let trace = dir.path().join("trace.jsonl");
-    let tracing = format!("--trace --trace-out {}", trace.display());
-    let args = format!("--concurrency 16 --depth 1 --cross-pct 0 {tracing}");
-    let (r, stdout) = bench(&dir, &args).await;
-    let spans = std::fs::read_to_string(trace).unwrap();
-    for line in [
-        "Submit -> reply (ok)",
-        "Place -> reply (ok)",
-        "T4->T5 commit_to_apply",
-        "commit-to-apply p99",
-        &format!("Alloc: {}", r.allocator),
-    ] {
-        assert!(stdout.contains(line), "{line}");
-    }
+async fn cli_measures_each_accepted_command_and_separates_placements() {
+    let (r, stdout) = bench("--concurrency 16 --depth 1 --cross-pct 0").await;
     #[cfg(all(feature = "alloc-platform", target_os = "linux"))]
-    assert_eq!(r.allocator, "jemalloc");
-    #[cfg(all(feature = "alloc-platform", target_os = "macos"))]
-    assert_eq!(r.allocator, "mimalloc");
-    assert_eq!((r.contracts, r.groups, r.concurrency), (4, 2, 16));
-    assert_eq!((r.submission_errors, r.business_rejections), (0, 0));
-    assert_eq!(r.submit_ok_ns.count, r.total_commands);
-    assert_eq!(r.submit_ok_ns.count, r.telemetry.commands_submitted);
-    assert!(r.place_ok_ns.count > 0 && r.place_ok_ns.count < r.total_commands);
-    assert_eq!((r.telemetry.groups.len(), r.wal_by_group.len()), (2, 2));
-    let (mut replies, mut syncs, mut applied) = (0, 0, 0);
+    assert!(stdout.contains("alloc jemalloc"), "{stdout}");
+    assert!(
+        stdout.contains("contracts 4 | groups 2 | workers 16"),
+        "{stdout}"
+    );
+    assert_eq!(r["submission_errors"], 0);
+    assert_eq!(r["rejections"], serde_json::json!({}));
+    let total = count(&r["submit_ok_ns"]);
+    let placed = count(&r["place_ok_ns"]);
+    assert!(placed > 0 && placed < total);
+    assert_eq!(r["groups"].as_object().unwrap().len(), 2);
+    let (mut replies, mut submitted) = (0, 0);
     for id in [1, 3] {
-        let g = &r.telemetry.groups[&id];
-        let batches = g.batch_size.count;
-        assert_eq!(g.entries_per_batch.max, 2);
-        assert_eq!(g.entries_per_batch.count, batches);
-        assert_eq!((g.raft_write_ns.count, g.write_errors), (batches, 0));
-        assert!(g.submit_to_first_rpc_ns.count > 0);
+        let g = &r["groups"][id.to_string()];
+        let batches = count(&g["batch_size"]);
+        assert_eq!(g["entries_per_batch"]["max"], 2);
+        assert_eq!(count(&g["entries_per_batch"]), batches);
+        assert_eq!(count(&g["raft_write_ns"]), batches);
+        assert!((batches..=batches * 2).contains(&count(&g["commit_to_apply_ns"])));
+        assert_eq!(g["write_errors"], 0);
+        assert!(g["wal_syncs"].as_u64() > Some(0) && g["wal_bytes"].as_u64() > Some(0));
+        submitted += g["commands_submitted"].as_u64().unwrap();
         for hist in [
-            &g.replication_rpc_ns,
-            &g.wal_flush_ns,
-            &g.commit_to_apply_ns,
+            "submit_to_first_rpc_ns",
+            "replication_rpc_ns",
+            "wal_flush_ns",
+            "commit_to_apply_ns",
         ] {
-            assert!(hist.p99 > 0);
+            let at = |p| g[hist][p].as_u64().unwrap();
+            let ordered = at("p50") > 0 && at("p50") <= at("p99") && at("p99") <= at("max");
+            assert!(ordered, "{hist}");
         }
-        assert!((batches..=batches * 2).contains(&g.commit_to_apply_ns.count));
-        applied += g.commit_to_apply_ns.count;
-        assert!(r.wal_by_group[&id].sync_count > 0);
-        syncs += r.wal_by_group[&id].sync_count;
         for contract in [id, id + 1] {
-            let hist = &g.contract_submit_ns[&contract];
-            assert!(hist.p99 > 0);
-            replies += hist.count;
+            replies += count(&g["contract_submit_ns"][contract.to_string()]);
         }
     }
-    assert_eq!(syncs, r.wal_flush.as_ref().unwrap().sync_count);
-    assert_eq!(replies, r.total_commands);
-    assert_eq!(applied, r.telemetry.commit_to_apply_ns.count);
-    assert_eq!(applied, r.telemetry.e2e_commit_apply_ns.count);
-    for phase in ["replication_rpc", "client_write", "commit_to_apply"] {
-        assert!(spans.contains(&format!(r#""phase":"{phase}""#)));
-    }
-    assert!(spans.contains(r#""peer_id":"#));
-    for hist in [
-        &r.submit_ok_ns,
-        &r.place_ok_ns,
-        &r.telemetry.wal_flush_ns,
-        &r.telemetry.commit_to_apply_ns,
-    ] {
-        assert!(hist.p50 > 0 && hist.p50 <= hist.p99 && hist.p99 <= hist.max);
-    }
+    assert_eq!((replies, submitted), (total, total));
 }
 
 #[tokio::test]
 async fn dedicated_and_shared_groups_receive_the_requested_command_rates() {
-    let args = "--dedicated-contracts 2 --rates 100,100,10,10";
-    let (r, _) = bench(&tempdir().unwrap(), args).await;
-    let t = &r.telemetry;
-    assert_eq!((r.groups, t.e2e_commit_apply_ns.count), (3, 0));
-    assert!(t.commit_to_apply_ns.p99 > 0);
-    let applied = t.groups.values().map(|g| g.commit_to_apply_ns.count);
-    assert_eq!(t.commit_to_apply_ns.count, applied.sum::<u64>());
-    for g in [&t.groups[&1], &t.groups[&2]] {
-        assert_eq!(g.commit_to_apply_ns.count, g.batch_size.count);
-    }
-    let totals = (r.load_shed, r.submission_errors, r.total_commands);
-    assert_eq!(totals, (0, 0, 220));
-    for (id, group, count) in [(1, 1, 100), (2, 2, 100), (3, 3, 10), (4, 3, 10)] {
-        assert_eq!(t.groups[&group].contract_submit_ns[&id].count, count);
-        assert_eq!(r.scheduled_reply_ns[&id].count, count);
+    let (r, _) = bench("--dedicated-contracts 2 --rates 100,100,10,10").await;
+    assert_eq!(r["groups"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        (&r["load_shed"], &r["submission_errors"]),
+        (&0.into(), &0.into())
+    );
+    assert_eq!(count(&r["submit_ok_ns"]), 220);
+    for (id, group, expected) in [
+        ("1", "1", 100),
+        ("2", "2", 100),
+        ("3", "3", 10),
+        ("4", "3", 10),
+    ] {
+        let submitted = &r["groups"][group]["contract_submit_ns"][id];
+        assert_eq!(count(submitted), expected);
+        assert_eq!(count(&r["scheduled_reply_ns"][id]), expected);
     }
 }
 

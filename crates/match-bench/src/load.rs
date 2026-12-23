@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use match_core::{ContractId, MatchCommand, RaftResponse, RejectReason};
+use match_raft::metrics::LatencyHist;
 use match_raft::{BatcherError, CommandBatcher};
-use match_telemetry::{LatencyHist, WalFlushSummary};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, spawn_blocking};
 
@@ -24,7 +24,6 @@ pub struct LoadCounts {
     pub rejected: BTreeMap<RejectReason, u64>,
     pub failed: u64,
     pub trades: u64,
-    pub wal_by_group: BTreeMap<u32, WalFlushSummary>,
     pub load_shed: u64,
     pub scheduled: BTreeMap<ContractId, LatencyHist>,
 }
@@ -83,7 +82,7 @@ pub async fn run_closed(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCount
                 while Instant::now() < deadline {
                     let cmd = workload.next_command();
                     let submitted = Instant::now();
-                    let result = batcher.submit(cmd).await;
+                    let result = batcher.submit(contract_id, cmd).await;
                     done.record(cmd, result, submitted.elapsed());
                 }
                 done
@@ -154,7 +153,7 @@ pub async fn run_paced(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCounts
                 let (id, batcher) = leaders[i].clone();
                 jobs.spawn(async move {
                     let submitted = Instant::now();
-                    let result = batcher.submit(command).await;
+                    let result = batcher.submit(id, command).await;
                     let end = Instant::now();
                     Sample {
                         id,

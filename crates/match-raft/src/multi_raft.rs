@@ -1,39 +1,73 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use match_core::{ContractId, ContractRules, MatchCommand, RaftResponse};
-use match_telemetry::{Telemetry, WalFlushSummary, WriteTrace};
+use match_core::{ContractId, ContractRules};
 use openraft::async_runtime::WatchReceiver;
-use openraft::{BasicNode, Config, RaftMetrics, SnapshotPolicy};
+use openraft::{Config, RaftMetrics, SnapshotPolicy};
+use raft_log::FlushMetrics;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
 
-use crate::batcher::{BatcherConfig, BatcherError, CommandBatcher};
-use crate::config::{GroupId, MatchRaft, NodeId, TypeConfig};
-use crate::network::grpc::{DispatchTable, DispatchTarget};
-use crate::network::{GroupNetwork, GroupRouter};
-use crate::observer::GroupObserver;
+use crate::batcher::{BatcherConfig, CommandBatcher};
+use crate::config::{GroupId, LogId, MatchRaft, NodeId, TypeConfig, new_cluster_node};
+use crate::metrics::{GroupObserver, Telemetry};
+use crate::network::{
+    DispatchTable, GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, spawn_grpc_server,
+};
 use crate::relay::{Backlog, DownstreamSink, RelayConfig, RelaySender, relay};
 use crate::state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
-use crate::storage::S3Snapshots;
 use crate::storage::log::LogStore;
-
-mod schedule;
-pub use schedule::SnapshotSchedule;
+use crate::storage::s3::S3Snapshots;
 
 const GROUP_CONFIG_VERSION: u32 = 5;
+const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, Clone)]
-pub enum StorageMode {
-    Memory,
-    Wal {
-        root_dir: PathBuf,
-        flush_batch_wait: Duration,
-    },
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotSchedule {
+    pub wal_bytes: u64,
+    pub max_interval: Duration,
+}
+
+impl Default for SnapshotSchedule {
+    fn default() -> Self {
+        Self {
+            wal_bytes: 128 << 20,
+            max_interval: Duration::from_secs(300),
+        }
+    }
+}
+
+impl SnapshotSchedule {
+    async fn run(self, raft: MatchRaft, log: LogStore, replayed: Option<LogId>) {
+        let metrics = raft.metrics();
+        let poll = self.max_interval / 10;
+        let poll = poll.clamp(Duration::from_millis(10), Duration::from_secs(1));
+        let (mut requested, mut baseline) = (Instant::now(), 0);
+        loop {
+            sleep(poll).await;
+            let (applied, snapshot) = {
+                let m = metrics.borrow_watched();
+                (m.last_applied, m.snapshot)
+            };
+            let written = log.flush_metrics().await.write_bytes;
+            if applied > snapshot
+                && (snapshot < replayed
+                    || requested.elapsed() >= self.max_interval
+                    || written - baseline >= self.wal_bytes)
+            {
+                if raft.trigger().snapshot().await.is_err() {
+                    return;
+                }
+                (requested, baseline) = (Instant::now(), written);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +75,8 @@ pub struct GroupOptions {
     pub group_id: GroupId,
     pub contracts: BTreeMap<ContractId, ContractRules>,
     pub role: NodeRole,
-    pub storage: StorageMode,
+    pub root_dir: PathBuf,
+    pub wal_flush_wait: Duration,
     pub initial_pool_capacity: usize,
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
@@ -55,22 +90,18 @@ pub struct GroupOptions {
 }
 
 impl GroupOptions {
-    pub fn default_for(contract_id: ContractId, role: NodeRole, storage: StorageMode) -> Self {
-        let contracts = BTreeMap::from([(contract_id, ContractRules::default())]);
-        Self::for_contracts(contract_id, role, storage, contracts)
-    }
-
-    pub fn for_contracts(
+    pub fn new(
         group_id: GroupId,
-        role: NodeRole,
-        storage: StorageMode,
         contracts: BTreeMap<ContractId, ContractRules>,
+        role: NodeRole,
+        root_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
             group_id,
             contracts,
             role,
-            storage,
+            root_dir: root_dir.into(),
+            wal_flush_wait: Duration::ZERO,
             initial_pool_capacity: 16_384,
             heartbeat_interval_ms: 100,
             election_timeout_min_ms: 300,
@@ -122,17 +153,12 @@ impl GroupOptions {
             self.install_snapshot_timeout_ms > 0,
             "invalid snapshot timeout"
         );
-        let schedule = self.schedule();
+        let schedule = self.snapshot_schedule;
         ensure!(
-            schedule.is_none_or(|schedule| schedule.valid()),
+            schedule.is_none_or(|s| s.wal_bytes > 0 && !s.max_interval.is_zero()),
             "invalid snapshot schedule"
         );
         Ok(())
-    }
-
-    fn schedule(&self) -> Option<SnapshotSchedule> {
-        self.snapshot_schedule
-            .filter(|_| self.role == NodeRole::SnapshotLearner)
     }
 }
 
@@ -143,42 +169,14 @@ pub struct ContractGroupHandle {
     pub role: NodeRole,
     pub raft: MatchRaft,
     pub state_machine: MatchStateMachine,
-    batchers: BTreeMap<ContractId, CommandBatcher>,
+    pub batcher: CommandBatcher,
     log: LogStore,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl ContractGroupHandle {
-    pub async fn submit(&self, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
-        let mut batchers = self.batchers.values();
-        match (batchers.next(), batchers.next()) {
-            (Some(only), None) => only.submit(cmd).await,
-            _ => Err(BatcherError::InvalidContract),
-        }
-    }
-
-    pub fn batcher(&self, contract_id: ContractId) -> Option<&CommandBatcher> {
-        self.batchers.get(&contract_id)
-    }
-
-    pub async fn submit_for(
-        &self,
-        contract_id: ContractId,
-        cmd: MatchCommand,
-    ) -> Result<RaftResponse, BatcherError> {
-        let batcher = self.batcher(contract_id);
-        let batcher = batcher.ok_or(BatcherError::InvalidContract)?;
-        batcher.submit(cmd).await
-    }
-
-    pub async fn wal_flush_summary(&self) -> Option<WalFlushSummary> {
-        let m = self.log.flush_metrics().await?;
-        Some(WalFlushSummary {
-            append_count: m.write_request_count,
-            write_count: m.batch_count,
-            sync_count: m.sync_batch_count,
-            write_bytes: m.write_bytes,
-        })
+    pub async fn wal_metrics(&self) -> FlushMetrics {
+        self.log.flush_metrics().await
     }
 
     pub async fn shutdown(self) {
@@ -193,32 +191,29 @@ impl ContractGroupHandle {
     }
 }
 
-pub struct MultiRaftNode<R: GroupRouter> {
+pub struct MultiRaftNode {
     pub node_id: NodeId,
-    pub router: R,
+    pub router: GrpcRouter,
     pub telemetry: Arc<Telemetry>,
-    pub trace: Arc<WriteTrace>,
     pub groups: BTreeMap<GroupId, ContractGroupHandle>,
     routes: BTreeMap<ContractId, GroupId>,
-    pub dispatch_table: DispatchTable,
+    dispatch_table: DispatchTable,
 }
 
-impl<R: GroupRouter> MultiRaftNode<R> {
-    pub fn new(
-        node_id: NodeId,
-        router: R,
-        telemetry: Arc<Telemetry>,
-        trace: Arc<WriteTrace>,
-    ) -> Self {
+impl MultiRaftNode {
+    pub fn new(node_id: NodeId, router: GrpcRouter) -> Self {
         Self {
             node_id,
             router,
-            telemetry,
-            trace,
+            telemetry: Default::default(),
             groups: BTreeMap::new(),
             routes: BTreeMap::new(),
             dispatch_table: Default::default(),
         }
+    }
+
+    pub async fn serve(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
+        Ok(spawn_grpc_server(bind_addr, self.dispatch_table.clone()).await?)
     }
 
     pub async fn add_contract_group(
@@ -232,21 +227,18 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             !self.groups.contains_key(&group_id),
             "duplicate group {group_id}"
         );
-        for contract in opts.contracts.keys() {
-            ensure!(
-                !self.routes.contains_key(contract),
-                "contract {contract} already assigned"
-            );
-        }
         let downstream = downstream.filter(|_| role == NodeRole::Voter);
         ensure!(
             role != NodeRole::Voter || downstream.is_some(),
             "voter requires an explicit downstream sink"
         );
         for &contract in opts.contracts.keys() {
-            let supported = downstream.as_ref().is_none_or(|d| d.supports(contract));
             ensure!(
-                supported,
+                !self.routes.contains_key(&contract),
+                "contract {contract} already assigned"
+            );
+            ensure!(
+                downstream.as_ref().is_none_or(|d| d.supports(contract)),
                 "downstream has no destination for contract {contract}"
             );
         }
@@ -257,45 +249,25 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         let observer = Arc::new(GroupObserver {
             node_id,
             group_id,
-            telemetry: self.telemetry.clone(),
             metrics: self.telemetry.group(group_id),
-            trace: self.trace.clone(),
             unsent_batch: Default::default(),
         });
-        let (mut log, dir) = match &opts.storage {
-            StorageMode::Memory => (LogStore::memory(observer.clone()), None),
-            StorageMode::Wal {
-                root_dir,
-                flush_batch_wait,
-            } => {
-                let dir = root_dir.join(format!("node-{node_id}-market-{group_id}"));
-                let identity = (b"MATCH-WAL-2", node_id, group_id, role, config_id);
-                let log = LogStore::open(&dir, &identity, *flush_batch_wait, observer.clone())?;
-                (log, Some(dir))
-            }
-        };
-        let hub = self.router.snapshot_hub();
-        let hub = hub.filter(|_| opts.s3_snapshots.is_none());
-        let publications = hub.map_or_else(Default::default, |hub| hub.channel(group_id));
+        let dir = opts
+            .root_dir
+            .join(format!("node-{node_id}-market-{group_id}"));
+        let identity = (b"MATCH-WAL-2", node_id, group_id, role, config_id);
+        let metrics = observer.metrics.clone();
+        let mut log = LogStore::open(&dir, &identity, opts.wal_flush_wait, metrics)?;
         let backlog = Backlog::new(opts.relay_config, observer.clone());
         let (tx, relay_rx) = unbounded_channel();
         let relay_tx = downstream.is_some().then(|| RelaySender {
             tx,
             backlog: backlog.clone(),
         });
-        let mut sm = MatchStateMachine::new(
-            &opts,
-            observer.clone(),
-            log.clone(),
-            publications,
-            relay_tx,
-            md_sink,
-        );
-        if let Some(dir) = dir {
-            let s3 = opts.s3_snapshots.as_ref();
-            let path = dir.join("snapshot.bin");
-            sm.open_snapshot_file(path, &mut log, s3).await?;
-        }
+        let md_sink = md_sink.filter(|_| role == NodeRole::MarketDataLearner);
+        let opened =
+            MatchStateMachine::open(&opts, &dir, observer.clone(), &mut log, relay_tx, md_sink);
+        let sm = opened.await?;
         let network = GroupNetwork::new(self.router.clone(), observer.clone());
         let raft = MatchRaft::build(node_id, raft_config, network, log.clone(), sm.clone()).await?;
         sm.attach_metrics(raft.metrics());
@@ -305,15 +277,22 @@ impl<R: GroupRouter> MultiRaftNode<R> {
             let relay = relay(raft.clone(), relay_rx, sink, backlog.clone());
             tasks.push(tokio::spawn(relay));
         }
-        if let Some(schedule) = opts.schedule() {
-            let run = schedule.run(raft.clone(), log.clone(), sm.snapshot_progress());
+        if role == NodeRole::SnapshotLearner
+            && let Some(schedule) = opts.snapshot_schedule
+        {
+            let run = schedule.run(raft.clone(), log.clone(), sm.last_applied());
             tasks.push(tokio::spawn(run));
         }
         raft.run();
-        tasks.extend(sm.start_exchange(raft.clone(), opts.s3_snapshots));
-        sm.recovery_log = None;
+        if let Some(s3) = opts.s3_snapshots {
+            let sm = sm.clone();
+            tasks.push(match role {
+                NodeRole::SnapshotLearner => tokio::spawn(sm.upload_snapshots(s3)),
+                _ => tokio::spawn(sm.adopt_snapshots(raft.clone(), log.clone(), s3)),
+            });
+        }
         let contracts = opts.contracts.keys().copied();
-        let (batchers, writer) = CommandBatcher::spawn_group(
+        let (batcher, writer) = CommandBatcher::spawn(
             raft.clone(),
             contracts.clone(),
             config_id,
@@ -323,20 +302,14 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         );
         tasks.push(writer);
         self.routes.extend(contracts.map(|id| (id, group_id)));
-        let target = DispatchTarget {
-            raft: raft.clone(),
-            snapshot_dir: sm.snapshot_dir(),
-        };
-        self.dispatch_table
-            .write()
-            .insert(group_id, Arc::new(target));
+        self.dispatch_table.write().insert(group_id, raft.clone());
         let handle = ContractGroupHandle {
             node_id,
             group_id,
             role,
             raft,
             state_machine: sm,
-            batchers,
+            batcher,
             contracts: opts.contracts,
             log,
             tasks,
@@ -352,16 +325,6 @@ impl<R: GroupRouter> MultiRaftNode<R> {
         self.group(*self.routes.get(&contract_id)?)
     }
 
-    pub async fn submit(
-        &self,
-        contract_id: ContractId,
-        cmd: MatchCommand,
-    ) -> Result<RaftResponse, BatcherError> {
-        let group = self.group_for(contract_id);
-        let group = group.ok_or(BatcherError::InvalidContract)?;
-        group.submit_for(contract_id, cmd).await
-    }
-
     fn local_group(&self, group_id: GroupId) -> Result<&ContractGroupHandle> {
         let node_id = self.node_id;
         self.group(group_id)
@@ -370,10 +333,13 @@ impl<R: GroupRouter> MultiRaftNode<R> {
 
     async fn check_peer(&self, g: &ContractGroupHandle, target: NodeId, voter: bool) -> Result<()> {
         let local = g.state_machine.peer_info();
-        let (id, role, config_id) = if target == self.node_id {
+        let (id, role, config_id): PeerInfo = if target == self.node_id {
             local
         } else {
-            let peer = self.router.peer_info(self.node_id, target, g.group_id);
+            let (rpc, ttl) = (Rpc::PeerInfo, PEER_INFO_TIMEOUT);
+            let peer = self
+                .router
+                .call(target, Lane::Replication, g.group_id, rpc, ttl);
             peer.await?
         };
         ensure!(
@@ -390,21 +356,20 @@ impl<R: GroupRouter> MultiRaftNode<R> {
     pub async fn bootstrap_group(
         &self,
         group_id: GroupId,
-        voters: BTreeMap<NodeId, BasicNode>,
-        learners: BTreeMap<NodeId, BasicNode>,
+        voters: BTreeSet<NodeId>,
+        learners: BTreeSet<NodeId>,
     ) -> Result<()> {
         let g = self.local_group(group_id)?;
-        for &id in voters.keys() {
-            ensure!(!learners.contains_key(&id), "node {id} listed twice");
-            self.check_peer(g, id, true).await?;
+        ensure!(voters.is_disjoint(&learners), "a node is listed twice");
+        for &id in voters.union(&learners) {
+            self.check_peer(g, id, voters.contains(&id)).await?;
         }
-        for &id in learners.keys() {
-            self.check_peer(g, id, false).await?;
-        }
+        let node = new_cluster_node();
+        let voters: BTreeMap<_, _> = voters.into_iter().map(|id| (id, node.clone())).collect();
         g.raft.initialize(voters).await?;
         wait_for_leader(&g.raft, Duration::from_secs(5)).await?;
-        for (id, node) in learners {
-            g.raft.add_learner(id, node, true).await?;
+        for id in learners {
+            g.raft.add_learner(id, node.clone(), true).await?;
         }
         Ok(())
     }

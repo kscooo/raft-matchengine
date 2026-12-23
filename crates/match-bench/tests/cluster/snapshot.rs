@@ -1,5 +1,9 @@
+use std::time::Instant;
+
+use futures::StreamExt;
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, oneshot};
 
 use super::*;
 
@@ -10,16 +14,15 @@ fn commands(count: usize) -> Vec<MatchCommand> {
     numbered.map(|(id, &side)| order(id, side)).collect()
 }
 
+fn manual(opts: &mut GroupOptions) {
+    opts.snapshot_schedule = None;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn learner_outage_freezes_compaction_but_not_matching_or_delivery() {
-    let mq = MemoryDownstream::new();
-    let opts = |role| {
-        let mut opts = memory(role);
-        opts.max_in_snapshot_log_to_keep = 1;
-        opts.relay_config.watermark_batch_interval = 1;
-        opts
-    };
-    let (router, [voter]) = start([Voter], opts, |_| mq.clone()).await;
+    let (endpoint, _service) = s3::mock().await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let [voter] = net.start([Voter], plain, |_| mq.clone()).await;
     let g = group(&voter);
     let side = |id| if id > 3 && id % 2 == 0 { Bid } else { Ask };
     let cmds: Vec<_> = (1..=14).map(|id| order(id, side(id))).collect();
@@ -34,20 +37,19 @@ async fn learner_outage_freezes_compaction_but_not_matching_or_delivery() {
     deliver(&cmds[..3]).await;
     assert!(g.stored().await.is_none() && g.purged().is_none());
 
-    let disk = tempdir().unwrap();
-    let mut opts = wal(&disk, SnapshotLearner);
-    opts.snapshot_schedule = None;
-    let learner = join(2, &router, opts.clone(), mq.clone()).await;
+    let mut opts = net.opts(SnapshotLearner);
+    manual(&mut opts);
+    let learner = net.join(2, opts.clone(), mq.clone()).await;
     let producer = group(&learner);
-    g.admit(&learner).await;
-    let base = g.applied().await;
-    wait_until!(producer.applied().await == base);
+    let peer = BasicNode::default();
+    g.raft.add_learner(2, peer, true).await.unwrap();
+    let base = g.applied();
+    wait_until!(producer.applied() == base);
     producer.trigger_snapshot().await;
     wait_until!(g.snapshot_index() == Some(base) && g.purged() == Some(base - 1));
     let snapshot = g.stored().await;
     assert_eq!(snapshot, producer.stored().await);
-    assert!(builds(&learner) > 0);
-    leave(learner).await;
+    learner.shutdown().await;
 
     deliver(&cmds[3..]).await;
     assert_eq!(g.stored().await, snapshot);
@@ -55,18 +57,16 @@ async fn learner_outage_freezes_compaction_but_not_matching_or_delivery() {
     assert_eq!(mq.snapshot_events(), expected(&cmds));
 
     opts.snapshot_schedule = Some(SnapshotSchedule {
-        min_interval: Duration::ZERO,
         wal_bytes: 1,
         ..Default::default()
     });
-    let learner = join(2, &router, opts, mq.clone()).await;
+    let learner = net.join(2, opts, mq.clone()).await;
     let fresh = group(&learner);
     g.reconnect(2).await;
-    wait_until!(fresh.hash().await == g.hash().await);
+    wait_until!(fresh.hash() == g.hash());
     wait_until!(builds(&learner) > 0 && g.purged() > Some(base));
     assert_eq!(builds(&voter), 0);
-    let executed = voter.telemetry.snapshot().commands_executed;
-    assert_eq!(executed, cmds.len() as u64);
+    assert_eq!(stats(&voter).commands_executed, cmds.len() as u64);
     finish([voter, learner], &mq).await;
 }
 
@@ -82,23 +82,21 @@ async fn restart_from_s3_after_local_snapshot_loss_replays_pending_and_wal_tail(
 }
 
 async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Service>>>) {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
     let sink = Sink::new(mq.clone());
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (router, [voter, learner]) = start(PAIR, opts, |_| sink.clone()).await;
+    let [voter, learner] = net.start(PAIR, manual, |_| sink.clone()).await;
     let (g, producer) = (group(&voter), group(&learner));
     let cmds = commands(5);
     let first = g.send(cmds[0]).await;
-    g.confirm(first).await;
+    producer.confirm(first).await;
     sink.block(true);
     let trade = g.send(cmds[1]).await;
-    wait_until!(producer.applied().await == trade);
+    wait_until!(producer.applied() == trade);
     producer.trigger_snapshot().await;
     wait_until!(g.purged() >= Some(first));
     assert_eq!(g.snapshot_index(), Some(trade));
     assert_eq!(g.stored().await, producer.stored().await);
-    leave(learner).await;
+    learner.shutdown().await;
     if let Some(service) = &service {
         service.lock().offline = true;
     }
@@ -107,20 +105,20 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
         last = g.send(cmd).await;
     }
     g.raft.write_blank().await.unwrap();
-    let hash = g.hash().await;
+    let hash = g.hash();
     assert_eq!(mq.snapshot_events(), expected(&cmds[..1]));
     voter.shutdown().await;
-    let file = dir.path().join("node-1-market-1/snapshot.bin");
+    let file = net.file(1, "snapshot.bin");
     let original = std::fs::read(&file).unwrap();
     if service.is_none() {
         std::fs::remove_file(&file).unwrap();
     }
 
-    let mut opts = opts(Voter);
+    let mut opts = net.opts(Voter);
     opts.relay_config.order_reject_bytes = 1;
     opts.relay_config.apply_stall_bytes = 1;
     let sink = Sink::new(mq.clone());
-    let reopened = timeout(WAIT, open(1, &router, opts, sink.clone())).await;
+    let reopened = timeout(WAIT, open(1, opts, sink.clone())).await;
     let voter = reopened.unwrap();
     let g = group(&voter);
     g.leads().await;
@@ -128,37 +126,32 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     g.confirm(last).await;
     assert_eq!(sink.attempts.lock()[0], trade);
     assert_eq!(mq.snapshot_events(), expected(&cmds));
-    assert_eq!((g.hash().await, g.pending().await), (hash, 0));
+    assert_eq!((g.hash(), g.pending()), (hash, 0));
     finish([voter], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restarted_learner_publishes_its_last_durable_snapshot_without_new_orders() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
     let (endpoint, service) = s3::mock().await;
-    service.lock().block_manifest = true;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (router, [voter, learner]) = start(PAIR, opts, |_| mq.clone()).await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    service.lock().block_uploads = true;
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
     let (g, producer) = (group(&voter), group(&learner));
     let end = g.send(order(1, Ask)).await;
     producer.confirm(end).await;
     producer.trigger_snapshot().await;
     wait_until!(producer.snapshot_index().is_some());
     let original = producer.stored().await;
-    wait_until!(service.lock().failed_manifests > 0);
-    let uploads = || {
-        let s = service.lock();
-        (s.bodies, s.published)
-    };
-    assert_eq!(uploads(), (1, 0));
-    leave(learner).await;
+    wait_until!(service.lock().failed_uploads > 0);
+    learner.shutdown().await;
     assert!(g.stored().await.is_none() && g.purged().is_none());
 
-    service.lock().block_manifest = false;
-    let learner = join(2, &router, opts(SnapshotLearner), mq.clone()).await;
+    service.lock().block_uploads = false;
+    let mut opts = net.opts(SnapshotLearner);
+    manual(&mut opts);
+    let learner = net.join(2, opts, mq.clone()).await;
     wait_until!(g.purged().is_some());
-    assert_eq!(uploads(), (1, 1));
+    assert_eq!(service.lock().published, 1);
     assert_eq!(g.stored().await, original);
     assert_eq!((builds(&learner), builds(&voter)), (0, 0));
     assert_eq!(mq.snapshot_events(), expected(&[order(1, Ask)]));
@@ -167,11 +160,9 @@ async fn restarted_learner_publishes_its_last_durable_snapshot_without_new_order
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s3_outage_and_corrupted_downloads_do_not_move_the_voter_purge_point() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
     let (endpoint, service) = s3::mock().await;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (_, nodes) = start(PAIR, opts, |_| mq.clone()).await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let nodes = net.start(PAIR, manual, |_| mq.clone()).await;
     let [g, producer] = groups(&nodes);
     let cmds = commands(3);
     let first = g.send(cmds[0]).await;
@@ -182,7 +173,7 @@ async fn s3_outage_and_corrupted_downloads_do_not_move_the_voter_purge_point() {
     for &cmd in &cmds[1..] {
         let index = g.send(cmd).await;
         producer.confirm(index).await;
-        through = producer.applied().await;
+        through = producer.applied();
         producer.trigger_snapshot().await;
         wait_until!(producer.snapshot_index() >= Some(through));
         wait_until!(service.lock().failed_requests > 0);
@@ -192,7 +183,7 @@ async fn s3_outage_and_corrupted_downloads_do_not_move_the_voter_purge_point() {
     assert_eq!((g.purged(), g.stored().await), (base, cached.clone()));
     service.lock().corrupt_downloads = true;
     service.lock().offline = false;
-    wait_until!(service.lock().corrupted_reads > 0);
+    wait_until!(service.lock().corrupted_reads > 1);
     assert_eq!((g.purged(), g.stored().await), (base, cached));
     service.lock().corrupt_downloads = false;
     wait_until!(g.purged() == Some(through - 1));
@@ -203,28 +194,26 @@ async fn s3_outage_and_corrupted_downloads_do_not_move_the_voter_purge_point() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn late_s3_manifest_from_a_second_learner_cannot_replace_a_newer_recovery_point() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
+async fn late_upload_from_a_second_learner_cannot_replace_a_newer_recovery_point() {
     let (endpoint, service) = s3::mock().await;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
     let roles = [Voter, SnapshotLearner, SnapshotLearner];
-    let (_, nodes) = start(roles, opts, |_| mq.clone()).await;
+    let nodes = net.start(roles, manual, |_| mq.clone()).await;
     let [g, slow, fast] = groups(&nodes);
     let cmds = commands(3);
     let first = g.send(cmds[0]).await;
     slow.publish_to(g, first).await;
 
-    let release = Arc::new(tokio::sync::Notify::new());
-    service.lock().delay_next_manifest = Some(release.clone());
+    let release = Arc::new(Notify::new());
+    service.lock().delay_next_upload = Some(release.clone());
     let second = g.send(cmds[1]).await;
     slow.confirm(second).await;
     slow.trigger_snapshot().await;
-    wait_until!(service.lock().delay_next_manifest.is_none());
+    wait_until!(service.lock().delay_next_upload.is_none());
     let last = g.send(cmds[2]).await;
     fast.publish_to(g, last).await;
     release.notify_one();
-    wait_until!(service.lock().stale_manifests == 1);
+    wait_until!(service.lock().stale_uploads == 1);
     assert_eq!(service.lock().published, 2);
     assert_eq!(g.stored().await, fast.stored().await);
     assert_eq!(mq.snapshot_events(), expected(&cmds));
@@ -233,27 +222,25 @@ async fn late_s3_manifest_from_a_second_learner_cannot_replace_a_newer_recovery_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inconsistent_learner_snapshot_keeps_the_last_recovery_point_and_wal() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
     let (endpoint, service) = s3::mock().await;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (_, [voter, learner]) = start(PAIR, opts, |_| mq.clone()).await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
     let (g, producer) = (group(&voter), group(&learner));
-    let first = g.send(order(1, Ask)).await;
+    let cmds = [order(1, Ask), order(2, Bid)];
+    let first = g.send(cmds[0]).await;
     producer.publish_to(g, first).await;
     wait_until!(producer.purged() >= Some(first));
     let (purged, learner_purged) = (g.purged(), producer.purged());
     let good = g.stored().await;
-    let file = dir.path().join("node-2-market-1/snapshot.bin");
+    let file = net.file(2, "snapshot.bin");
     let bytes = std::fs::read(&file).unwrap();
-    let control = g.snapshot_index().unwrap();
-    assert!(control > first);
-    let ahead = RaftPayload::AdvanceWatermark {
-        confirmed_log_index: control,
+    let ahead = g.applied() + 2;
+    let watermark = RaftPayload::AdvanceWatermark {
+        confirmed_log_index: ahead,
     };
-    g.raft.client_write(ahead).await.unwrap();
-    producer.confirm(control).await;
-    assert_eq!(producer.booked().await, first);
+    g.raft.client_write(watermark).await.unwrap();
+    producer.confirm(ahead).await;
+    assert_eq!(producer.applied(), ahead - 1);
     producer.trigger_snapshot().await;
     let metrics = producer.raft.metrics();
     wait_until!(metrics.borrow_watched().running_state.is_err());
@@ -262,104 +249,128 @@ async fn inconsistent_learner_snapshot_keeps_the_last_recovery_point_and_wal() {
     assert!(reason.contains("invalid recovery snapshot"), "{reason}");
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     assert_eq!(producer.purged(), learner_purged);
-    leave(learner).await;
+    learner.shutdown().await;
 
-    let second = g.send(order(2, Bid)).await;
-    g.confirm(second).await;
+    assert_eq!(g.send(cmds[1]).await, ahead);
+    wait_until!(mq.snapshot_events() == expected(&cmds));
     g.trigger_snapshot().await;
     g.raft.write_blank().await.unwrap();
     assert_eq!(service.lock().published, 1);
-    assert_eq!(service.lock().bodies, 1);
     assert_eq!((g.purged(), g.stored().await), (purged, good));
     assert_eq!(builds(&voter), 0);
-    let hash = g.hash().await;
+    let hash = g.hash();
     voter.shutdown().await;
 
-    let router = InMemoryRouter::default();
-    let voter = join(1, &router, opts(Voter), mq.clone()).await;
+    let reopen = async |id, role| {
+        let mut opts = net.opts(role);
+        manual(&mut opts);
+        net.join(id, opts, mq.clone()).await
+    };
+    let voter = reopen(1, Voter).await;
     let g = group(&voter);
     g.leads().await;
-    assert_eq!((g.hash().await, g.watermark().await), (hash, second));
-    assert_eq!(voter.telemetry.commit_to_apply_ns.snapshot().count, 0);
-    let learner = join(2, &router, opts(SnapshotLearner), mq.clone()).await;
+    assert_eq!((g.hash(), g.watermark()), (hash, ahead));
+    let learner = reopen(2, SnapshotLearner).await;
     let producer = group(&learner);
-    producer.publish_to(g, second).await;
+    g.reconnect(2).await;
+    wait_until!(producer.applied() == g.applied());
+    producer.publish_to(g, ahead).await;
     assert_eq!(service.lock().published, 2);
-    assert_eq!(g.hash().await, producer.hash().await);
+    assert_eq!(g.hash(), producer.hash());
     finish([learner, voter], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unverified_s3_manifest_cannot_authorize_wal_purge() {
-    let dir = tempdir().unwrap();
+async fn a_rebuilt_cluster_refuses_the_snapshot_left_under_its_prefix() {
     let (endpoint, service) = s3::mock().await;
-    service.lock().omit_verification = true;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (_, nodes) = start(PAIR, opts, |_| MemoryDownstream::new()).await;
+    let retired = Net::with(&endpoint);
+    let nodes = retired.start(PAIR, manual, |_| MemoryDownstream::new());
+    let nodes = nodes.await;
     let [g, producer] = groups(&nodes);
-    let first = g.send(order(1, Ask)).await;
-    producer.confirm(first).await;
-    producer.trigger_snapshot().await;
-    wait_until!(service.lock().unverified_reads >= 2);
-    assert!(g.stored().await.is_none() && g.purged().is_none());
-    service.lock().omit_verification = false;
-    wait_until!(g.purged() >= Some(first));
-    assert_eq!((service.lock().published, builds(&nodes[0])), (1, 0));
+    let mut left = 0;
+    for id in 1..=5 {
+        left = g.send(gtc(id, Ask, 100, 7)).await;
+    }
+    producer.publish_to(g, left).await;
+    left = g.snapshot_index().unwrap();
     stop(nodes).await;
+    let foreign = service.lock().object.take();
+
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
+    let (g, producer) = (group(&voter), group(&learner));
+    let mut cmds = vec![gtc(1, Bid, 50, 1)];
+    let first = g.send(cmds[0]).await;
+    producer.publish_to(g, first).await;
+    let own = g.snapshot_index().unwrap();
+    assert!(own < left);
+    learner.shutdown().await;
+    while g.applied() < left + 5 {
+        cmds.push(gtc(cmds.len() as u64 + 1, Bid, 50, 1));
+        g.send(cmds[cmds.len() - 1]).await;
+    }
+    let downloads = service.lock().downloads;
+    service.lock().object = foreign;
+    wait_until!(service.lock().downloads > downloads);
+    let polls = service.lock().polls;
+    wait_until!(service.lock().polls > polls + 2);
+    assert_eq!(g.snapshot_index(), Some(own));
+    let hash = g.hash();
+    voter.shutdown().await;
+
+    let voter = net.join(1, net.opts(Voter), mq.clone()).await;
+    let g = group(&voter);
+    g.leads().await;
+    assert_eq!(g.hash(), hash);
+    voter.shutdown().await;
+    std::fs::remove_file(net.file(1, "snapshot.bin")).unwrap();
+    let error = refused(&mut node(1), net.opts(Voter)).await;
+    assert!(error.contains("another cluster"), "{error}");
+    assert_eq!(mq.snapshot_events(), expected(&cmds));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corrupted_local_snapshot_blocks_restart_after_log_purge() {
-    let dir = tempdir().unwrap();
-    let opts = |role| wal(&dir, role);
-    let (_, nodes) = start(PAIR, opts, |_| MemoryDownstream::new()).await;
+    let (endpoint, _service) = s3::mock().await;
+    let net = Net::with(&endpoint);
+    let nodes = net.start(PAIR, plain, |_| MemoryDownstream::new()).await;
     let [g, producer] = groups(&nodes);
     let end = g.send(order(1, Ask)).await;
     producer.publish_to(g, end).await;
     stop(nodes).await;
-    let local = dir.path().join("node-1-market-1/snapshot.bin");
+    let local = net.file(1, "snapshot.bin");
     let mut bytes = std::fs::read(&local).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(local, bytes).unwrap();
-    let mut voter = node(1, &InMemoryRouter::default());
-    let error = refused(&mut voter, opts(Voter)).await;
+    let mut voter = node(1);
+    let mut opts = net.opts(Voter);
+    opts.s3_snapshots = None;
+    let error = refused(&mut voter, opts).await;
     assert!(error.contains("snapshot checksum mismatch"), "{error}");
     assert!(voter.group(1).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wal_growth_time_and_emergency_schedule_only_dirty_learner_groups() {
+async fn wal_growth_and_time_schedule_only_dirty_learner_groups() {
     let (short, long) = (Duration::from_millis(300), Duration::from_secs(300));
-    for (min_interval, max_interval, wal_bytes, emergency_wal_bytes) in [
-        (short, long, 1, u64::MAX),
-        (long, long, 1, 1),
-        (short, short, u64::MAX, u64::MAX),
-    ] {
-        let disk = tempdir().unwrap();
-        let opts = |role| {
-            let mut opts = wal(&disk, role);
+    for (wal_bytes, max_interval) in [(1, long), (u64::MAX, short)] {
+        let (endpoint, _service) = s3::mock().await;
+        let net = Net::with(&endpoint);
+        let schedule = |opts: &mut GroupOptions| {
             opts.snapshot_schedule = Some(SnapshotSchedule {
-                min_interval,
-                max_interval,
                 wal_bytes,
-                emergency_wal_bytes,
+                max_interval,
             });
-            opts
         };
-        let (_, nodes) = start(PAIR, opts, |_| MemoryDownstream::new()).await;
+        let nodes = net.start(PAIR, schedule, |_| MemoryDownstream::new()).await;
         let [g, _] = groups(&nodes);
         let first = g.send(order(1, Ask)).await;
         g.confirm(first).await;
-        let tip = g.applied().await;
+        let tip = g.applied();
         wait_until!(g.snapshot_index() >= Some(tip) && g.purged().is_some());
         let count = builds(&nodes[1]);
         assert!(count >= 1);
-        let idle = if max_interval == short {
-            short * 2
-        } else {
-            short / 3
-        };
-        sleep(idle).await;
+        sleep(short * 4).await;
         assert_eq!(builds(&nodes[1]), count, "idle group rebuilt a snapshot");
         let next = g.send(order(2, Ask)).await;
         wait_until!(g.snapshot_index() >= Some(next));
@@ -371,70 +382,37 @@ async fn wal_growth_time_and_emergency_schedule_only_dirty_learner_groups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restarting_learner_snapshots_replayed_wal_even_without_new_writes() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
-    let opts = |role| wal(&dir, role);
-    let (router, [voter, mut learner]) = start(PAIR, opts, |_| mq.clone()).await;
+    let (endpoint, _service) = s3::mock().await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let [voter, mut learner] = net.start(PAIR, plain, |_| mq.clone()).await;
     let g = group(&voter);
+    let reopen = || open(2, net.opts(SnapshotLearner), mq.clone());
     for id in 1..=2 {
         let end = g.send(order(id, Ask)).await;
         let producer = group(&learner);
         producer.confirm(end).await;
-        let tip = producer.applied().await;
+        let tip = producer.applied();
         assert!(producer.snapshot_index() < Some(end));
-        leave(learner).await;
+        learner.shutdown().await;
 
-        learner = open(2, &router, opts(SnapshotLearner), mq.clone()).await;
+        learner = reopen().await;
         let fresh = group(&learner);
-        assert_eq!(fresh.applied().await, tip);
+        assert_eq!(fresh.applied(), tip);
         wait_until!(g.snapshot_index() >= Some(tip));
-        assert_eq!(fresh.hash().await, g.hash().await);
+        assert_eq!(fresh.hash(), g.hash());
         assert_eq!(builds(&learner), 1);
-        register(&learner);
+        net.serve(&learner).await;
         g.reconnect(2).await;
     }
-    leave(learner).await;
-    let learner = open(2, &router, opts(SnapshotLearner), mq.clone()).await;
+    learner.shutdown().await;
+    let learner = reopen().await;
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(builds(&learner), 0);
     finish([learner, voter], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn new_v3_snapshot_preserves_readers_of_the_previous_generation() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
-    let (endpoint, service) = s3::mock().await;
-    let opts = |role| wal_s3(&dir, role, &endpoint);
-    let (router, [voter, learner]) = start(PAIR, opts, |_| mq.clone()).await;
-    let g = group(&voter);
-    let first = g.send(order(1, Ask)).await;
-    group(&learner).publish_to(g, first).await;
-    let old = g.stored().await.unwrap().1;
-    let bytes = old.get_ref().to_vec();
-    assert!(bytes.starts_with(b"MATCH-SM\x03"));
-    leave(learner).await;
-
-    let learner = join(2, &router, opts(SnapshotLearner), mq.clone()).await;
-    let fresh = group(&learner);
-    assert_eq!(fresh.hash().await, g.hash().await);
-    g.reconnect(2).await;
-    let second = g.send(order(2, Bid)).await;
-    fresh.confirm(second).await;
-    fresh.trigger_snapshot().await;
-    wait_until!(g.snapshot_index() >= Some(second));
-    let new = g.stored().await.unwrap().1;
-    assert!(new.get_ref().starts_with(b"MATCH-SM\x03"));
-    assert_eq!(old.get_ref(), &bytes);
-    assert_eq!(service.lock().published, 2);
-    assert_eq!(fresh.hash().await, g.hash().await);
-    finish([voter, learner], &mq).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
-    use futures::StreamExt;
-
+async fn wal_tail_restores_the_same_book_and_unconfirmed_events_on_restart() {
     struct Ack(AtomicBool);
     impl DownstreamSink for Ack {
         fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
@@ -446,15 +424,13 @@ async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
     let base = count("MATCH_E2E_REPLAY_BASE", 128);
     let tail = count("MATCH_E2E_REPLAY_ORDERS", 1024);
     assert!(tail > 0);
-    let dir = tempdir().unwrap();
+    let net = Net::with(&s3::mock().await.0);
     let ack = Arc::new(Ack(AtomicBool::new(true)));
-    let opts = |role| {
-        let mut opts = wal(&dir, role);
+    let configure = |opts: &mut GroupOptions| {
         opts.snapshot_schedule = None;
         opts.relay_config.watermark_batch_interval = 16;
-        opts
     };
-    let (_, nodes) = start(CLUSTER, opts, |_| ack.clone()).await;
+    let nodes = net.start(CLUSTER, configure, |_| ack.clone()).await;
     let [leader, next, third, learner] = groups(&nodes);
     next.elect(false);
     third.elect(false);
@@ -463,46 +439,44 @@ async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
     let submit = async |orders: std::ops::Range<u64>| {
         let total = orders.end as usize;
         futures::stream::iter(orders)
-            .map(|i| leader.submit(ask(i)))
+            .map(|i| leader.batcher.submit(1, ask(i)))
             .buffer_unordered(4096)
             .for_each(|r| async move { assert!(r.unwrap().rejection.is_none()) })
             .await;
         for g in groups(&nodes) {
-            wait_until!(g.pending().await == 0 && g.active().await == total);
+            wait_until!(g.pending() == 0 && g.active() == total);
         }
     };
     if base > 0 {
         submit(0..base).await;
-        let tip = learner.applied().await;
+        let tip = learner.applied();
         learner.trigger_snapshot().await;
         for g in groups(&nodes) {
             wait_until!(g.snapshot_index() >= Some(tip));
         }
     }
-    let written = async || leader.wal_flush_summary().await.unwrap().write_bytes;
-    let (start, bytes) = (leader.applied().await, written().await);
+    let written = async || leader.wal_metrics().await.write_bytes;
+    let (start, bytes) = (leader.applied(), written().await);
     submit(base..base + tail).await;
-    let logs = leader.applied().await - start;
+    let logs = leader.applied() - start;
     let bytes = written().await - bytes;
-    let confirmed = leader.watermark().await;
-    let hash = leader.hash().await;
+    let confirmed = leader.watermark();
 
     ack.0.store(false, SeqCst);
-    let speculative = leader.send(ask(base + tail)).await;
-    let live = leader.hash().await;
+    let unconfirmed = leader.send(ask(base + tail)).await;
+    let live = leader.hash();
     next.elect(true);
     leader.raft.trigger().transfer_leader(2).await.unwrap();
     next.leads().await;
-    wait_until!(leader.applied().await > speculative);
-    assert_eq!(leader.watermark().await, confirmed);
-    assert_eq!(leader.booked().await, speculative);
-    assert_eq!((leader.pending().await, leader.hash().await), (1, live));
+    wait_until!(leader.applied() > unconfirmed);
+    assert_eq!((leader.watermark(), leader.pending()), (confirmed, 1));
+    assert_eq!(leader.hash(), live);
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     next.raft.trigger().transfer_leader(1).await.unwrap();
     let mut resumed = None;
     wait_until!({
-        resumed = match leader.submit(ask(base + tail + 1)).await {
+        resumed = match leader.try_on(1, ask(base + tail + 1)).await {
             Ok(r) => Some(r),
             Err(BatcherError::Raft(_)) => None,
             Err(e) => panic!("{e}"),
@@ -511,15 +485,15 @@ async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
     });
     let resume = now.elapsed();
     assert_eq!(resumed.unwrap().rejection, None);
-    assert_eq!(leader.watermark().await, confirmed);
-    assert_eq!(leader.pending().await, 2);
+    let state = |g: Group<'_>| (g.watermark(), g.pending(), g.active(), g.hash());
+    let expected = state(leader);
+    let total = (base + tail + 2) as usize;
+    assert_eq!((expected.0, expected.1, expected.2), (confirmed, 2, total));
     stop(nodes).await;
-    let now = std::time::Instant::now();
-    let n = open(1, &InMemoryRouter::default(), wal(&dir, Voter), ack).await;
+    let now = Instant::now();
+    let n = open(1, net.opts(Voter), ack).await;
     let reopen = now.elapsed();
-    let g = group(&n);
-    assert_eq!((g.booked().await, g.pending().await), (confirmed, 2));
-    assert_eq!(g.hash().await, hash);
+    assert_eq!(state(group(&n)), expected);
     eprintln!(
         "base={base} tail={tail} logs={logs} wal_bytes={bytes} resume_ms={:.1} reopen_ms={:.1}",
         resume.as_secs_f64() * 1e3,
@@ -530,14 +504,12 @@ async fn wal_tail_restores_the_same_confirmed_book_on_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_drains_wal_readers_before_immediate_restart() {
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
-    let router = InMemoryRouter::default();
-    let voter = open(1, &router, wal(&dir, Voter), mq.clone()).await;
+    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let voter = open(1, net.opts(Voter), mq.clone()).await;
     let g = group(&voter);
     let view = g.state_machine.clone();
-    let (entered, ready) = tokio::sync::oneshot::channel();
-    let (release, proceed) = tokio::sync::oneshot::channel();
+    let (entered, ready) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
     let blocked = g.raft.external_state_machine_request(move |_| {
         Box::pin(async move {
             let _ = entered.send(());
@@ -555,88 +527,63 @@ async fn shutdown_drains_wal_readers_before_immediate_restart() {
         "shutdown returned with an active WAL reader"
     );
     timeout(WAIT, shutdown).await.unwrap().unwrap();
-    let voter = open(1, &router, wal(&dir, Voter), mq).await;
-    assert_eq!(view.state_hash().await, group(&voter).hash().await);
+    let voter = open(1, net.opts(Voter), mq).await;
+    assert_eq!(view.state_hash(), group(&voter).hash());
     voter.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_from_an_older_membership_is_downloaded_only_once() {
     let (endpoint, service) = s3::mock().await;
-    let dir = tempdir().unwrap();
-    let opts = |role| {
-        let mut opts = wal_s3(&dir, role, &endpoint);
-        opts.snapshot_schedule = None;
-        opts
-    };
-    let (_, nodes) = start(PAIR, opts, |_| MemoryDownstream::new()).await;
+    let net = Net::with(&endpoint);
+    let nodes = net.start(PAIR, manual, |_| MemoryDownstream::new()).await;
     let [g, producer] = groups(&nodes);
     let first = g.send(order(1, Ask)).await;
     producer.confirm(first).await;
     service.lock().corrupt_downloads = true;
     producer.trigger_snapshot().await;
     wait_until!(service.lock().corrupted_reads >= 1);
-    let added = g.raft.add_learner(3, BasicNode::new("n3"), false);
-    added.await.unwrap();
+    let peer = BasicNode::default();
+    g.raft.add_learner(3, peer, false).await.unwrap();
     {
         let mut s = service.lock();
-        (s.corrupt_downloads, s.body_reads) = (false, 0);
+        (s.corrupt_downloads, s.downloads) = (false, 0);
     }
-    wait_until!(service.lock().body_reads == 1);
-    let polls = service.lock().manifest_reads;
-    wait_until!(service.lock().manifest_reads >= polls + 10);
+    wait_until!(service.lock().downloads == 1);
+    let polls = service.lock().polls;
+    wait_until!(service.lock().polls >= polls + 10);
     let counts = || {
         let s = service.lock();
-        (s.body_reads, s.published)
+        (s.downloads, s.published)
     };
     assert_eq!(counts(), (1, 1));
     assert!(g.snapshot_index().is_none());
 
     let next = g.send(order(2, Ask)).await;
     producer.confirm(next).await;
-    let tip = producer.applied().await;
+    let tip = producer.applied();
     producer.trigger_snapshot().await;
     wait_until!(g.snapshot_index() >= Some(tip));
     assert_eq!(counts(), (2, 2));
     stop(nodes).await;
 }
 
-type Damage = fn(&mut Vec<u8>, usize);
-
-fn republish_damaged(service: &mut s3::Service, damage: Damage) {
-    let latest = "/matching-e2e/test-cluster/market-1/latest.json";
-    let manifest = &service.objects[latest].1;
-    let mut manifest: serde_json::Value = serde_json::from_slice(manifest).unwrap();
-    let key = manifest["key"].as_str().unwrap().to_owned();
-    let mut body = service.objects[&format!("/matching-e2e/{key}")].1.to_vec();
-    let start = body.windows(9).position(|w| w == b"MATCH-SM\x03").unwrap();
-    damage(&mut body, start);
-    let hash = format!("{:x}", Sha256::digest(&body));
-    let key = key.replace(manifest["sha256"].as_str().unwrap(), &hash);
-    manifest["size"] = body.len().into();
-    manifest["sha256"] = hash.into();
-    manifest["key"] = key.as_str().into();
-    let object = ("\"damaged\"".into(), body.into());
-    service
-        .objects
-        .insert(format!("/matching-e2e/{key}"), object);
-    let manifest = serde_json::to_vec(&manifest).unwrap();
-    service.objects.get_mut(latest).unwrap().1 = manifest.into();
+fn reseal(content: &mut Vec<u8>) {
+    let checksum = Sha256::digest(&content);
+    content.extend(checksum);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recovery_refuses_malformed_bodies_even_when_the_published_checksum_matches() {
+async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches() {
     const ORDERS: u64 = 20_000;
-    let dir = tempdir().unwrap();
-    let mq = MemoryDownstream::new();
     let (endpoint, service) = s3::mock().await;
-    let opts = |role| {
-        let mut opts = wal_s3(&dir, role, &endpoint);
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let sink = Sink::new(mq.clone());
+    let configure = |opts: &mut GroupOptions| {
         opts.snapshot_schedule = None;
         opts.batcher_config.queue_capacity = ORDERS as usize;
-        opts
     };
-    let (router, [voter, learner]) = start(PAIR, opts, |_| mq.clone()).await;
+    let [voter, learner] = net.start(PAIR, configure, |_| sink.clone()).await;
     let (g, producer) = (group(&voter), group(&learner));
     let mut ids = StdRng::seed_from_u64(7);
     let mut resting = |i: u64, minute: u64| {
@@ -646,78 +593,95 @@ async fn recovery_refuses_malformed_bodies_even_when_the_published_checksum_matc
     };
     let offers = (0..ORDERS).map(|i| g.check(resting(i, 1 + i % 3), None, 0));
     futures::future::join_all(offers).await;
-    let end = g.check(place(1, Bid, 100, 1, Ioc), None, 1).await;
-    producer.publish_to(g, end).await;
-    assert!(g.stored().await.unwrap().1.get_ref().len() > 256 * 1024);
-    leave(learner).await;
+    g.settle(std::slice::from_ref(&learner)).await;
+    sink.block(true);
+    let take = place(1, Bid, 100, 1, Ioc);
+    let trade = g.check_on(1, take, None, 1).await;
+    let end = trade.applied_log_index;
+    wait_until!(producer.applied() == end);
+    producer.trigger_snapshot().await;
+    wait_until!(g.purged().is_some() && g.snapshot_index() == Some(end));
+    sink.block(false);
+    assert!(g.stored().await.unwrap().1.len() > 256 * 1024);
+    learner.shutdown().await;
 
     let late = resting(ORDERS + 1, 1);
     let last = g.send(late).await;
     g.confirm(last).await;
     g.raft.write_blank().await.unwrap();
-    let hash = g.hash().await;
+    let hash = g.hash();
     voter.shutdown().await;
     let events = mq.snapshot_events().len();
-    let local = dir.path().join("node-1-market-1/snapshot.bin");
+    let local = net.file(1, "snapshot.bin");
     let original = std::fs::read(&local).unwrap();
     std::fs::remove_file(&local).unwrap();
 
-    let published = service.lock().objects.clone();
-    let cases: [(&str, Damage); 7] = [
-        ("unsupported snapshot format", |b, at| b[at + 8] += 1),
-        ("unsupported snapshot format", |b, at| {
-            b.drain(at..at + 9);
+    let sequence_gap = |b: &mut Vec<u8>| {
+        let magic = [0x28, 0xb5, 0x2f, 0xfd];
+        let at = b.windows(4).position(|w| w == magic).unwrap();
+        let mut body = zstd::decode_all(&b[at..]).unwrap();
+        let last = body.len() - 44;
+        assert_eq!(body[last..last + 8], trade.last_seq.to_le_bytes());
+        body[last] ^= 1;
+        b.truncate(at);
+        b.extend(zstd::encode_all(&body[..], 1).unwrap());
+    };
+    type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
+    let cases: [(&str, Damage<'_>); 10] = [
+        ("unsupported snapshot format", &|b| b[15] += 1),
+        ("unsupported snapshot format", &|b| b.truncate(8)),
+        ("wrong snapshot group", &|b| b[17] ^= 1),
+        ("wrong snapshot group", &|b| b[21] ^= 1),
+        ("invalid recovery snapshot", &|b| b[60] ^= 1),
+        ("invalid recovery snapshot", &|b| {
+            b[53..61].copy_from_slice(&end.to_le_bytes())
         }),
-        ("wrong snapshot group", |b, at| b[at + 9] ^= 1),
-        ("wrong snapshot group", |b, at| b[at + 13] ^= 1),
-        ("incomplete frame", |b, _| b.truncate(b.len() - 1)),
-        ("checksum", |b, _| *b.last_mut().unwrap() ^= 1),
-        ("trailing V3 snapshot bytes", |b, _| {
-            b.extend([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0])
+        ("invalid recovery snapshot", &sequence_gap),
+        ("incomplete frame", &|b| b.truncate(b.len() - 1)),
+        ("trailing snapshot bytes", &|b| {
+            b.extend([0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 9, 0, 0, 0])
         }),
+        ("snapshot checksum mismatch", &|b| b.extend([0; 32])),
     ];
     for (reason, damage) in cases {
-        service.lock().objects = published.clone();
-        republish_damaged(&mut service.lock(), damage);
-        let mut voter = node(1, &router);
-        let error = refused(&mut voter, opts(Voter)).await;
+        let mut content = original[..original.len() - 32].to_vec();
+        damage(&mut content);
+        if reason != "snapshot checksum mismatch" {
+            reseal(&mut content);
+        }
+        service.lock().object.as_mut().unwrap().body = content.into();
+        let mut voter = node(1);
+        let error = refused(&mut voter, net.opts(Voter)).await;
         assert!(error.contains(reason), "{reason}: {error}");
         assert!(voter.group(1).is_none() && !local.exists());
     }
     assert_eq!(mq.snapshot_events().len(), events);
 
-    service.lock().objects = published;
-    let voter = open(1, &router, opts(Voter), mq.clone()).await;
+    service.lock().object.as_mut().unwrap().body = original.clone().into();
+    let voter = open(1, net.opts(Voter), mq.clone()).await;
     let g = group(&voter);
     g.leads().await;
     g.confirm(last).await;
     assert_eq!(std::fs::read(&local).unwrap(), original);
-    assert_eq!(g.hash().await, hash);
+    assert_eq!(g.hash(), hash);
     g.check(late, Some(DuplicateOrderId), 0).await;
     finish([voter], &mq).await;
 }
 
 #[tokio::test]
-async fn invalid_snapshot_schedules_stop_a_learner_before_it_touches_disk() {
-    let dir = tempdir().unwrap();
-    let mut n = node(1, &InMemoryRouter::default());
-    let valid = SnapshotSchedule::default();
-    let damage: [fn(&mut SnapshotSchedule); 4] = [
-        |s| (s.min_interval, s.max_interval) = Default::default(),
-        |s| s.min_interval = s.max_interval * 2,
-        |s| s.wal_bytes = 0,
-        |s| s.emergency_wal_bytes = s.wal_bytes - 1,
-    ];
+async fn invalid_snapshot_schedules_are_refused_before_touching_disk() {
+    let net = Net::new();
+    let mut n = node(1);
+    let damage: [fn(&mut SnapshotSchedule); 2] =
+        [|s| s.max_interval = Duration::ZERO, |s| s.wal_bytes = 0];
     for damage in damage {
-        let mut opts = wal(&dir, SnapshotLearner);
-        let mut schedule = valid;
-        damage(&mut schedule);
-        opts.snapshot_schedule = Some(schedule);
+        let mut opts = net.opts(SnapshotLearner);
+        damage(opts.snapshot_schedule.as_mut().unwrap());
         let error = refused(&mut n, opts).await;
         assert!(error.contains("invalid snapshot schedule"), "{error}");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(net.dir.path()).unwrap().count(), 0);
     }
-    let added = n.add_contract_group(wal(&dir, SnapshotLearner), None, None);
+    let added = n.add_contract_group(net.opts(SnapshotLearner), None, None);
     added.await.unwrap();
     n.shutdown().await;
 }

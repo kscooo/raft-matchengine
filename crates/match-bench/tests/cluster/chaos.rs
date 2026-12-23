@@ -1,0 +1,323 @@
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+
+use match_core::CancelReason;
+use match_raft::CommandBatcher;
+use match_raft::network::{Lane, PeerInfo, Rpc};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom, thread_rng};
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+
+use super::*;
+
+type Key = (u32, u64);
+
+struct Flaky {
+    mq: Arc<MemoryDownstream>,
+    down: AtomicBool,
+}
+
+struct FlakySession(Arc<Flaky>, bool);
+
+impl DownstreamSink for Flaky {
+    fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
+        Ok(Box::new(FlakySession(self, false)))
+    }
+}
+
+impl DownstreamSession for FlakySession {
+    fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
+        let Self(sink, failed) = self;
+        *failed = *failed
+            || sink.down.load(SeqCst)
+            || sink.mq.deliver(&record).is_err()
+            || thread_rng().gen_ratio(1, 300);
+        let (failed, delay) = (*failed, thread_rng().gen_range(0..4));
+        Box::pin(async move {
+            sleep(Duration::from_millis(delay)).await;
+            ensure!(!failed, "delivery failed");
+            Ok(())
+        })
+    }
+}
+
+struct Load {
+    batchers: Mutex<Vec<CommandBatcher>>,
+    leader: AtomicUsize,
+    orders: Mutex<HashMap<Key, MatchCommand>>,
+    replies: Mutex<Vec<(Key, MatchCommand, RaftResponse)>>,
+    done: AtomicBool,
+}
+
+fn owner(id: u64) -> u64 {
+    id % 6 + 1
+}
+
+impl Load {
+    async fn run(self: Arc<Self>, client: u64, mut rng: StdRng) {
+        let mut own: Vec<Key> = vec![];
+        for n in 1.. {
+            if self.done.load(SeqCst) {
+                return;
+            }
+            let recent = own[own.len().saturating_sub(40)..].choose(&mut rng);
+            let (key, cmd) = match (rng.gen_range(0..100), recent) {
+                (0..25, Some(&key)) => {
+                    let stranger = u64::from(rng.gen_ratio(1, 10));
+                    (key, cancel(key.1, owner(key.1) + stranger))
+                }
+                (25..30, Some(&key)) => (key, self.orders.lock()[&key]),
+                (dice, _) => {
+                    let id = (client << 32) | n;
+                    let side = if rng.r#gen() { Bid } else { Ask };
+                    let (price, qty) = (rng.gen_range(994..=1006), rng.gen_range(1..=20));
+                    let tif = *[Gtc, Gtc, Gtc, Ioc, Fok, PostOnly]
+                        .choose(&mut rng)
+                        .unwrap();
+                    let cmd = match dice {
+                        ..40 => market(id, side, qty, 500, None),
+                        _ => place(id, side, price, qty, tif),
+                    };
+                    let cmd = at(unix_ns(), by_user(owner(id), cmd));
+                    let key = (rng.gen_range(1..=2), id);
+                    self.orders.lock().insert(key, cmd);
+                    own.push(key);
+                    (key, cmd)
+                }
+            };
+            let leader = self.leader.load(SeqCst);
+            let batcher = self.batchers.lock()[leader].clone();
+            let reply = timeout(Duration::from_millis(1500), batcher.submit(key.0, cmd)).await;
+            if let Ok(Ok(reply)) = reply {
+                self.replies.lock().push((key, cmd, reply));
+            } else {
+                let next = (leader + 1) % 3;
+                let _ = (self.leader).compare_exchange(leader, next, SeqCst, SeqCst);
+                sleep(Duration::from_millis(20)).await;
+            }
+            sleep(Duration::from_micros(rng.gen_range(100..2000))).await;
+        }
+    }
+
+    fn command(&self, contract: u32, events: &[MatchEvent]) -> MatchCommand {
+        let found = events.iter().find_map(|event| match *event {
+            MatchEvent::OrderRejected {
+                order_id,
+                user_id,
+                reason: OrderNotFound | UnauthorizedCancel,
+                ..
+            }
+            | MatchEvent::OrderCanceled {
+                order_id,
+                user_id,
+                reason: CancelReason::UserRequest,
+                ..
+            } => Some(cancel(order_id, user_id)),
+            MatchEvent::BookLevelDelta { .. }
+            | MatchEvent::OrderCanceled {
+                reason: CancelReason::SelfTradePrevention,
+                ..
+            } => None,
+            MatchEvent::OrderAccepted { order_id, .. }
+            | MatchEvent::OrderRejected { order_id, .. }
+            | MatchEvent::OrderCanceled { order_id, .. }
+            | MatchEvent::TradeExecuted {
+                taker_order_id: order_id,
+                ..
+            } => Some(self.orders.lock()[&(contract, order_id)]),
+        });
+        found.expect("events without a command")
+    }
+}
+
+fn leader(nodes: &[MultiRaftNode]) -> Option<usize> {
+    let term = |n| {
+        let metrics = group(n).raft.metrics();
+        let m = metrics.borrow_watched();
+        m.state.is_leader().then_some(m.current_term)
+    };
+    let terms = nodes.iter().map(term).enumerate();
+    let leaders = terms.filter_map(|(i, term)| Some((term?, i)));
+    leaders.max().map(|(_, i)| i)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    Outage,
+    Partition,
+    Restart,
+    LeadAfterRestart,
+    LeadAfterInstall,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn random_faults_never_change_what_was_matched() {
+    use Fault::*;
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.parse().unwrap());
+    let seed = env("MATCH_E2E_CHAOS_SEED").unwrap_or_else(rand::random);
+    let rounds = env("MATCH_E2E_CHAOS_ROUNDS").unwrap_or(1);
+    println!("seed {seed}");
+    let mut rng = StdRng::seed_from_u64(seed);
+    let net = Net::with(&s3::mock().await.0);
+    let mq = MemoryDownstream::new();
+    let sink = Arc::new(Flaky {
+        mq: mq.clone(),
+        down: AtomicBool::new(false),
+    });
+    let rules = ContractRules {
+        max_fok_makers: 4,
+        max_open_orders_per_user: 25,
+        ..Default::default()
+    };
+    let configure = |opts: &mut GroupOptions| {
+        opts.contracts = [(1, rules), (2, rules)].into();
+        opts.snapshot_schedule = None;
+        opts.relay_config.max_record_bytes = 1500;
+    };
+    let mut nodes = Vec::from(net.start(CLUSTER, configure, |_| sink.clone()).await);
+    let batchers = nodes[..3].iter().map(|n| group(n).batcher.clone());
+    let load = Arc::new(Load {
+        batchers: Mutex::new(batchers.collect()),
+        leader: AtomicUsize::new(0),
+        orders: Default::default(),
+        replies: Default::default(),
+        done: AtomicBool::new(false),
+    });
+    let mut clients = JoinSet::new();
+    for client in 1..=12 {
+        let rng = StdRng::seed_from_u64(seed ^ client);
+        clients.spawn(load.clone().run(client, rng));
+    }
+    let restart = async |nodes: &mut Vec<MultiRaftNode>, i: usize| {
+        nodes.remove(i).shutdown().await;
+        let mut opts = net.opts(CLUSTER[i]);
+        configure(&mut opts);
+        let n = net.join(i as u64 + 1, opts, sink.clone()).await;
+        if i < 3 {
+            load.batchers.lock()[i] = group(&n).batcher.clone();
+        }
+        nodes.insert(i, n);
+    };
+
+    for _ in 0..rounds {
+        let mut faults = [
+            Outage,
+            Partition,
+            Restart,
+            LeadAfterRestart,
+            LeadAfterInstall,
+        ];
+        faults.shuffle(&mut rng);
+        for fault in faults {
+            sleep(Duration::from_millis(rng.gen_range(50..200))).await;
+            wait_until!(leader(&nodes).is_some());
+            let first = leader(&nodes).unwrap();
+            let other = (first + rng.gen_range(1..=2)) % 3;
+            let any = if rng.gen_bool(0.6) { first } else { other };
+            let pause = Duration::from_millis(rng.gen_range(200..900));
+            println!("{fault:?}, leader {first}, nodes {any} or {other}, {pause:?}");
+            match fault {
+                Outage => {
+                    sink.down.store(true, SeqCst);
+                    sleep(pause / 2).await;
+                    group(&nodes[3]).trigger_snapshot().await;
+                    if rng.r#gen() {
+                        net.isolate(first as u64 + 1);
+                        sleep(pause).await;
+                        net.heal(first as u64 + 1);
+                    }
+                }
+                Partition => {
+                    net.isolate(any as u64 + 1);
+                    sleep(pause).await;
+                    group(&nodes[3]).trigger_snapshot().await;
+                    sleep(pause / 2).await;
+                    net.heal(any as u64 + 1);
+                }
+                Restart => {
+                    sink.down.store(rng.r#gen(), SeqCst);
+                    let i = if rng.gen_ratio(1, 5) { 3 } else { any };
+                    restart(&mut nodes, i).await;
+                }
+                LeadAfterRestart | LeadAfterInstall => {
+                    let id = other as u64 + 1;
+                    let install = matches!(fault, LeadAfterInstall);
+                    if install {
+                        net.isolate(id);
+                    }
+                    sink.down.store(true, SeqCst);
+                    sleep(Duration::from_millis(150)).await;
+                    let last = group(&nodes[other]).raft.metrics();
+                    let last = last.borrow_watched().last_log_index;
+                    let learner = group(&nodes[3]);
+                    let held = learner.pending();
+                    wait_until!(learner.pending() > held + 1);
+                    wait_until!(Some(learner.applied()) > last.map(|last| last + 1));
+                    let tip = learner.applied();
+                    learner.trigger_snapshot().await;
+                    if install {
+                        wait_until!(group(&nodes[first]).purged() > last);
+                        net.heal(id);
+                        group(&nodes[first]).reconnect(id).await;
+                    } else {
+                        wait_until!(group(&nodes[other]).snapshot_index() >= Some(tip));
+                        restart(&mut nodes, other).await;
+                    }
+                    let target = group(&nodes[other]);
+                    wait_until!(target.applied() >= tip);
+                    wait_until!({
+                        if let Some(old) = leader(&nodes).filter(|&old| old != other) {
+                            let _ = group(&nodes[old]).raft.trigger().transfer_leader(id).await;
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                        leader(&nodes) == Some(other)
+                    });
+                    assert!(target.watermark() < tip && target.pending() > 0);
+                }
+            }
+            sink.down.store(false, SeqCst);
+        }
+    }
+    load.done.store(true, SeqCst);
+    clients.join_all().await;
+    sleep(Duration::from_millis(300)).await;
+    wait_until!(leader(&nodes).is_some());
+    let last = group(&nodes[leader(&nodes).unwrap()]);
+    last.settle(&nodes).await;
+
+    mq.assert_contiguous_no_gaps().unwrap();
+    let events = mq.snapshot_events();
+    let second = events.iter().rposition(|e| e.seq() == 1).unwrap();
+    let info = nodes[0]
+        .router
+        .call(2, Lane::Replication, 1, Rpc::PeerInfo, WAIT);
+    let (_, _, config_id): PeerInfo = info.await.unwrap();
+    let mut digest = Sha256::new_with_prefix(config_id);
+    let mut executed = HashMap::new();
+    for (contract, mut stream) in [(1, &events[..second]), (2, &events[second..])] {
+        let mut book = OrderBook::with_rules(contract, 64, rules);
+        while !stream.is_empty() {
+            let cmd = load.command(contract, stream);
+            let mut model = vec![];
+            let trades = book.execute(cmd, &mut model);
+            let (actual, rest) = stream.split_at(model.len().min(stream.len()));
+            assert_eq!(actual, model, "contract {contract}, {cmd:?}");
+            executed.insert((contract, book.next_seq - 1), (cmd, trades));
+            stream = rest;
+        }
+        digest.update(book.state_hash());
+    }
+    assert_eq!(last.hash()[..], digest.finalize()[..]);
+    let replies = std::mem::take(&mut *load.replies.lock());
+    for (key, cmd, reply) in &replies {
+        let done = executed.get(&(key.0, reply.last_seq));
+        assert_eq!(done, Some(&(*cmd, reply.trades_executed)), "{reply:?}");
+    }
+    let (commands, trades) = (executed.len(), only("trade", &mq).len());
+    println!(
+        "{commands} commands, {trades} trades, {} replies",
+        replies.len()
+    );
+    assert!(trades > 0 && replies.len() > commands / 2);
+    stop(nodes).await;
+}

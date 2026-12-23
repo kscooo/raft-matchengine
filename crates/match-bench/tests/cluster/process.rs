@@ -12,15 +12,10 @@ fn number(key: &str) -> u64 {
 }
 
 fn options(root: &Path, role: NodeRole, endpoint: &s3::Endpoint) -> GroupOptions {
-    let mut opts = GroupOptions {
-        storage: StorageMode::Wal {
-            root_dir: root.into(),
-            flush_batch_wait: Duration::ZERO,
-        },
-        s3_snapshots: Some(endpoint.client()),
-        max_in_snapshot_log_to_keep: 1,
-        ..memory(role)
-    };
+    let contracts = [(1, ContractRules::default())].into();
+    let mut opts = GroupOptions::new(1, contracts, role, root);
+    opts.s3_snapshots = Some(endpoint.client());
+    opts.max_in_snapshot_log_to_keep = 1;
     opts.relay_config.watermark_batch_interval = 1;
     opts
 }
@@ -30,15 +25,14 @@ async fn serve_learner(root: &Path) {
         port: number("MATCH_E2E_PORT") as u16,
         prefix: var("MATCH_E2E_PREFIX").unwrap(),
     };
-    let mut learner = node(2, &GrpcRouter::default());
+    let mut learner = node(2);
     let opts = options(root, SnapshotLearner, &endpoint);
     learner.add_contract_group(opts, None, None).await.unwrap();
     let g = group(&learner);
-    assert_eq!(g.watermark().await, number("MATCH_E2E_PREVIOUS"));
-    let any = "127.0.0.1:0".parse().unwrap();
-    let served = spawn_grpc_server(any, learner.dispatch_table.clone()).await;
+    assert_eq!(g.watermark(), number("MATCH_E2E_PREVIOUS"));
+    let served = learner.serve("127.0.0.1:0".parse().unwrap()).await;
     println!("learner={}", served.unwrap().0);
-    wait_until!(g.watermark().await >= number("MATCH_E2E_TARGET"));
+    wait_until!(g.watermark() >= number("MATCH_E2E_TARGET"));
     g.trigger_snapshot().await;
     sleep(Duration::from_secs(60)).await;
 }
@@ -83,14 +77,16 @@ async fn learner_crash_over_grpc() {
     let root = dir.path();
     let endpoint = s3::Endpoint::compatible().await;
     let mq = MemoryDownstream::new();
-    let router = GrpcRouter::default();
-    let mut voter = node(1, &router);
+    let mut voter = node(1);
+    let router = voter.router.clone();
+    let served = voter.serve("127.0.0.1:0".parse().unwrap()).await;
+    router.add_peer(1, served.unwrap().0);
     let opts = options(root, Voter, &endpoint);
     let added = voter.add_contract_group(opts, Some(mq.clone()), None);
     added.await.unwrap();
     let mut child = launch(root, &router, &endpoint, 0, 1).await;
-    let peer = |id| BTreeMap::from([(id, BasicNode::new("peer"))]);
-    voter.bootstrap_group(1, peer(1), peer(2)).await.unwrap();
+    let started = voter.bootstrap_group(1, [1].into(), [2].into());
+    started.await.unwrap();
     let g = group(&voter);
     let cmds = [order(1, Ask), order(2, Bid), order(3, Bid)];
     let first = g.send(cmds[0]).await;

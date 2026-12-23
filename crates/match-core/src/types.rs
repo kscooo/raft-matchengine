@@ -14,15 +14,6 @@ pub enum StpMode {
     CancelMaker = 0,
 }
 
-impl StpMode {
-    #[inline]
-    pub(crate) fn cancels_maker(self, maker: UserId, taker: UserId) -> bool {
-        match self {
-            Self::CancelMaker => maker == taker,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractRules {
     pub tick_size: Price,
@@ -172,7 +163,6 @@ pub enum MatchCommand {
         side: Side,
         qty: Qty,
         slippage_bps: u32,
-        #[serde(alias = "max_price_limit")]
         price_limit: Option<Price>,
         timestamp_ns: u64,
     },
@@ -187,7 +177,7 @@ pub enum RaftPayload {
     Batch {
         contract_id: ContractId,
         config_id: [u8; 32],
-        trace_batch_id: u64,
+        batch_id: u64,
         commands: Vec<MatchCommand>,
     },
     AdvanceWatermark {
@@ -200,15 +190,9 @@ impl std::fmt::Display for RaftPayload {
         match self {
             RaftPayload::Batch {
                 contract_id,
-                trace_batch_id,
                 commands,
                 ..
-            } => write!(
-                f,
-                "Batch(contract={contract_id}, trace={}, cmds={})",
-                trace_batch_id,
-                commands.len()
-            ),
+            } => write!(f, "Batch(contract={contract_id}, cmds={})", commands.len()),
             RaftPayload::AdvanceWatermark {
                 confirmed_log_index,
             } => write!(f, "AdvanceWatermark(idx={confirmed_log_index})"),
@@ -220,7 +204,6 @@ impl std::fmt::Display for RaftPayload {
 pub struct RaftResponse {
     pub applied_log_index: u64,
     pub last_seq: SeqId,
-    pub commands_processed: u32,
     pub trades_executed: u32,
     pub rejection: Option<RejectReason>,
 }
@@ -229,7 +212,6 @@ pub struct RaftResponse {
 pub enum MatchEvent {
     OrderAccepted {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         order_id: OrderId,
         user_id: UserId,
@@ -239,7 +221,6 @@ pub enum MatchEvent {
     },
     OrderRejected {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         order_id: OrderId,
         user_id: UserId,
@@ -247,7 +228,6 @@ pub enum MatchEvent {
     },
     TradeExecuted {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         maker_order_id: OrderId,
         maker_user_id: UserId,
@@ -260,7 +240,6 @@ pub enum MatchEvent {
     },
     OrderCanceled {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         order_id: OrderId,
         user_id: UserId,
@@ -269,7 +248,6 @@ pub enum MatchEvent {
     },
     BookLevelDelta {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         side: Side,
         price: Price,
@@ -331,7 +309,6 @@ impl MatchEvent {
 pub enum PublicMarketEvent {
     Trade {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         taker_side: Side,
         price: Price,
@@ -339,7 +316,6 @@ pub enum PublicMarketEvent {
     },
     BookLevelDelta {
         seq: SeqId,
-        #[serde(alias = "market_id")]
         contract_id: ContractId,
         side: Side,
         price: Price,

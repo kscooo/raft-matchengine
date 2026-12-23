@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,13 +9,12 @@ use match_core::Side::{self, *};
 use match_core::TimeInForce::{self, *};
 use match_core::{ContractId, ContractRules, MatchEvent, OrderBook, RaftResponse};
 use match_kafka::KafkaDownstream;
+use match_raft::metrics::GroupSnapshot;
 use match_raft::{
-    BatcherError, ContractGroupHandle, GroupOptions, InMemoryRouter, MultiRaftNode, NodeRole,
-    StorageMode, wait_for_leader,
+    BatcherError, ContractGroupHandle, GroupOptions, GrpcRouter, MultiRaftNode, NodeRole,
+    wait_for_leader,
 };
-use match_telemetry::{Telemetry, WriteTrace};
 use match_wire::EventBatch;
-use openraft::BasicNode;
 use rdkafka::admin::TopicReplication::Fixed;
 use rdkafka::admin::{AdminClient, AdminOptions, AlterConfig, NewTopic, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -23,6 +23,7 @@ use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr::*};
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
+use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -30,7 +31,6 @@ const TOPIC: &str = "events";
 const MARKETS: [(ContractId, i32); 2] = [(1, 0), (2, 1)];
 
 type Broker = MockCluster<'static, DefaultProducerContext>;
-type Node = MultiRaftNode<InMemoryRouter>;
 
 macro_rules! wait_until {
     ($condition:expr) => {
@@ -71,36 +71,64 @@ impl From<&Broker> for Topic {
     }
 }
 
-fn node(id: u64, router: &InMemoryRouter) -> Node {
-    MultiRaftNode::new(id, router.clone(), Telemetry::new(), WriteTrace::disabled())
+struct Cluster {
+    nodes: Vec<MultiRaftNode>,
+    addrs: Vec<SocketAddr>,
+    dir: TempDir,
 }
 
-async fn start(
-    voters: u64,
-    kafka: &Arc<KafkaDownstream>,
-    configure: impl Fn(&mut GroupOptions),
-) -> (InMemoryRouter, Vec<Node>) {
-    let router = InMemoryRouter::default();
-    let mut nodes = vec![];
-    for id in 1..=voters {
-        let mut n = node(id, &router);
-        let contracts = MARKETS.map(|(id, _)| (id, ContractRules::default())).into();
-        let storage = StorageMode::Memory;
-        let mut opts = GroupOptions::for_contracts(1, NodeRole::Voter, storage, contracts);
-        configure(&mut opts);
-        let g = n.add_contract_group(opts, Some(kafka.clone()), None).await;
-        router.register(id, 1, g.unwrap().raft.clone());
-        nodes.push(n);
+fn options(group_id: u32, contracts: &[ContractId], dir: &TempDir) -> GroupOptions {
+    let contracts = contracts.iter().map(|&id| (id, ContractRules::default()));
+    GroupOptions::new(group_id, contracts.collect(), NodeRole::Voter, dir.path())
+}
+
+impl Cluster {
+    async fn start(
+        voters: u64,
+        kafka: &Arc<KafkaDownstream>,
+        configure: impl Fn(&mut GroupOptions),
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut nodes, mut addrs) = (vec![], vec![]);
+        for id in 1..=voters {
+            let mut n = MultiRaftNode::new(id, GrpcRouter::default());
+            let mut opts = options(1, &[1, 2], &dir);
+            configure(&mut opts);
+            let added = n.add_contract_group(opts, Some(kafka.clone()), None);
+            added.await.unwrap();
+            let served = n.serve("127.0.0.1:0".parse().unwrap()).await;
+            addrs.push(served.unwrap().0);
+            nodes.push(n);
+        }
+        let cluster = Self { nodes, addrs, dir };
+        cluster.route(None);
+        let started = cluster.nodes[0].bootstrap_group(1, (1..=voters).collect(), [].into());
+        started.await.unwrap();
+        cluster
     }
-    let members = (1..=voters).map(|id| (id, BasicNode::new("n"))).collect();
-    let started = nodes[0].bootstrap_group(1, members, BTreeMap::new());
-    started.await.unwrap();
-    (router, nodes)
-}
 
-async fn stop(nodes: Vec<Node>) {
-    for n in nodes {
-        n.shutdown().await;
+    fn route(&self, isolated: Option<u64>) {
+        for n in &self.nodes {
+            for (id, &addr) in (1..).zip(&self.addrs) {
+                let cut = isolated.is_some_and(|cut| cut == id || cut == n.node_id);
+                let dead = "127.0.0.1:1".parse().unwrap();
+                n.router.add_peer(id, if cut { dead } else { addr });
+            }
+        }
+    }
+
+    fn group(&self) -> &ContractGroupHandle {
+        self.nodes[0].group(1).unwrap()
+    }
+
+    fn stats(&self) -> GroupSnapshot {
+        self.nodes[0].telemetry.snapshot().remove(&1).unwrap()
+    }
+
+    async fn stop(self) {
+        for n in self.nodes {
+            n.shutdown().await;
+        }
     }
 }
 
@@ -132,7 +160,7 @@ fn cancel(order_id: u64, user_id: u64) -> MatchCommand {
 }
 
 async fn confirm(g: &ContractGroupHandle, index: u64) {
-    wait_until!(g.state_machine.confirmed_watermark().await >= index);
+    wait_until!(g.state_machine.confirmed_watermark() >= index);
 }
 
 #[derive(Default)]
@@ -149,7 +177,7 @@ impl History {
         contract: ContractId,
         cmds: impl IntoIterator<Item = MatchCommand>,
     ) -> u64 {
-        let send = async |cmd| (timeout(WAIT, g.submit_for(contract, cmd)).await, cmd);
+        let send = async |cmd| (timeout(WAIT, g.batcher.submit(contract, cmd)).await, cmd);
         let mut last = 0;
         for (reply, cmd) in join_all(cmds.into_iter().map(send)).await {
             let reply = reply.unwrap().unwrap();
@@ -229,8 +257,8 @@ async fn consume(topic: Topic, contract: ContractId, count: usize) -> Consumed {
 async fn bursts_are_merged_split_by_size_and_decoded_without_loss() {
     let (broker, kafka) = broker(100);
     let small = |opts: &mut GroupOptions| opts.relay_config.max_record_bytes = 20_000;
-    let (router, nodes) = start(1, &kafka, small).await;
-    let g = nodes[0].group(1).unwrap();
+    let cluster = Cluster::start(1, &kafka, small).await;
+    let g = cluster.group();
     let mut history = History::default();
     let max = u64::MAX;
     let high = 1 << 40;
@@ -266,30 +294,30 @@ async fn bursts_are_merged_split_by_size_and_decoded_without_loss() {
         last = history.submit(g, 1, (start..start + 2_000).map(ask)).await;
     }
     confirm(g, last).await;
-    assert_eq!(g.state_machine.pending_len().await, 0);
+    assert_eq!(g.state_machine.pending_len(), 0);
     let burst = history.check(&broker, 1).await;
     let script = history.check(&broker, 2).await;
     assert_eq!((burst.duplicates, script.duplicates), (0, 0));
     assert!((19_001..=20_000).contains(&burst.largest) && script.largest <= 20_000);
     assert!(burst.messages < 40, "{} messages", burst.messages);
 
-    let mut stray = node(9, &router);
-    let opts = GroupOptions::default_for(3, NodeRole::Voter, StorageMode::Memory);
+    let mut stray = MultiRaftNode::new(9, GrpcRouter::default());
+    let opts = options(3, &[3], &cluster.dir);
     let refused = stray.add_contract_group(opts, Some(kafka), None).await;
     let error = refused.err().unwrap().to_string();
     assert!(error.contains("no destination for contract 3"), "{error}");
     let mut unsupported = ClientConfig::new();
     unsupported.set("compression.type", "unknown");
     assert!(KafkaDownstream::new(unsupported, TOPIC, MARKETS.into()).is_err());
-    stop(nodes).await;
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_outage_pauses_new_orders_and_resumes_without_a_gap() {
     let (broker, kafka) = broker(5);
     let tight = |opts: &mut GroupOptions| opts.relay_config.order_reject_bytes = 100_000;
-    let (_, nodes) = start(1, &kafka, tight).await;
-    let g = nodes[0].group(1).unwrap();
+    let cluster = Cluster::start(1, &kafka, tight).await;
+    let g = cluster.group();
     let mut history = History::default();
     let ready = history.submit(g, 1, (1..=100).map(ask)).await;
     confirm(g, ready).await;
@@ -298,7 +326,7 @@ async fn broker_outage_pauses_new_orders_and_resumes_without_a_gap() {
     let mut id = 101;
     let lagging = async {
         loop {
-            match g.submit_for(1, ask(id)).await {
+            match g.batcher.submit(1, ask(id)).await {
                 Ok(r) => history.add(1, r, ask(id)),
                 Err(BatcherError::DownstreamLagging) => break,
                 Err(e) => panic!("{e}"),
@@ -310,34 +338,34 @@ async fn broker_outage_pauses_new_orders_and_resumes_without_a_gap() {
     let down = Instant::now();
     let cancels = |ids: std::ops::RangeInclusive<u64>| ids.map(|id| cancel(id, id));
     history.submit(g, 1, cancels(1..=100)).await;
-    assert_eq!(g.state_machine.active_orders().await, id as usize - 101);
+    assert_eq!(g.state_machine.active_orders(), id as usize - 101);
     sleep(Duration::from_secs(3)).await;
     history.submit(g, 1, cancels(101..=200)).await;
-    let refused = g.submit_for(2, ask(1)).await;
+    let refused = g.batcher.submit(2, ask(1)).await;
     assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
     assert!(down.elapsed() < Duration::from_secs(5));
 
     broker.broker_up(1).unwrap();
-    wait_until!(g.submit_for(1, ask(id)).await.is_ok_and(|r| {
+    wait_until!(g.batcher.submit(1, ask(id)).await.is_ok_and(|r| {
         history.add(1, r, ask(id));
         true
     }));
     let last = history.submit(g, 1, (id + 1..id + 100).map(ask)).await;
     confirm(g, last).await;
     history.check(&broker, 1).await;
-    let stats = &nodes[0].telemetry.snapshot().groups[&1];
+    let stats = cluster.stats();
     assert_eq!(stats.downstream_session_failures, 0);
     assert!(stats.downstream_lagging_rejected >= 2);
-    stop(nodes).await;
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permanently_rejected_message_is_resent_before_any_later_event() {
     let (broker, kafka) = broker(100);
     let small = |opts: &mut GroupOptions| opts.relay_config.max_record_bytes = 300;
-    let (_, nodes) = start(1, &kafka, small).await;
-    let g = nodes[0].group(1).unwrap();
-    let failures = || nodes[0].telemetry.snapshot().groups[&1].downstream_session_failures;
+    let cluster = Cluster::start(1, &kafka, small).await;
+    let g = cluster.group();
+    let failures = || cluster.stats().downstream_session_failures;
     let mut history = History::default();
     let reject = |error| broker.request_errors(RDKafkaApiKey::Produce, &[error]);
 
@@ -353,7 +381,7 @@ async fn permanently_rejected_message_is_resent_before_any_later_event() {
     confirm(g, last).await;
     assert_eq!(failures(), 2);
     history.check(&broker, 1).await;
-    stop(nodes).await;
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -364,8 +392,8 @@ async fn frozen_broker_is_abandoned_once_another_broker_leads_the_partition() {
     let mut client = ClientConfig::new();
     client.set("bootstrap.servers", broker.bootstrap_servers());
     let kafka = KafkaDownstream::new(client, TOPIC, MARKETS.into()).unwrap();
-    let (_, nodes) = start(1, &kafka, |_| {}).await;
-    let g = nodes[0].group(1).unwrap();
+    let cluster = Cluster::start(1, &kafka, |_| {}).await;
+    let g = cluster.group();
     let mut history = History::default();
     let ready = history.submit(g, 1, [ask(1)]).await;
     confirm(g, ready).await;
@@ -376,17 +404,18 @@ async fn frozen_broker_is_abandoned_once_another_broker_leads_the_partition() {
     broker.partition_leader(TOPIC, 0, Some(2)).unwrap();
     confirm(g, last).await;
     history.check(&broker, 1).await;
-    let stats = &nodes[0].telemetry.snapshot().groups[&1];
+    let stats = cluster.stats();
     assert_eq!(stats.downstream_session_failures, 0);
-    stop(nodes).await;
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_leader_resends_in_flight_events_while_the_old_leader_is_isolated() {
     let (broker, kafka) = broker(200);
     let small = |opts: &mut GroupOptions| opts.relay_config.max_record_bytes = 5_000;
-    let (router, nodes) = start(3, &kafka, small).await;
-    let all: Vec<_> = nodes.iter().map(|n| n.group(1).unwrap()).collect();
+    let cluster = Cluster::start(3, &kafka, small).await;
+    let nodes = cluster.nodes.iter();
+    let all: Vec<_> = nodes.map(|n| n.group(1).unwrap()).collect();
     let mut history = History::default();
     let (mut id, mut last, mut alive) = (1, 0, 0);
     for _ in 0..3 {
@@ -401,23 +430,23 @@ async fn new_leader_resends_in_flight_events_while_the_old_leader_is_isolated() 
             last = history.submit(g, contract, burst).await;
         }
         id += 1_001;
-        assert!(g.state_machine.confirmed_watermark().await < last);
-        router.isolate_node(leader);
+        assert!(g.state_machine.confirmed_watermark() < last);
+        cluster.route(Some(leader));
         sleep(Duration::from_millis(300)).await;
         alive = leader as usize % 3;
         let raft = &all[alive].raft;
         wait_until!(raft.current_leader().await.is_some_and(|l| l != leader));
-        router.heal_node(leader);
+        cluster.route(None);
     }
     for g in all {
         confirm(g, last).await;
-        wait_until!(g.state_machine.pending_len().await == 0);
+        wait_until!(g.state_machine.pending_len() == 0);
     }
     for contract in [1, 2] {
         let seen = history.check(&broker, contract).await;
         assert!(seen.duplicates > 0 && seen.terms.len() >= 3);
     }
-    stop(nodes).await;
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -458,15 +487,15 @@ async fn real_cluster_refuses_unsafe_topics_and_delivers_without_a_gap() {
     }
 
     let oversized = |opts: &mut GroupOptions| opts.relay_config.max_record_bytes = 2_500;
-    let (_, nodes) = start(1, &kafka, oversized).await;
-    let g = nodes[0].group(1).unwrap();
-    let failures = || nodes[0].telemetry.snapshot().groups[&1].downstream_session_failures;
+    let cluster = Cluster::start(1, &kafka, oversized).await;
+    let g = cluster.group();
+    let failures = || cluster.stats().downstream_session_failures;
     let mut history = History::default();
     let ready = history.submit(g, 1, [ask(1)]).await;
     confirm(g, ready).await;
     let last = history.submit(g, 1, (2..=300).map(ask)).await;
     wait_until!(failures() >= 3);
-    assert!(g.state_machine.confirmed_watermark().await < last);
+    assert!(g.state_machine.confirmed_watermark() < last);
     let safe = AlterConfig::new(ResourceSpecifier::Topic(&name))
         .set("max.message.bytes", "1048576")
         .set("min.insync.replicas", "2");
@@ -479,7 +508,7 @@ async fn real_cluster_refuses_unsafe_topics_and_delivers_without_a_gap() {
         name: name.clone(),
     };
     history.check(topic, 1).await;
-    stop(nodes).await;
+    cluster.stop().await;
     admin
         .delete_topics(&[&name, &fragile_name], &options)
         .await

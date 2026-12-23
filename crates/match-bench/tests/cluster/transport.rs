@@ -1,30 +1,24 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
-use match_core::{MatchCommand, RaftPayload};
-use match_raft::config::{Entry, LogId, Snapshot, SnapshotMeta, Vote};
-use match_raft::network::grpc::proto::raft_transport_client::RaftTransportClient;
-use match_raft::network::grpc::proto::{SnapshotHeader, SnapshotPart, snapshot_part::Part};
-use match_raft::network::{GroupRouter, Lane, Rpc, RpcReply};
-use match_raft::{
-    GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, NodeRole, StorageMode,
-    spawn_grpc_server,
-};
-use match_telemetry::{Telemetry, WriteTrace};
+use match_raft::config::{Entry, LogId, TypeConfig, Vote};
+use match_raft::network::proto::RaftRequest;
+use match_raft::network::proto::raft_transport_client::RaftTransportClient;
+use match_raft::network::{AppendReply, Lane, PeerInfo, Rpc};
 use openraft::EntryPayload;
 use openraft::entry::RaftEntry;
-use openraft::network::RPCOption;
-use openraft::raft::{AppendEntriesRequest, AppendResult, VoteRequest};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
-use tokio::time::{Duration, Instant, sleep, timeout};
 use tonic::Code::{self, DataLoss, InvalidArgument};
 
-const WAIT: Duration = Duration::from_secs(4);
+use super::*;
+
+const LIMIT: Duration = Duration::from_secs(4);
 const PAUSE: Duration = Duration::from_millis(150);
 const MIB: usize = 1 << 20;
 const FILL: u8 = 42;
@@ -90,68 +84,76 @@ impl Link {
     }
 }
 
-struct Peer {
-    node: MultiRaftNode<GrpcRouter>,
+fn sealed(len: usize) -> Vec<u8> {
+    let header = (7u32, [0u8; 32], 0u64, SnapshotMeta::default());
+    let mut data = b"MATCH-SNAPSHOT-4\n".to_vec();
+    bincode::serialize_into(&mut data, &header).unwrap();
+    data.resize(data.len() + len, FILL);
+    let checksum = Sha256::digest(&data);
+    data.extend(checksum);
+    data
+}
+
+struct Remote {
+    _dir: TempDir,
+    node: MultiRaftNode,
     addr: SocketAddr,
     link: Arc<Link>,
     router: GrpcRouter,
-    tasks: [JoinHandle<()>; 2],
 }
 
-impl Peer {
+impl Remote {
     async fn start(groups: &[u32]) -> Self {
-        let (telemetry, trace) = (Telemetry::new(), WriteTrace::disabled());
-        let mut node = MultiRaftNode::new(2, GrpcRouter::default(), telemetry, trace);
-        for &group in groups {
-            let opts = GroupOptions::default_for(group, NodeRole::Voter, StorageMode::Memory);
+        let dir = tempdir().unwrap();
+        let mut node = node(2);
+        for &id in groups {
+            let contracts = [(id, ContractRules::default())].into();
+            let opts = GroupOptions::new(id, contracts, Voter, dir.path());
             let added = node.add_contract_group(opts, Some(MemoryDownstream::new()), None);
             added.await.unwrap();
         }
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let served = spawn_grpc_server(any, node.dispatch_table.clone()).await;
-        let (addr, server) = served.unwrap();
+        let (addr, _) = node.serve(any).await.unwrap();
         let listener = TcpListener::bind(any).await.unwrap();
         let router = GrpcRouter::default();
         router.add_peer(2, listener.local_addr().unwrap());
         let link = Arc::new(Link::default());
-        let proxy = tokio::spawn(link.clone().serve(listener, addr));
+        tokio::spawn(link.clone().serve(listener, addr));
         Self {
+            _dir: dir,
             node,
             addr,
             link,
             router,
-            tasks: [server, proxy],
         }
     }
 
-    async fn call(&self, group: u32, rpc: Rpc, ttl: Duration) -> Result<RpcReply, String> {
-        let lane = match rpc {
-            Rpc::InstallSnapshot(..) => Lane::Snapshot,
-            _ => Lane::Replication,
-        };
-        let router = self.router.lane(lane);
-        let reply = router.call(1, 2, group, rpc, RPCOption::new(ttl)).await;
+    async fn call<T: DeserializeOwned>(
+        &self,
+        lane: Lane,
+        group: u32,
+        rpc: Rpc,
+        ttl: Duration,
+    ) -> Result<T, String> {
+        let reply = self.router.call(2, lane, group, rpc, ttl).await;
         reply.map_err(|e| e.to_string())
     }
 
     async fn vote(&self, group: u32, term: u64, ttl: Duration) -> Result<Vote, String> {
         let rpc = Rpc::Vote(VoteRequest::new(Vote::new(term, 1), None));
-        match self.call(group, rpc, ttl).await? {
-            RpcReply::Vote(reply) => Ok(reply.vote),
-            other => panic!("unexpected reply {other:?}"),
-        }
+        let reply = self.call(Lane::Replication, group, rpc, ttl).await;
+        reply.map(|r: VoteResponse<TypeConfig>| r.vote)
+    }
+
+    async fn info(&self, group: u32) -> PeerInfo {
+        let reply = self.call(Lane::Snapshot, group, Rpc::PeerInfo, LIMIT);
+        reply.await.unwrap()
     }
 
     async fn stale_snapshot(&self, group: u32, len: usize) -> Result<Vote, String> {
-        let snapshot = Snapshot {
-            meta: SnapshotMeta::default(),
-            snapshot: std::io::Cursor::new(vec![FILL; len].into()),
-        };
-        let rpc = Rpc::InstallSnapshot(Vote::new_committed(1, 1), snapshot);
-        match self.call(group, rpc, WAIT).await? {
-            RpcReply::InstallSnapshot(reply) => Ok(reply.vote),
-            other => panic!("unexpected reply {other:?}"),
-        }
+        let (vote, data) = (Vote::new_committed(1, 1), sealed(len).into());
+        let sent = self.router.install_snapshot(2, group, vote, data, LIMIT);
+        Ok(sent.await.map_err(|e| e.to_string())?.vote)
     }
 
     async fn promise(&self, vote: Vote) {
@@ -164,7 +166,7 @@ impl Peer {
             sleep(PAUSE).await;
             self.link.cut.send_replace(1);
         };
-        let (reply, ()) = tokio::join!(timeout(WAIT / 2, call), cut);
+        let (reply, ()) = tokio::join!(timeout(LIMIT / 2, call), cut);
         let reply = reply.expect("the call outlived its connection");
         assert!(reply.is_err());
     }
@@ -172,34 +174,29 @@ impl Peer {
     fn connections(&self) -> usize {
         self.link.accepted.load(SeqCst)
     }
-
-    async fn stop(self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
-        self.node.shutdown().await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_replies_never_answer_a_newer_call() {
     for second in [7, 8] {
-        let peer = Peer::start(&[7, 8]).await;
-        assert_eq!(peer.vote(7, 10, WAIT).await.unwrap(), Vote::new(10, 1));
+        let peer = Remote::start(&[7, 8]).await;
+        assert_eq!(peer.vote(7, 10, LIMIT).await.unwrap(), Vote::new(10, 1));
         peer.link.hold_replies.send_replace(1);
         assert!(peer.vote(7, 11, PAUSE).await.is_err());
         let release = async {
             sleep(PAUSE).await;
             peer.link.hold_replies.send_replace(0);
         };
-        let (reply, ()) = tokio::join!(peer.vote(second, 12, WAIT), release);
+        let (reply, ()) = tokio::join!(peer.vote(second, 12, LIMIT), release);
         assert_eq!(reply.unwrap(), Vote::new(12, 1));
         assert_eq!(peer.connections(), 1);
-        peer.stop().await;
+        peer.node.shutdown().await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
-    let peer = Peer::start(&[7, 8]).await;
+    let peer = Remote::start(&[7, 8]).await;
     let vote = Vote::new(10, 1);
     peer.promise(vote).await;
     let (entered, ready) = oneshot::channel();
@@ -212,14 +209,12 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
         })
     });
     blocked.await.unwrap();
-    timeout(WAIT, ready).await.unwrap().unwrap();
+    timeout(LIMIT, ready).await.unwrap().unwrap();
 
-    let snapshots = peer.router.lane(Lane::Snapshot);
-    let pending = snapshots.peer_info(1, 2, 7);
-    tokio::pin!(pending);
+    let mut pending = Box::pin(peer.info(7));
     tokio::select! {
         r = &mut pending => panic!("unexpected early reply {r:?}"),
-        r = snapshots.peer_info(1, 2, 8) => assert_eq!(r.unwrap().0, 2),
+        r = peer.info(8) => assert_eq!(r.0, 2),
     }
     let before = peer.link.uploaded.load(SeqCst);
     let error = peer.stale_snapshot(9, 64 * MIB).await.unwrap_err();
@@ -228,14 +223,15 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
     assert!(sent < 48 * MIB, "sent {sent} bytes to a missing group");
     assert_eq!(peer.stale_snapshot(7, MIB + 13).await.unwrap(), vote);
     release.send(()).unwrap();
-    assert_eq!(pending.await.unwrap().0, 2);
+    assert_eq!(pending.as_mut().await.0, 2);
+    drop(pending);
     assert_eq!(peer.connections(), 1);
-    peer.stop().await;
+    peer.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn damaged_snapshot_streams_are_rejected_until_an_intact_one_arrives() {
-    let peer = Peer::start(&[7]).await;
+    let peer = Remote::start(&[7]).await;
     let vote = Vote::new(10, 1);
     peer.promise(vote).await;
     peer.link.flip.store(true, SeqCst);
@@ -251,58 +247,39 @@ async fn damaged_snapshot_streams_are_rejected_until_an_intact_one_arrives() {
     assert_eq!(peer.stale_snapshot(7, MIB + 13).await.unwrap(), vote);
     assert_eq!(peer.connections(), 2);
 
-    let payload = rmp_serde::to_vec(&(vote, SnapshotMeta::default())).unwrap();
-    let header = |len| {
-        Part::Header(SnapshotHeader {
-            group_id: 7,
-            len,
-            payload: payload.clone().into(),
-        })
-    };
-    let chunk = |len| Part::Chunk(vec![FILL; len].into());
-    let sum = || Part::Sha256(vec![0; 32].into());
-    let cases: [(&str, Vec<Part>, Code); 8] = [
-        ("empty", vec![], InvalidArgument),
-        ("no header", vec![chunk(13), sum()], InvalidArgument),
-        ("zero size", vec![header(0), sum()], InvalidArgument),
-        (
-            "oversized",
-            vec![header((8 << 30) + 1), chunk(13)],
-            InvalidArgument,
-        ),
-        (
-            "short body",
-            vec![header(13), chunk(12), sum()],
-            InvalidArgument,
-        ),
-        (
-            "long body",
-            vec![header(13), chunk(14), sum()],
-            InvalidArgument,
-        ),
-        ("no digest", vec![header(13), chunk(13)], InvalidArgument),
-        ("wrong digest", vec![header(13), chunk(13), sum()], DataLoss),
+    let good = || rmp_serde::to_vec(&vote).unwrap();
+    let short = sealed(13).split_off(1);
+    let cut = sealed(13)[..60].to_vec();
+    let cases: [(&str, Vec<Vec<u8>>, Code); 5] = [
+        ("empty stream", vec![], InvalidArgument),
+        ("no vote", vec![sealed(13)], InvalidArgument),
+        ("no body", vec![good()], DataLoss),
+        ("missing first byte", vec![good(), short], DataLoss),
+        ("missing tail", vec![good(), cut], DataLoss),
     ];
     let url = format!("http://{}", peer.addr);
     let mut client = RaftTransportClient::connect(url).await.unwrap();
     for (case, parts, code) in cases {
-        let parts = parts.into_iter().map(|p| SnapshotPart { part: Some(p) });
+        let parts = parts.into_iter().map(|part| RaftRequest {
+            group_id: 7,
+            payload: part.into(),
+        });
         let reply = client.install_snapshot(futures::stream::iter(parts)).await;
         assert_eq!(reply.unwrap_err().code(), code, "{case}");
     }
-    assert_eq!(peer.vote(7, 11, WAIT).await.unwrap(), Vote::new(11, 1));
-    peer.stop().await;
+    assert_eq!(peer.vote(7, 11, LIMIT).await.unwrap(), Vote::new(11, 1));
+    peer.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_broken_connection_fails_pending_calls_and_the_next_call_reconnects() {
-    let peer = Peer::start(&[7]).await;
-    assert_eq!(peer.vote(7, 21, WAIT).await.unwrap(), Vote::new(21, 1));
+    let peer = Remote::start(&[7]).await;
+    assert_eq!(peer.vote(7, 21, LIMIT).await.unwrap(), Vote::new(21, 1));
     peer.link.hold_replies.send_replace(1);
-    peer.cut_during(peer.vote(7, 22, WAIT)).await;
+    peer.cut_during(peer.vote(7, 22, LIMIT)).await;
     let deadline = Instant::now() + Duration::from_secs(1);
     let vote = loop {
-        match peer.vote(7, 23, WAIT).await {
+        match peer.vote(7, 23, LIMIT).await {
             Ok(vote) => break vote,
             Err(e) => assert!(Instant::now() < deadline, "{e}"),
         }
@@ -310,38 +287,34 @@ async fn a_broken_connection_fails_pending_calls_and_the_next_call_reconnects() 
     };
     assert_eq!(vote, Vote::new(23, 1));
     assert_eq!(peer.connections(), 2);
-    peer.stop().await;
+    peer.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_connection_is_replaced_without_waiting_for_tcp() {
-    let peer = Peer::start(&[7]).await;
-    assert_eq!(peer.vote(7, 31, WAIT).await.unwrap(), Vote::new(31, 1));
+    let peer = Remote::start(&[7]).await;
+    assert_eq!(peer.vote(7, 31, LIMIT).await.unwrap(), Vote::new(31, 1));
     peer.link.hold_uploads.send_replace(1);
     peer.link.hold_replies.send_replace(1);
     let started = Instant::now();
     let mut term = 32;
     while peer.vote(7, term, PAUSE).await.is_err() {
-        assert!(started.elapsed() < 2 * WAIT, "still on the silent link");
+        assert!(started.elapsed() < 2 * LIMIT, "still on the silent link");
         term += 1;
     }
     assert_eq!(peer.connections(), 2);
-    peer.stop().await;
+    peer.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
-    let peer = Peer::start(&[7]).await;
+    let peer = Remote::start(&[7]).await;
     let vote = Vote::new_committed(5, 1);
-    let cancel = MatchCommand::CancelOrder {
-        order_id: u64::MAX,
-        user_id: u64::MAX,
-    };
     let batch = RaftPayload::Batch {
         contract_id: 7,
         config_id: [0; 32],
-        trace_batch_id: 1,
-        commands: vec![cancel; 1 << 19],
+        batch_id: 1,
+        commands: vec![cancel(u64::MAX, u64::MAX); 1 << 19],
     };
     let id = LogId::new(*vote.leader_id(), 0);
     let rpc = AppendEntriesRequest {
@@ -352,12 +325,9 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
     };
     let size = rmp_serde::to_vec(&rpc).unwrap().len();
     assert!(size > 8 * MIB, "only {size} bytes");
-    match peer.call(7, Rpc::AppendEntries(rpc), WAIT).await.unwrap() {
-        RpcReply::AppendEntries(reply) => {
-            assert_eq!(AppendResult::from(reply).unwrap(), Some(id));
-        }
-        other => panic!("unexpected reply {other:?}"),
-    }
+    let reply = peer.call(Lane::Replication, 7, Rpc::AppendEntries(rpc), LIMIT);
+    let reply: AppendReply = reply.await.unwrap();
+    assert_eq!(reply, Ok(Some(id)));
     assert_eq!(peer.connections(), 1);
-    peer.stop().await;
+    peer.node.shutdown().await;
 }

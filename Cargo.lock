@@ -1340,13 +1340,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "bytes",
+ "bincode",
  "cfg-if",
  "clap",
  "futures",
+ "libc",
  "match-core",
  "match-raft",
- "match-telemetry",
  "match-wire",
  "mimalloc",
  "object_store",
@@ -1354,6 +1354,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rmp-serde",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1362,6 +1363,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
@@ -1386,10 +1388,10 @@ dependencies = [
  "futures",
  "match-core",
  "match-raft",
- "match-telemetry",
  "match-wire",
  "openraft",
  "rdkafka",
+ "tempfile",
  "tokio",
 ]
 
@@ -1400,21 +1402,21 @@ dependencies = [
  "anyhow",
  "bincode",
  "bytes",
+ "crossbeam-utils",
  "futures",
+ "hdrhistogram",
  "match-core",
- "match-telemetry",
  "match-wire",
- "memmap2",
  "object_store",
  "openraft",
  "parking_lot",
  "prost",
  "protox",
  "raft-log",
+ "rand 0.8.8",
  "rmp-serde",
  "roaring",
  "serde",
- "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -1424,18 +1426,6 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "zstd",
-]
-
-[[package]]
-name = "match-telemetry"
-version = "0.1.0"
-dependencies = [
- "crossbeam-utils",
- "hdrhistogram",
- "libc",
- "parking_lot",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1480,15 +1470,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "miette"

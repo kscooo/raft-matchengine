@@ -2,6 +2,7 @@
 name = "match-bench"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
@@ -22,12 +23,14 @@ anyhow.workspace = true
 cfg-if.workspace = true
 clap.workspace = true
 futures.workspace = true
+libc.workspace = true
 match-core.workspace = true
 match-raft.workspace = true
-match-telemetry.workspace = true
 openraft.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -35,10 +38,10 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-bytes.workspace = true
+bincode.workspace = true
 match-wire.workspace = true
 object_store.workspace = true
 rmp-serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 tonic.workspace = true
+zstd.workspace = true

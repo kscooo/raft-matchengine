@@ -2,16 +2,10 @@ use super::*;
 use match_wire::EventBatch;
 use tokio::sync::oneshot;
 
-fn eager(role: NodeRole) -> GroupOptions {
-    let mut opts = memory(role);
-    opts.relay_config.watermark_batch_interval = 1;
-    opts
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
-    let sink = Sink::new(MemoryDownstream::new());
-    let (_, nodes) = start([Voter], eager, |_| sink.clone()).await;
+    let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
+    let nodes = net.start([Voter], plain, |_| sink.clone()).await;
     let [g] = groups(&nodes);
     let sides = [Ask, Bid, Ask, Ask, Bid];
     let cmds: Vec<_> = (1..).zip(sides).map(|(id, side)| order(id, side)).collect();
@@ -25,7 +19,7 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     let fourth = g.send(cmds[3]).await;
     wait_until!(sink.attempts.lock().len() >= 5);
     assert!(sink.attempts.lock()[1..].iter().all(|&i| i == second));
-    assert_eq!(g.watermark().await, first);
+    assert_eq!(g.watermark(), first);
     assert_eq!(events(), expected(&cmds[..1]));
     sink.block(false);
     g.confirm(fourth).await;
@@ -37,11 +31,11 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     sink.block(true);
     let last = g.send(cmds[4]).await;
     sink.stuck_on(last).await;
-    assert_eq!(g.watermark().await, fourth);
+    assert_eq!(g.watermark(), fourth);
     sink.block(false);
     g.confirm(last).await;
     assert_eq!(events(), expected(&cmds));
-    assert!(nodes[0].telemetry.snapshot().groups[&1].downstream_session_failures >= 5);
+    assert!(stats(&nodes[0]).downstream_session_failures >= 5);
     finish(nodes, &sink.downstream).await;
 }
 
@@ -69,7 +63,8 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
     }
     let mq = Arc::new(Manual::default());
     let sent = || mq.0.lock().len();
-    let (_, nodes) = start([Voter], eager, |_| mq.clone()).await;
+    let net = Net::new();
+    let nodes = net.start([Voter], plain, |_| mq.clone()).await;
     let [g] = groups(&nodes);
     let cmds: Vec<_> = (1..=9).map(|id| order(id, Ask)).collect();
     let mut logs = vec![g.send(cmds[0]).await, g.send(cmds[1]).await];
@@ -84,7 +79,7 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
     mq.ack(3);
     mq.ack(2);
     sleep(Duration::from_millis(100)).await;
-    assert_eq!((g.watermark().await, sent()), (logs[0], 6));
+    assert_eq!((g.watermark(), sent()), (logs[0], 6));
     mq.ack(1);
     g.confirm(logs[3]).await;
     wait_until!(sent() == 7);
@@ -96,22 +91,20 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
     assert_eq!(events, expected(&cmds));
     (4..7).for_each(|i| mq.ack(i));
     g.confirm(logs[8]).await;
-    assert_eq!(g.pending().await, 0);
+    assert_eq!(g.pending(), 0);
     stop(nodes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_limit() {
-    let sink = Sink::new(MemoryDownstream::new());
-    let opts = |role| {
-        let mut opts = eager(role);
+    let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
+    let tight = |opts: &mut GroupOptions| {
         opts.relay_config.order_reject_bytes = 300;
         opts.relay_config.apply_stall_bytes = 2_000;
-        opts
     };
-    let (_, nodes) = start([Voter], opts, |_| sink.clone()).await;
+    let nodes = net.start([Voter], tight, |_| sink.clone()).await;
     let [g] = groups(&nodes);
-    let stats = || nodes[0].telemetry.snapshot().groups[&1].clone();
+    let stats = || stats(&nodes[0]);
     let mut cmds = vec![order(1, Ask), order(2, Ask), order(3, Ask)];
     cmds.extend([cancel(1, 1), cancel(2, 2)]);
     let first = g.send(cmds[0]).await;
@@ -119,16 +112,16 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
     sink.block(true);
     g.send(cmds[1]).await;
     g.send(cmds[2]).await;
-    let refused = g.submit(order(4, Bid)).await;
+    let refused = g.try_on(1, order(4, Bid)).await;
     assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
     g.send(cmds[3]).await;
     g.send(cmds[4]).await;
-    assert_eq!((g.active().await, g.watermark().await), (1, first));
+    assert_eq!((g.active(), g.watermark()), (1, first));
 
-    let batcher = g.batcher(1).unwrap().clone();
+    let batcher = g.batcher.clone();
     let repeated = tokio::spawn(async move {
         for _ in 0..20 {
-            batcher.submit(cancel(1, 1)).await.unwrap();
+            batcher.submit(1, cancel(1, 1)).await.unwrap();
         }
     });
     wait_until!(stats().downstream_backlog_bytes >= 2_000);
@@ -149,37 +142,34 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() {
-    let sink = Sink::new(MemoryDownstream::new());
-    let opts = |role| {
-        let mut opts = memory(role);
+    let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
+    let hasty = |opts: &mut GroupOptions| {
         opts.batcher_config.max_queue_wait = Duration::from_secs(2);
-        opts
     };
-    let (router, nodes) = start([Voter; 2], opts, |_| sink.clone()).await;
+    let nodes = net.start([Voter; 2], hasty, |_| sink.clone()).await;
     let [g, follower] = groups(&nodes);
     follower.elect(false);
     g.leads().await;
-    let batcher = g.batcher(1).unwrap();
     let send = |cmd| {
-        let batcher = batcher.clone();
-        let reply = tokio::spawn(async move { batcher.submit(cmd).await });
+        let batcher = g.batcher.clone();
+        let reply = tokio::spawn(async move { batcher.submit(1, cmd).await });
         async { timeout(WAIT, reply).await.unwrap().unwrap() }
     };
     for id in 1..=5 {
         g.send(order(id, Ask)).await;
     }
-    router.isolate_node(2);
+    net.isolate(2);
     let stalled = send(order(6, Ask));
-    wait_until!(nodes[0].telemetry.snapshot().batch_size.count == 6);
+    wait_until!(stats(&nodes[0]).batch_size.count == 6);
 
     let takers = [place(7, Bid, 100, 1, Ioc), market(8, Bid, 1, 0, None)];
     let expired = takers.map(send);
     let cancel = send(cancel(1, 1));
     sleep(Duration::from_millis(2_200)).await;
     let recent: Vec<_> = (100..400).map(|id| send(gtc(id, Ask, 200, 1))).collect();
-    wait_until!(nodes[0].telemetry.snapshot().commands_submitted == 309);
-    assert_eq!(g.active().await, 5);
-    router.heal_node(2);
+    wait_until!(stats(&nodes[0]).commands_submitted == 309);
+    assert_eq!(g.active(), 5);
+    net.heal(2);
     for reply in expired {
         assert!(matches!(reply.await, Err(BatcherError::QueueTimeout)));
     }
@@ -187,8 +177,8 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
         let r = reply.await.unwrap();
         assert_eq!((r.rejection, r.trades_executed), (None, 0));
     }
-    assert_eq!(g.active().await, 305);
-    let stats = &nodes[0].telemetry.snapshot().groups[&1];
+    assert_eq!(g.active(), 305);
+    let stats = stats(&nodes[0]);
     assert_eq!((stats.queue_timeout_rejected, stats.write_errors), (2, 0));
     assert!(stats.batch_size.max > 256);
 
@@ -208,13 +198,12 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timer_writes_only_the_successful_prefix_while_the_next_batch_retries() {
-    let sink = Sink::new(MemoryDownstream::new());
-    let opts = |role| {
-        let mut opts = memory(role);
+    let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
+    let timed = |opts: &mut GroupOptions| {
+        opts.relay_config.watermark_batch_interval = 1_000;
         opts.relay_config.watermark_time_interval = Duration::from_millis(200);
-        opts
     };
-    let (_, nodes) = start([Voter], opts, |_| sink.clone()).await;
+    let nodes = net.start([Voter], timed, |_| sink.clone()).await;
     let [g] = groups(&nodes);
     let first = g.send(order(1, Ask)).await;
     wait_until!(sink.downstream.unique_event_count() == 2);
@@ -222,7 +211,7 @@ async fn timer_writes_only_the_successful_prefix_while_the_next_batch_retries() 
     let second = g.send(order(2, Bid)).await;
     sink.stuck_on(second).await;
     g.confirm(first).await;
-    assert_eq!(g.pending().await, 1);
+    assert_eq!(g.pending(), 1);
     assert_eq!(sink.downstream.unique_event_count(), 2);
     sink.block(false);
     g.confirm(second).await;
@@ -265,7 +254,8 @@ async fn slow_synchronous_mq_does_not_block_heartbeats_or_other_orders() {
     }
     let slow = Arc::new(Slow::default());
     let sink = &slow.0;
-    let (_, nodes) = start(VOTERS, memory, |_| slow.clone()).await;
+    let net = Net::new();
+    let nodes = net.start(VOTERS, plain, |_| slow.clone()).await;
     let all = groups(&nodes);
     let g = all[ring(&all).await[0]];
     let metrics = g.raft.metrics();
@@ -278,7 +268,7 @@ async fn slow_synchronous_mq_does_not_block_heartbeats_or_other_orders() {
     assert!(!sink.gave_up.load(SeqCst));
     assert!(metrics.borrow_watched().last_quorum_acked > initial);
     assert_eq!(metrics.borrow_watched().current_term, term);
-    assert_eq!(g.watermark().await, 0);
+    assert_eq!(g.watermark(), 0);
     sink.released.store(true, SeqCst);
     g.confirm(last).await;
     stop(nodes).await;
@@ -302,7 +292,8 @@ async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
         }
     }
     let sink = Arc::new(LostAck::default());
-    let (_, nodes) = start(PAIR, memory, |_| sink.clone()).await;
+    let net = Net::new();
+    let nodes = net.start(PAIR, plain, |_| sink.clone()).await;
     let [g, f] = groups(&nodes);
     let first = g.send(gtc(1, Ask, 100, 10)).await;
     f.confirm(first).await;
@@ -310,9 +301,10 @@ async fn lost_mq_ack_retries_identical_events_without_reexecuting_the_trade() {
     let trade = g.check(order(2, Bid), None, 1).await;
     let retry = g.check(order(2, Bid), Some(DuplicateOrderId), 0).await;
     wait_until!(sink.mq.duplicate_event_count() >= 2);
-    assert_eq!(g.watermark().await, first);
-    assert_eq!(f.depth(1).await.1, [(100, 10)]);
-    assert_eq!(g.depth(1).await.1, [(100, 9)]);
+    wait_until!(f.pending() == 2);
+    for g in [g, f] {
+        assert_eq!((g.watermark(), g.depth(1).1), (first, vec![(100, 9)]));
+    }
     sink.lost.store(false, SeqCst);
     g.settle(&nodes).await;
     let attempts = sink.attempts.lock().clone();

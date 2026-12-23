@@ -9,7 +9,6 @@ use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, ready};
 use futures::stream::{FuturesUnordered, StreamExt};
 use match_core::{ContractId, MatchEvent, RaftPayload, SeqId};
-use match_telemetry::monotonic_ns;
 use match_wire::{BatchEncoder, EventBatch};
 use openraft::async_runtime::WatchReceiver;
 use openraft::impls::ProgressResponder;
@@ -20,7 +19,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 use crate::config::{GroupId, MatchRaft};
-use crate::observer::GroupObserver;
+use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::state_machine::DownstreamBatch;
 
 const MAX_IN_FLIGHT: usize = 5;
@@ -83,8 +82,15 @@ impl MemoryDownstream {
         ensure!(!self.paused.load(Ordering::Acquire), "downstream paused");
         let batch = EventBatch::decode(&record.payload)?;
         let mut stored = self.events.lock();
+        let next = stored.range(..=(batch.contract_id, SeqId::MAX)).next_back();
+        let next = next.map_or(1, |(id, _)| id.1 * u64::from(id.0 == batch.contract_id) + 1);
+        assert!(record.first_seq <= next, "events skipped before delivery");
         for event in batch.events {
             let previous = stored.insert((batch.contract_id, event.seq()), event);
+            assert!(
+                previous.is_none_or(|old| old == event),
+                "resent event changed"
+            );
             self.duplicates
                 .fetch_add(previous.is_some().into(), Ordering::Relaxed);
         }
@@ -162,7 +168,6 @@ impl DownstreamSession for MemorySession {
 pub struct RelayConfig {
     pub watermark_batch_interval: usize,
     pub watermark_time_interval: Duration,
-    pub enable_watermark_writeback: bool,
     pub max_record_bytes: usize,
     pub order_reject_bytes: u64,
     pub apply_stall_bytes: u64,
@@ -173,7 +178,6 @@ impl Default for RelayConfig {
         Self {
             watermark_batch_interval: 16,
             watermark_time_interval: Duration::from_millis(10),
-            enable_watermark_writeback: true,
             max_record_bytes: 900_000,
             order_reject_bytes: 1 << 30,
             apply_stall_bytes: 2 << 30,
@@ -242,7 +246,7 @@ impl RelaySender {
                 _ = backlog.drained.notified() => {}
             }
         }
-        backlog.add(batch.bytes);
+        backlog.add(batch.bytes());
         self.tx.send(batch).map_err(|_| stopped())
     }
 }
@@ -383,7 +387,7 @@ impl Relay {
             log_index: batch.log_index,
             contract_id: batch.contract_id,
             last_seq: batch.events[batch.events.len() - 1].seq(),
-            bytes: batch.bytes,
+            bytes: batch.bytes(),
         });
         let lane = self.lanes.entry(batch.contract_id).or_default();
         lane.queue.push_back(batch);
@@ -423,8 +427,8 @@ impl Relay {
         if let Err(error) = delivery.result {
             return self.fail(error);
         }
-        let telemetry = &self.backlog.observer.telemetry;
-        telemetry.relay_deliver_ns.record_since(delivery.sent_ns);
+        let metrics = &self.backlog.observer.metrics;
+        metrics.relay_deliver_ns.record_since(delivery.sent_ns);
         self.retry_delay = MIN_RETRY_DELAY;
         let lane = self.lanes.get_mut(&delivery.contract_id);
         let lane = lane.expect("lane with a record in flight");
@@ -494,9 +498,6 @@ async fn write_watermarks(
     backlog: &Backlog,
 ) {
     let config = &backlog.config;
-    if !config.enable_watermark_writeback {
-        return;
-    }
     let mut written = 0;
     let mut tick = interval(config.watermark_time_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -526,8 +527,8 @@ async fn write_watermarks(
         });
         let sent = write.with_leader(id).responder(responder).await;
         if sent.is_ok() && matches!(done.await, Ok(Ok(_))) {
-            let telemetry = &backlog.observer.telemetry;
-            telemetry.watermark_rt_ns.record_since(start_ns);
+            let metrics = &backlog.observer.metrics;
+            metrics.watermark_rt_ns.record_since(start_ns);
             written = latest.batches;
         }
     }

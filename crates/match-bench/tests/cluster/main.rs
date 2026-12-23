@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
@@ -12,14 +14,12 @@ use match_core::TimeInForce::{self, *};
 use match_core::{ContractRules, Depth, MatchEvent, OrderBook, RaftPayload, RaftResponse};
 use match_raft::NodeRole::{self, *};
 use match_raft::config::{SnapshotData, SnapshotMeta};
-use match_raft::network::GroupRouter;
+use match_raft::metrics::GroupSnapshot;
 use match_raft::{
     BatcherError, ContractGroupHandle, DeliveryFuture, DownstreamRecord, DownstreamSession,
-    DownstreamSink, GroupOptions, GrpcRouter, InMemoryRouter, MemoryDownstream, MultiRaftNode,
-    SnapshotSchedule, StorageMode, spawn_grpc_server, wait_for_leader,
-    wait_until_this_node_is_leader,
+    DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, SnapshotSchedule,
+    wait_for_leader, wait_until_this_node_is_leader,
 };
-use match_telemetry::{Telemetry, WriteTrace};
 use openraft::{BasicNode, async_runtime::WatchReceiver};
 use parking_lot::Mutex;
 use tempfile::{TempDir, tempdir};
@@ -32,7 +32,10 @@ const PAIR: [NodeRole; 2] = [Voter, SnapshotLearner];
 
 macro_rules! wait_until {
     ($condition:expr) => {
-        timeout(WAIT, async {
+        wait_until!(WAIT, $condition)
+    };
+    ($limit:expr, $condition:expr $(,)?) => {
+        timeout($limit, async {
             while !($condition) {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -42,21 +45,19 @@ macro_rules! wait_until {
     };
 }
 
+mod books;
+mod chaos;
 mod election;
 mod groups;
+mod large_snapshot;
 mod learners;
-mod maker_limit;
-mod matching;
-mod open_orders;
 mod partial_commit;
 mod process;
 mod relay;
 mod retries;
 mod s3;
 mod snapshot;
-mod stp;
-
-type TestNode = MultiRaftNode<InMemoryRouter>;
+mod transport;
 
 fn place(order_id: u64, side: Side, price: i64, qty: u64, tif: TimeInForce) -> MatchCommand {
     PlaceLimit {
@@ -238,9 +239,13 @@ impl Deref for Group<'_> {
 }
 
 impl Group<'_> {
+    async fn try_on(self, contract: u32, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
+        let reply = timeout(WAIT, self.batcher.submit(contract, cmd)).await;
+        reply.expect("no reply")
+    }
+
     async fn on(self, contract: u32, cmd: MatchCommand) -> RaftResponse {
-        let reply = timeout(WAIT, self.submit_for(contract, cmd)).await;
-        reply.unwrap().unwrap()
+        self.try_on(contract, cmd).await.unwrap()
     }
 
     async fn check_on(
@@ -265,45 +270,41 @@ impl Group<'_> {
         r.applied_log_index
     }
 
-    async fn hash(self) -> [u8; 32] {
-        self.state_machine.state_hash().await
+    fn hash(self) -> [u8; 32] {
+        self.state_machine.state_hash()
     }
 
-    async fn depth(self, contract: u32) -> Depth {
-        self.state_machine.depth_for(contract, 5).await.unwrap()
+    fn depth(self, contract: u32) -> Depth {
+        self.state_machine.depth(contract, 5).unwrap()
     }
 
-    async fn active(self) -> usize {
-        self.state_machine.active_orders().await
+    fn active(self) -> usize {
+        self.state_machine.active_orders()
     }
 
-    async fn pending(self) -> usize {
-        self.state_machine.pending_len().await
+    fn pending(self) -> usize {
+        self.state_machine.pending_len()
     }
 
-    async fn applied(self) -> u64 {
-        self.state_machine.last_applied_index().await
+    fn applied(self) -> u64 {
+        self.state_machine.last_applied_index()
     }
 
-    async fn booked(self) -> u64 {
-        self.state_machine.book_applied_index().await
-    }
-
-    async fn watermark(self) -> u64 {
-        self.state_machine.confirmed_watermark().await
+    fn watermark(self) -> u64 {
+        self.state_machine.confirmed_watermark()
     }
 
     async fn confirm(self, index: u64) {
-        wait_until!(self.watermark().await == index);
+        wait_until!(self.watermark() == index);
     }
 
-    async fn settle<R: GroupRouter>(self, nodes: &[MultiRaftNode<R>]) {
-        let end = self.booked().await;
+    async fn settle(self, nodes: &[MultiRaftNode]) {
+        wait_until!(self.pending() == 0);
+        let end = self.watermark();
         for n in nodes {
             let g = Group(n.group(self.group_id).unwrap());
             g.confirm(end).await;
-            assert_eq!((g.booked().await, g.pending().await), (end, 0));
-            assert_eq!(g.hash().await, self.hash().await, "node {}", n.node_id);
+            assert_eq!((g.pending(), g.hash()), (0, self.hash()), "{}", n.node_id);
         }
     }
 
@@ -337,11 +338,6 @@ impl Group<'_> {
         trigger.reset_backoff([target]).await.unwrap();
     }
 
-    async fn admit<R: GroupRouter>(self, learner: &MultiRaftNode<R>) {
-        let (id, node) = (learner.node_id, BasicNode::new("learner"));
-        self.raft.add_learner(id, node, true).await.unwrap();
-    }
-
     fn elect(self, enabled: bool) {
         self.raft.runtime_config().elect(enabled);
     }
@@ -352,11 +348,11 @@ impl Group<'_> {
     }
 }
 
-fn group<R: GroupRouter>(n: &MultiRaftNode<R>) -> Group<'_> {
+fn group(n: &MultiRaftNode) -> Group<'_> {
     Group(n.groups.values().next().unwrap())
 }
 
-fn groups<R: GroupRouter, const N: usize>(nodes: &[MultiRaftNode<R>; N]) -> [Group<'_>; N] {
+fn groups<const N: usize>(nodes: &[MultiRaftNode; N]) -> [Group<'_>; N] {
     nodes.each_ref().map(group)
 }
 
@@ -365,8 +361,12 @@ async fn ring(all: &[Group<'_>]) -> [usize; 3] {
     [leader, (leader + 1) % 3, (leader + 2) % 3]
 }
 
-fn builds<R: GroupRouter>(n: &MultiRaftNode<R>) -> u64 {
-    n.telemetry.snapshot_build_ns.snapshot().count
+fn stats(n: &MultiRaftNode) -> GroupSnapshot {
+    n.telemetry.snapshot().into_values().next().unwrap()
+}
+
+fn builds(n: &MultiRaftNode) -> u64 {
+    stats(n).snapshot_build_ns.count
 }
 
 fn two_books() -> BTreeMap<u32, ContractRules> {
@@ -375,122 +375,149 @@ fn two_books() -> BTreeMap<u32, ContractRules> {
     contracts
 }
 
-fn memory(role: NodeRole) -> GroupOptions {
-    GroupOptions::default_for(1, role, StorageMode::Memory)
+struct Peer {
+    addr: SocketAddr,
+    router: GrpcRouter,
+    routes: BTreeMap<u64, SocketAddr>,
+    cut: bool,
 }
 
-fn wal(dir: &TempDir, role: NodeRole) -> GroupOptions {
-    let storage = StorageMode::Wal {
-        root_dir: dir.path().to_owned(),
-        flush_batch_wait: Duration::ZERO,
-    };
-    let mut opts = GroupOptions::default_for(1, role, storage);
-    opts.max_in_snapshot_log_to_keep = 1;
-    opts.relay_config.watermark_batch_interval = 1;
-    opts
+struct Net {
+    dir: TempDir,
+    s3: Option<match_raft::S3Snapshots>,
+    peers: Mutex<BTreeMap<u64, Peer>>,
 }
 
-fn wal_s3(dir: &TempDir, role: NodeRole, endpoint: &s3::Endpoint) -> GroupOptions {
-    let mut opts = wal(dir, role);
-    opts.s3_snapshots = Some(endpoint.client());
-    opts
+impl Net {
+    fn new() -> Self {
+        Self {
+            dir: tempdir().unwrap(),
+            s3: None,
+            peers: Default::default(),
+        }
+    }
+
+    fn with(endpoint: &s3::Endpoint) -> Self {
+        Self {
+            s3: Some(endpoint.client()),
+            ..Self::new()
+        }
+    }
+
+    fn opts(&self, role: NodeRole) -> GroupOptions {
+        let contracts = [(1, ContractRules::default())].into();
+        let mut opts = GroupOptions::new(1, contracts, role, self.dir.path());
+        opts.s3_snapshots = self.s3.clone();
+        opts.max_in_snapshot_log_to_keep = 1;
+        opts.relay_config.watermark_batch_interval = 1;
+        opts
+    }
+
+    fn file(&self, id: u64, name: &str) -> PathBuf {
+        self.dir.path().join(format!("node-{id}-market-1/{name}"))
+    }
+
+    fn connect(&self, n: &MultiRaftNode, addr: SocketAddr) {
+        let peer = Peer {
+            addr,
+            router: n.router.clone(),
+            routes: BTreeMap::new(),
+            cut: false,
+        };
+        self.peers.lock().insert(n.node_id, peer);
+        self.reroute();
+    }
+
+    fn reroute(&self) {
+        let dead = "127.0.0.1:1".parse().unwrap();
+        let mut peers = self.peers.lock();
+        let targets: Vec<_> = peers.iter().map(|(&id, p)| (id, p.addr, p.cut)).collect();
+        for peer in peers.values_mut() {
+            for &(id, addr, cut) in &targets {
+                let addr = if cut || peer.cut { dead } else { addr };
+                if peer.routes.insert(id, addr) != Some(addr) {
+                    peer.router.add_peer(id, addr);
+                }
+            }
+        }
+    }
+
+    fn isolate(&self, id: u64) {
+        self.peers.lock().get_mut(&id).unwrap().cut = true;
+        self.reroute();
+    }
+
+    fn heal(&self, id: u64) {
+        self.peers.lock().get_mut(&id).unwrap().cut = false;
+        self.reroute();
+    }
+
+    async fn serve(&self, n: &MultiRaftNode) {
+        let (addr, _) = n.serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        self.connect(n, addr);
+    }
+
+    async fn join(
+        &self,
+        id: u64,
+        opts: GroupOptions,
+        sink: Arc<dyn DownstreamSink>,
+    ) -> MultiRaftNode {
+        let n = open(id, opts, sink).await;
+        self.serve(&n).await;
+        n
+    }
+
+    async fn start<const N: usize, S: DownstreamSink>(
+        &self,
+        roles: [NodeRole; N],
+        configure: impl Fn(&mut GroupOptions),
+        sink: impl Fn(usize) -> Arc<S>,
+    ) -> [MultiRaftNode; N] {
+        let mut nodes = Vec::new();
+        for (i, role) in roles.into_iter().enumerate() {
+            let mut opts = self.opts(role);
+            configure(&mut opts);
+            nodes.push(self.join(i as u64 + 1, opts, sink(i)).await);
+        }
+        bootstrap(&nodes, 1).await;
+        nodes.try_into().ok().unwrap()
+    }
 }
 
-fn node<R: GroupRouter>(id: u64, router: &R) -> MultiRaftNode<R> {
-    MultiRaftNode::new(id, router.clone(), Telemetry::new(), WriteTrace::disabled())
+fn plain(_: &mut GroupOptions) {}
+
+fn node(id: u64) -> MultiRaftNode {
+    MultiRaftNode::new(id, GrpcRouter::default())
 }
 
-async fn grpc_node(id: u64, router: &GrpcRouter) -> MultiRaftNode<GrpcRouter> {
-    let n = node(id, router);
-    let any = "127.0.0.1:0".parse().unwrap();
-    let served = spawn_grpc_server(any, n.dispatch_table.clone()).await;
-    router.add_peer(id, served.unwrap().0);
-    n
-}
-
-async fn refused(n: &mut TestNode, opts: GroupOptions) -> String {
+async fn refused(n: &mut MultiRaftNode, opts: GroupOptions) -> String {
     let added = n.add_contract_group(opts, Some(MemoryDownstream::new()), None);
     format!("{:#}", added.await.err().expect("group accepted"))
 }
 
-async fn open(
-    id: u64,
-    router: &InMemoryRouter,
-    opts: GroupOptions,
-    sink: Arc<dyn DownstreamSink>,
-) -> TestNode {
-    let mut n = node(id, router);
-    let sink = (opts.role == Voter).then_some(sink);
-    n.add_contract_group(opts, sink, None).await.unwrap();
+async fn open(id: u64, opts: GroupOptions, sink: Arc<dyn DownstreamSink>) -> MultiRaftNode {
+    let mut n = node(id);
+    n.add_contract_group(opts, Some(sink), None).await.unwrap();
     n
 }
 
-fn register(n: &TestNode) {
-    let g = group(n);
-    n.router.register(n.node_id, g.group_id, g.raft.clone());
-}
-
-async fn join(
-    id: u64,
-    router: &InMemoryRouter,
-    opts: GroupOptions,
-    sink: Arc<dyn DownstreamSink>,
-) -> TestNode {
-    let n = open(id, router, opts, sink).await;
-    register(&n);
-    n
-}
-
-async fn leave(n: TestNode) {
-    n.router.unregister_node(n.node_id);
-    n.shutdown().await;
-}
-
-async fn bootstrap<R: GroupRouter>(nodes: &[MultiRaftNode<R>], group_id: u32) {
+async fn bootstrap(nodes: &[MultiRaftNode], group_id: u32) {
     let peers = |voter: bool| {
         let chosen = nodes.iter().filter(|n| (group(n).role == Voter) == voter);
-        chosen
-            .map(|n| (n.node_id, BasicNode::new("peer")))
-            .collect()
+        chosen.map(|n| n.node_id).collect()
     };
     let started = nodes[0].bootstrap_group(group_id, peers(true), peers(false));
     started.await.unwrap();
 }
 
-async fn start<const N: usize, S: DownstreamSink>(
-    roles: [NodeRole; N],
-    opts: impl Fn(NodeRole) -> GroupOptions,
-    sink: impl Fn(usize) -> Arc<S>,
-) -> (InMemoryRouter, [TestNode; N]) {
-    let router = InMemoryRouter::default();
-    let mut nodes = Vec::new();
-    for (i, role) in roles.into_iter().enumerate() {
-        nodes.push(join(i as u64 + 1, &router, opts(role), sink(i)).await);
-    }
-    bootstrap(&nodes, 1).await;
-    (router, nodes.try_into().ok().unwrap())
-}
-
-async fn pair(rules: ContractRules) -> ([TestNode; 2], Arc<MemoryDownstream>) {
-    let mq = MemoryDownstream::new();
-    let opts = |role| GroupOptions {
-        contracts: [(1, rules)].into(),
-        ..memory(role)
-    };
-    let (_, nodes) = start(PAIR, opts, |_| mq.clone()).await;
-    (nodes, mq)
-}
-
-async fn stop<R: GroupRouter>(nodes: impl IntoIterator<Item = MultiRaftNode<R>>) {
+async fn stop(nodes: impl IntoIterator<Item = MultiRaftNode>) {
     for n in nodes {
         n.shutdown().await;
     }
 }
 
-async fn finish<R: GroupRouter>(
-    nodes: impl IntoIterator<Item = MultiRaftNode<R>>,
-    mq: &MemoryDownstream,
-) {
+async fn finish(nodes: impl IntoIterator<Item = MultiRaftNode>, mq: &MemoryDownstream) {
     mq.assert_contiguous_no_gaps().unwrap();
     assert_eq!(mq.duplicate_event_count(), 0);
     stop(nodes).await;

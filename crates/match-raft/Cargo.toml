@@ -2,26 +2,27 @@
 name = "match-raft"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
 bincode.workspace = true
 bytes.workspace = true
+crossbeam-utils.workspace = true
 futures.workspace = true
+hdrhistogram.workspace = true
 match-core.workspace = true
-match-telemetry.workspace = true
 match-wire.workspace = true
-memmap2.workspace = true
 object_store.workspace = true
 openraft.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+rand.workspace = true
 raft-log.workspace = true
 rmp-serde.workspace = true
 roaring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

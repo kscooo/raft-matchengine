@@ -2,25 +2,16 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
+use bincode::{deserialize, deserialize_from, serialize_into, serialized_size};
 use match_core::{ContractId, ContractRules, OrderBookSnapshot, SnapshotOrder};
 use roaring::RoaringTreemap;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
-use super::{Batch, StateMachineSnapshot};
-use crate::{GroupId, invalid};
+use super::{DownstreamBatch, State};
+use crate::invalid;
 
-const MAGIC: &[u8] = b"MATCH-SM\x03";
 const BLOCK: usize = 1024;
 const ROW: usize = 56;
-const BUFFER: usize = 128 * 1024;
-
-#[derive(Serialize, Deserialize)]
-struct Header {
-    book_applied_index: u64,
-    confirmed_watermark: u64,
-    contracts: u32,
-    batches: u64,
-}
 
 #[derive(Serialize, Deserialize)]
 struct Book {
@@ -31,31 +22,13 @@ struct Book {
     orders: u32,
 }
 
-fn write_named(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    rmp_serde::encode::write_named(w, value).map_err(io::Error::other)
-}
-
-fn read_named<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
-    rmp_serde::from_read(r).map_err(invalid)
-}
-
-pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Result<()> {
-    w.write_all(MAGIC)?;
-    w.write_all(&snap.group_id.to_le_bytes())?;
-    w.write_all(&snap.config_id)?;
-    let mut encoder = zstd::Encoder::new(w, 1)?;
-    encoder.include_checksum(true)?;
-    let mut out = BufWriter::with_capacity(BUFFER, encoder);
-    let header = Header {
-        book_applied_index: snap.book_applied_index,
-        confirmed_watermark: snap.confirmed_watermark,
-        contracts: snap.books.len().try_into().map_err(invalid)?,
-        batches: snap.pending.len() as u64,
-    };
-    write_named(&mut out, &header)?;
+pub(super) fn encode(out: &mut Vec<u8>, state: &State) -> io::Result<()> {
+    let mut out = BufWriter::new(zstd::Encoder::new(out, 1)?);
+    let counts = (state.books.len() as u32, state.pending.len() as u64);
+    serialize_into(&mut out, &counts).map_err(invalid)?;
     let mut rows = Vec::with_capacity(BLOCK * ROW);
     let mut columns = vec![0; BLOCK * ROW];
-    for b in snap.books.values() {
+    for b in state.books.values() {
         let book = Book {
             contract_id: b.contract_id,
             rules: b.rules,
@@ -63,19 +36,16 @@ pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Resu
             buckets: b.recent.len().try_into().map_err(invalid)?,
             orders: b.orders.len().try_into().map_err(invalid)?,
         };
-        write_named(&mut out, &book)?;
+        serialize_into(&mut out, &book).map_err(invalid)?;
         for (&minute, ids) in &b.recent {
-            out.write_all(&minute.to_le_bytes())?;
-            out.write_all(&(ids.serialized_size() as u64).to_le_bytes())?;
+            serialize_into(&mut out, &(minute, ids.serialized_size() as u64)).map_err(invalid)?;
             ids.serialize_into(&mut out)?;
         }
         for block in b.orders.chunks(BLOCK) {
             rows.clear();
             for order in block {
-                bincode::serialize_into(&mut rows, order).map_err(io::Error::other)?;
-            }
-            if rows.len() != ROW * block.len() {
-                return Err(invalid("incompatible V3 order layout"));
+                debug_assert_eq!(serialized_size(order).ok(), Some(ROW as u64));
+                serialize_into(&mut rows, order).map_err(invalid)?;
             }
             let shuffled = &mut columns[..rows.len()];
             for (i, column) in shuffled.chunks_exact_mut(block.len()).enumerate() {
@@ -86,47 +56,24 @@ pub(super) fn encode(mut w: impl Write, snap: &StateMachineSnapshot) -> io::Resu
             out.write_all(shuffled)?;
         }
     }
-    for batch in &snap.pending {
-        write_named(&mut out, batch)?;
+    for batch in &state.pending {
+        serialize_into(&mut out, batch).map_err(invalid)?;
     }
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     Ok(())
 }
 
-pub(super) fn check_header(data: &[u8], group: GroupId, config: [u8; 32]) -> io::Result<&[u8]> {
-    let mut body = data
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| invalid("unsupported snapshot format"))?;
-    let actual: (GroupId, [u8; 32]) = bincode::deserialize_from(&mut body).map_err(invalid)?;
-    if actual != (group, config) {
-        return Err(invalid("wrong snapshot group or configuration"));
-    }
-    if body.is_empty() {
-        return Err(invalid("missing snapshot body"));
-    }
-    Ok(body)
-}
-
-pub(super) fn decode(
-    input: &[u8],
-    group_id: GroupId,
-    config_id: [u8; 32],
-) -> io::Result<StateMachineSnapshot> {
-    let body = check_header(input, group_id, config_id)?;
-    let mut decoder = zstd::Decoder::with_buffer(body)?.single_frame();
-    decoder.window_log_max(23)?;
-    let mut r = BufReader::with_capacity(BUFFER, decoder);
-    let header: Header = read_named(&mut r)?;
+pub(super) fn decode(body: &[u8]) -> io::Result<State> {
+    let mut r = BufReader::new(zstd::Decoder::with_buffer(body)?);
+    let (contracts, batches): (u32, u64) = deserialize_from(&mut r).map_err(invalid)?;
     let mut rows = vec![0; BLOCK * ROW];
     let mut columns = vec![0; BLOCK * ROW];
     let mut books = BTreeMap::new();
-    for _ in 0..header.contracts {
-        let b: Book = read_named(&mut r)?;
+    for _ in 0..contracts {
+        let b: Book = deserialize_from(&mut r).map_err(invalid)?;
         let mut recent = BTreeMap::new();
         for _ in 0..b.buckets {
-            let mut pair = [0; 16];
-            r.read_exact(&mut pair)?;
-            let (minute, size): (u64, u64) = bincode::deserialize(&pair).map_err(invalid)?;
+            let (minute, size): (u64, u64) = deserialize_from(&mut r).map_err(invalid)?;
             let mut bytes = (&mut r).take(size);
             let ids = RoaringTreemap::deserialize_from(&mut bytes)?;
             if bytes.limit() != 0 || recent.insert(minute, Arc::new(ids)).is_some() {
@@ -146,7 +93,7 @@ pub(super) fn decode(
                 }
             }
             for row in block {
-                let order: SnapshotOrder = bincode::deserialize(row).map_err(invalid)?;
+                let order: SnapshotOrder = deserialize(row).map_err(invalid)?;
                 orders.push(order);
             }
         }
@@ -161,19 +108,12 @@ pub(super) fn decode(
             return Err(invalid("duplicate snapshot contract"));
         }
     }
-    let mut pending = Vec::<Batch>::new();
-    for _ in 0..header.batches {
-        pending.push(read_named(&mut r)?);
+    let mut pending = Vec::<DownstreamBatch>::new();
+    for _ in 0..batches {
+        pending.push(deserialize_from(&mut r).map_err(invalid)?);
     }
-    if !r.fill_buf()?.is_empty() || !r.into_inner().finish().is_empty() {
-        return Err(invalid("trailing V3 snapshot bytes"));
+    if !r.fill_buf()?.is_empty() {
+        return Err(invalid("trailing snapshot bytes"));
     }
-    Ok(StateMachineSnapshot {
-        group_id,
-        config_id,
-        books,
-        book_applied_index: header.book_applied_index,
-        confirmed_watermark: header.confirmed_watermark,
-        pending,
-    })
+    Ok(State { books, pending })
 }
