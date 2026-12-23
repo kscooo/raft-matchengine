@@ -4,13 +4,15 @@ English | [简体中文](./README.zh-CN.md)
 
 A matching engine built with **Rust, OpenRaft 0.10 and in-memory order books**. Contracts are sharded into Raft groups. Each group has its own log, delivery queue, confirmed watermark and snapshots.
 
+> The project is at an early stage. It uses gRPC to get the features right first and leaves out extreme optimizations such as Aeron, see [performance trade-offs](./DESIGN.md#performance-trade-offs).
+
 [Design](./DESIGN.md) · [Benchmarks](./BENCHMARK.md)
 
 - **Orders**　GTC, IOC, FOK and PostOnly limit orders, market orders with slippage protection, and cancels. Tick, quantity, notional, self-trade and open-order limits are set per contract.
 - **Consistency**　Every replica matches the same log right after commit and reaches the same books, events and state hash.
 - **Delivery**　Events reach Kafka or Redpanda in order per contract, at least once. Consumers deduplicate by `(contract_id, seq)`.
 - **Recovery**　Only the Snapshot Learner builds snapshots. They are verified and then published to S3, so the leader never pauses for them.
-- **Market data**　The Market Data Learner pushes public trades and book changes and serves the full book. Both share one contiguous numbering, outside the MQ.
+- **Market data**　Every node except the leader pushes public trades and book changes over gRPC and serves the full book. Both share one contiguous numbering, outside the MQ.
 
 ## Quick start
 
@@ -37,6 +39,7 @@ kafka.check_topic(opts.relay_config.max_record_bytes).await?;
 
 let mut node = MultiRaftNode::new(1, router);
 node.serve(bind_addr).await?;
+node.serve_market_data(market_data_addr).await?;
 let batcher = node.add_contract_group(opts, Some(kafka), None).await?.batcher.clone();
 node.bootstrap_group(42, voters, learners).await?;
 let reply = batcher.submit(7, command).await?;
@@ -48,6 +51,7 @@ Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_gro
 - **Retries must be identical.** Deduplication covers the current minute and the 10 before it. When a result is unknown, check the event stream first, see [order time and deduplication](./DESIGN.md#order-time-and-deduplication).
 - **Contracts in one group affect each other.** If the partition of one contract is down, the watermark of the whole group stops. Use separate groups for isolation.
 - **Snapshots need S3.** Learners need read and write access, other nodes read only. Without S3, or while S3 or the learner is down, matching continues but the WAL of the voters keeps growing, so monitor the disk.
+- **Market data has its own port.** Generate a client from [market_data.proto](./crates/match-raft/proto/market_data.proto), no knowledge of Raft needed. Call `Subscribe`, then `GetDepth`, and repeat both after a disconnect, see [market data](./DESIGN.md#market-data).
 - **All nodes of a cluster must run the same version.** A new cluster needs a new directory and a new S3 prefix.
 
 ## Downstream

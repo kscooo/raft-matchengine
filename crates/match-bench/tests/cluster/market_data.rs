@@ -1,0 +1,332 @@
+use futures::future::join_all;
+use futures::{StreamExt, stream};
+use match_raft::market_data::proto::market_data_client::MarketDataClient;
+use match_raft::market_data::proto::{self, ContractRequest, Level, UpdateBatch, update::Kind};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Status, Streaming};
+
+use super::learners::{follow, quotes};
+use super::*;
+
+const WINDOW: u32 = 65_535;
+
+type Client = MarketDataClient<Channel>;
+
+fn total(level: &Level) -> u128 {
+    u128::from(level.qty_high) << 64 | u128::from(level.qty_low)
+}
+
+fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
+    let updates = (batch.first_seq..).zip(batch.updates);
+    let events = updates.map(|(seq, update)| {
+        let (side, level) = match update.kind.unwrap() {
+            Kind::Bid(level) => (Bid, level),
+            Kind::Ask(level) => (Ask, level),
+            Kind::Trade(trade) => {
+                return PublicMarketEvent::Trade {
+                    seq,
+                    contract_id: 1,
+                    taker_side: match trade.taker_side() {
+                        proto::Side::Bid => Bid,
+                        proto::Side::Ask => Ask,
+                        proto::Side::Unspecified => panic!("missing side"),
+                    },
+                    price: trade.price,
+                    qty: trade.qty,
+                };
+            }
+        };
+        PublicMarketEvent::BookLevelDelta {
+            seq,
+            contract_id: 1,
+            side,
+            price: level.price,
+            total_qty: total(&level),
+            order_count: level.order_count,
+        }
+    });
+    events.collect()
+}
+
+async fn dial(n: &MultiRaftNode) -> Client {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let (addr, _) = n.serve_market_data(bind).await.unwrap();
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let endpoint = endpoint
+        .initial_stream_window_size(WINDOW)
+        .initial_connection_window_size(16 * WINDOW);
+    Client::new(endpoint.connect().await.unwrap())
+}
+
+async fn pull(client: &Client, contract_id: u32) -> Result<Depth, Status> {
+    let mut client = client.clone();
+    let reply = client.get_depth(ContractRequest { contract_id });
+    let proto::Depth { seq, bids, asks } = timeout(WAIT, reply).await.unwrap()?.into_inner();
+    let [bids, asks] = [bids, asks].map(|side| {
+        let levels = side.iter().map(|l| (l.price, total(l), l.order_count));
+        levels.collect()
+    });
+    Ok(Depth { seq, bids, asks })
+}
+
+struct Feed {
+    stream: Streaming<UpdateBatch>,
+    events: Vec<PublicMarketEvent>,
+    largest: usize,
+}
+
+impl Feed {
+    async fn open(client: &Client, contract_id: u32) -> Result<Self, Status> {
+        let mut client = client.clone();
+        let reply = client.subscribe(ContractRequest { contract_id });
+        Ok(Self {
+            stream: timeout(WAIT, reply).await.unwrap()?.into_inner(),
+            events: vec![],
+            largest: 0,
+        })
+    }
+
+    async fn next(&mut self) -> Result<(), Status> {
+        let batch = timeout(WAIT, self.stream.message()).await;
+        let batch = batch.expect("no update")?.expect("no status");
+        let events = decode(batch);
+        assert!(self.last().is_none_or(|last| events[0].seq() == last + 1));
+        self.largest = self.largest.max(events.len());
+        self.events.extend(events);
+        Ok(())
+    }
+
+    fn last(&self) -> Option<u64> {
+        self.events.last().map(PublicMarketEvent::seq)
+    }
+
+    async fn until(&mut self, seq: u64) {
+        while self.last() < Some(seq) {
+            self.next().await.unwrap();
+        }
+        assert_eq!(self.last(), Some(seq));
+    }
+
+    async fn end(&mut self) -> Code {
+        loop {
+            if let Err(status) = self.next().await {
+                return status.code();
+            }
+        }
+    }
+}
+
+async fn refusals(client: &Client, contract: u32) -> [Code; 2] {
+    let refused = [
+        pull(client, contract).await.err(),
+        Feed::open(client, contract).await.err(),
+    ];
+    refused.map(|status| status.unwrap().code())
+}
+
+fn full(g: Group<'_>, contract: u32) -> Depth {
+    g.state_machine.depth(contract).unwrap()
+}
+
+async fn submit(g: Group<'_>, contract: u32, commands: &[MatchCommand]) {
+    let sent = stream::iter(commands).map(|&cmd| g.on(contract, cmd));
+    sent.buffered(64).for_each(|_| async {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_books_and_updates_align_and_match_on_every_learner() {
+    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let roles = [Voter, MarketDataLearner, MarketDataLearner];
+    let configure = |opts: &mut GroupOptions| opts.contracts = two_books();
+    let nodes = net.start(roles, configure, |_| mq.clone()).await;
+    let g = group(&nodes[0]);
+    let (voter, left, right) = (
+        dial(&nodes[0]).await,
+        dial(&nodes[1]).await,
+        dial(&nodes[2]).await,
+    );
+    for (client, contract, code) in [(&voter, 7, Code::Unavailable), (&left, 1, Code::NotFound)] {
+        assert_eq!(refusals(client, contract).await, [code; 2]);
+    }
+    assert_eq!(pull(&left, 7).await.unwrap(), Depth::default());
+
+    let mut feeds = [
+        Feed::open(&left, 7).await.unwrap(),
+        Feed::open(&right, 7).await.unwrap(),
+    ];
+    let others = (0..300).map(|_| Feed::open(&left, 8));
+    let others = join_all(others).await.into_iter().map(Result::unwrap);
+    let mut others: Vec<_> = others.collect();
+    let mut cmds = vec![
+        gtc(1, Ask, 20_000, u64::MAX),
+        gtc(2, Ask, 20_000, u64::MAX),
+        gtc(3, Bid, 1, 5),
+        cancel(3, 3),
+    ];
+    cmds.extend((10..=600).map(|id| match id % 5 {
+        0 => market(id, Bid, 5, 500, None),
+        1 | 3 => gtc(id, Ask, 10_010 + (id % 37) as i64, 1 + id % 9),
+        _ => gtc(id, Bid, 10_005 + (id % 11) as i64, 1 + id % 7),
+    }));
+    let joiners = async {
+        let mut joined = vec![];
+        for client in [&left, &right].into_iter().cycle().take(40) {
+            let feed = Feed::open(client, 7).await.unwrap();
+            joined.push((pull(client, 7).await.unwrap(), feed));
+            sleep(Duration::from_millis(1)).await;
+        }
+        joined
+    };
+    let (eight, joined, ()) =
+        tokio::join!(g.on(8, gtc(1, Bid, 10, 3)), joiners, submit(g, 7, &cmds));
+    assert_eq!(eight.rejection, None);
+    g.settle(&nodes).await;
+
+    let end = full(g, 7);
+    assert!((end.asks.iter()).any(|&(_, qty, _)| qty > u128::from(u64::MAX)));
+    for (feed, client) in feeds.iter_mut().zip([&left, &right]) {
+        feed.until(end.seq).await;
+        assert_eq!(feed.events, quotes(&cmds));
+        assert_eq!(pull(client, 7).await.unwrap(), end);
+    }
+    assert!((joined.iter()).any(|(book, _)| (1..end.seq).contains(&book.seq)));
+    for (book, mut feed) in joined {
+        if book.seq < end.seq {
+            feed.until(end.seq).await;
+        }
+        assert_eq!(follow(book, &feed.events), end);
+    }
+    for feed in &mut others {
+        feed.until(1).await;
+        assert_eq!(follow(Depth::default(), &feed.events), full(g, 8));
+    }
+    finish(nodes, &mq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
+    let (endpoint, _service) = s3::mock().await;
+    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
+    let roles = [Voter, SnapshotLearner, MarketDataLearner, MarketDataLearner];
+    let nodes = net.start(roles, plain, |_| mq.clone()).await;
+    let [g, builder, dedicated, _] = groups(&nodes);
+    let (main, spare) = (dial(&nodes[2]).await, dial(&nodes[3]).await);
+    let mut feed = Feed::open(&main, 1).await.unwrap();
+    let mut backup = Feed::open(&spare, 1).await.unwrap();
+    for id in 1..=10 {
+        g.send(gtc(id, Bid, 100 + id as i64, 1)).await;
+    }
+    feed.until(10).await;
+    let book = follow(Depth::default(), &feed.events);
+    assert_eq!(book, full(g, 1));
+
+    net.isolate(3);
+    let mut last = 0;
+    for id in 11..=30 {
+        last = g.send(gtc(id, Ask, 200 + id as i64, 1)).await;
+    }
+    backup.until(30).await;
+    let end = full(g, 1);
+    assert_eq!(follow(book, &backup.events), end);
+    builder.publish_to(g, last).await;
+    assert_eq!(pull(&main, 1).await.unwrap().seq, 10);
+
+    net.heal(3);
+    g.reconnect(3).await;
+    assert_eq!(feed.end().await, Code::Aborted);
+    assert_eq!(feed.last(), Some(10));
+    wait_until!(dedicated.snapshot_index() >= Some(last));
+    let mut feed = Feed::open(&main, 1).await.unwrap();
+    let book = pull(&main, 1).await.unwrap();
+    assert_eq!(book, end);
+    g.send(order(31, Bid)).await;
+    feed.until(31).await;
+    assert_eq!(follow(book, &feed.events), full(g, 1));
+
+    let [a, b, c, d] = nodes;
+    c.shutdown().await;
+    assert_eq!(feed.end().await, Code::Aborted);
+    let g = group(&a);
+    g.send(order(32, Bid)).await;
+    backup.until(32).await;
+    assert_eq!(follow(Depth::default(), &backup.events), full(g, 1));
+    finish([a, b, d], &mq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
+    const LEVELS: u64 = 2_100;
+    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let configure = |opts: &mut GroupOptions| opts.subscriber_backlog = 3_000;
+    let roles = [Voter, MarketDataLearner];
+    let nodes = net.start(roles, configure, |_| mq.clone()).await;
+    let [g, _] = groups(&nodes);
+    let client = dial(&nodes[1]).await;
+    let mut slow = Feed::open(&client, 1).await.unwrap();
+    let mut fast = Feed::open(&client, 1).await.unwrap();
+    let mut cmds = vec![];
+    for round in 0..8 {
+        let first = round * 10_000 + 1;
+        let asks = (first..first + LEVELS).map(|id| gtc(id, Ask, 10_000 + id as i64, 1));
+        let sweep = place(first + LEVELS, Bid, 1_000_000, LEVELS, Ioc);
+        let batch: Vec<_> = asks.chain([sweep]).collect();
+        let end = (round + 1) * 3 * LEVELS;
+        tokio::join!(submit(g, 1, &batch), fast.until(end));
+        cmds.extend(batch);
+    }
+    assert_eq!(fast.events, quotes(&cmds));
+    assert_eq!(fast.largest, 4_096);
+    assert_eq!(slow.end().await, Code::Aborted);
+    assert!(slow.last() < fast.last(), "{:?}", slow.last());
+    assert_eq!(slow.events[..], fast.events[..slow.events.len()]);
+    let book = pull(&client, 1).await.unwrap();
+    assert_eq!(book, follow(Depth::default(), &fast.events));
+    g.settle(&nodes).await;
+    finish(nodes, &mq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_serve_market_data_until_they_lead() {
+    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
+    let all = groups(&nodes);
+    let [old, target, other] = ring(&all).await;
+    let mut clients = vec![];
+    for n in &nodes {
+        clients.push(dial(n).await);
+    }
+    assert_eq!(refusals(&clients[old], 1).await, [Code::Unavailable; 2]);
+    let mut feed = Feed::open(&clients[target], 1).await.unwrap();
+    let mut backup = Feed::open(&clients[other], 1).await.unwrap();
+    for id in 1..=20 {
+        all[old].send(gtc(id, Bid, 100 + id as i64, 1)).await;
+    }
+    feed.until(20).await;
+    let book = pull(&clients[target], 1).await.unwrap();
+    assert_eq!(book, full(all[old], 1));
+    all[old].settle(&nodes).await;
+
+    all[other].elect(false);
+    net.isolate(old as u64 + 1);
+    all[target].leads().await;
+    assert_eq!(feed.end().await, Code::Aborted);
+    assert_eq!(refusals(&clients[target], 1).await, [Code::Unavailable; 2]);
+    for id in 21..=40 {
+        all[target].send(gtc(id, Ask, 200 + id as i64, 1)).await;
+    }
+    backup.until(40).await;
+    let end = full(all[target], 1);
+    assert_eq!(follow(book, &backup.events), end);
+
+    net.heal(old as u64 + 1);
+    all[target].reconnect(old as u64 + 1).await;
+    all[target].settle(&nodes).await;
+    let mut feed = Feed::open(&clients[old], 1).await.unwrap();
+    let book = pull(&clients[old], 1).await.unwrap();
+    assert_eq!(book, end);
+    all[target].send(order(41, Bid)).await;
+    feed.until(41).await;
+    assert_eq!(follow(book, &feed.events), full(all[target], 1));
+    all[target].settle(&nodes).await;
+    finish(nodes, &mq).await;
+}

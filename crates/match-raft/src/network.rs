@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
+use tonic::service::Routes;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
@@ -223,23 +224,28 @@ impl RaftTransport for RaftService {
     }
 }
 
+pub(crate) fn raft_service(groups: DispatchTable) -> Routes {
+    let service = RaftTransportServer::new(RaftService(groups));
+    Routes::new(service.max_decoding_message_size(MAX_MESSAGE))
+}
+
 pub(crate) async fn spawn_grpc_server(
     bind_addr: SocketAddr,
-    groups: DispatchTable,
+    name: &'static str,
+    services: Routes,
 ) -> io::Result<(SocketAddr, JoinHandle<()>)> {
     let incoming = TcpIncoming::bind(bind_addr)?.with_nodelay(Some(true));
     let local_addr = incoming.local_addr()?;
-    let service = RaftTransportServer::new(RaftService(groups));
     let server = Server::builder()
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(service.max_decoding_message_size(MAX_MESSAGE))
+        .add_routes(services)
         .serve_with_incoming(incoming);
     let handle = tokio::spawn(async move {
         if let Err(e) = server.await {
-            tracing::error!("Raft gRPC server on {local_addr} stopped: {e}");
+            tracing::error!("{name} gRPC server on {local_addr} stopped: {e}");
         }
     });
     Ok((local_addr, handle))

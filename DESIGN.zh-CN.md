@@ -16,7 +16,9 @@ flowchart TB
     end
     L -->|Relay 按合约流水线投递| MQ[("Kafka / Redpanda")]
     MQ -.->|确认后写入 AdvanceWatermark| L
-    M --> MD["公开行情"]
+    M -->|gRPC 行情| MM["内部做市商"]
+    F -.->|也可以由 Follower 提供| MM
+    F -->|gRPC 行情| MD["行情盘口服务"]
     S -->|发布快照| S3[("S3")]
     S3 -.->|下载并校验| L
     S3 -.-> F
@@ -88,16 +90,31 @@ Raft 日志只记录输入指令。所有副本在提交后按相同顺序执行
 
 ### 行情
 
-MQ 只接收四种回报：`OrderAccepted`、`OrderRejected`、`TradeExecuted` 和 `OrderCanceled`。盘口变化不进 MQ，由 Market Data Learner 提供给外部的行情服务。
+MQ 只接收四种回报：`OrderAccepted`、`OrderRejected`、`TradeExecuted` 和 `OrderCanceled`。盘口变化不进 MQ，由 Leader 以外的节点通过 gRPC 提供，协议见 [market_data.proto](./crates/match-raft/proto/market_data.proto)。`serve_market_data` 使用单独的端口，不与 Raft 共用。
 
 | 方式 | 接口 | 内容 |
 |---|---|---|
-| 推送增量 | `MarketDataSink` | 公开成交，以及变化的价位现在的总量和笔数，笔数为 0 时删除该价位 |
-| 拉取全量 | `state_machine.depth(contract_id)` | 全部价位，以及已包含的最后一个行情编号 `seq` |
+| 推送增量 | `Subscribe` | 公开成交，以及变化的价位现在的总量和笔数，笔数为 0 时删除该价位 |
+| 拉取全量 | `GetDepth` | 全部价位，以及已包含的最后一个行情编号 `seq` |
 
-- **单独编号**　每个合约的行情从 1 起连续编号，与回报的 `seq` 无关。所有副本都计数，并写入快照和状态哈希，所以重启后接着编号，多个 Learner 的编号相同。
-- **对齐**　增量不保留，也不重发，Learner 停机或安装快照时会漏掉一段。行情服务先缓存增量，再拉全量，丢弃编号不大于 `seq` 的增量，从 `seq + 1` 接着更新，跳号时重新拉取。
-- **分工**　用户订阅、合并推送和截取档位由行情服务负责。推送回调持有状态机的锁，回调中不能调用 `depth`。
+- **单独编号**　每个合约的行情从 1 起连续编号，与回报的 `seq` 无关。所有副本都计数，并写入快照和状态哈希，所以重启后接着编号，各节点的编号相同，换节点也能接上。
+- **对齐**　客户端先订阅，再拉全量，丢弃编号不大于 `seq` 的增量，从 `seq + 1` 接着更新。同一个订阅内编号连续，换节点后跳号就重新拉取。
+- **中断**　增量不保留，也不重发。节点安装快照、当选 Leader 或关闭时，订阅以 `ABORTED` 结束，客户端重新订阅并拉取全量。节点与 Leader 失联时订阅不会结束，只是没有新行情，需要监控节点的落后量。
+- **慢客户端**　积压达到 `subscriber_backlog` 条（默认 65,536）就结束它的订阅，不影响撮合和其他订阅。
+- **不占用 Leader**　Leader 对两个接口都返回 `UNAVAILABLE`，客户端改连其他节点。
+- **接入限制**　连接为明文，没有身份认证，只供内网服务使用。全量超过约 20 万档时，客户端要调大默认 4 MB 的接收上限。用户订阅、合并推送和截取档位由行情盘口服务负责。
+
+用途由部署配置指定，引擎不选主。
+
+| 用途 | 节点 |
+|---|---|
+| 内部做市商 | 专用的 Market Data Learner，或任意 Follower。专用的不会因切主中断，也不与其他行情共用 |
+| 行情盘口服务 | 任意 Follower，断开后换另一个 |
+| 快照 | 一个专用的 Snapshot Learner，投票节点不构建快照 |
+
+Learner 用单独的进程运行，可以与投票节点同机，所以最少三台机器。不要向 Snapshot Learner 订阅行情，百万挂单时它每次打快照都会让推送停顿约 0.1 秒。
+
+同一进程内也可以用 `MarketDataSink` 回调接收增量，只在 Market Data Learner 上生效。它持有状态机的锁，不能阻塞，也不能调用 `depth`。
 
 ### 切主
 
@@ -119,6 +136,19 @@ MQ 只接收四种回报：`OrderAccepted`、`OrderRejected`、`TradeExecuted` �
 | 快照损坏或不完整 | 接收端先核对 SHA-256 再安装，失败后从头重传 |
 
 单条消息上限 256 MiB，快照上限 8 GiB。携带日志的请求约每 65,536 条指令分一次，超时固定为 5 秒，不随心跳间隔缩短，否则落后的节点会反复超时，永远追不上。`install_snapshot_timeout_ms` 默认 5,000 ms，覆盖传输、解码、重建和落盘，挂单越多越需要调大。连接为明文，没有身份认证，只能部署在隔离的内网。
+
+### 性能取舍
+
+项目处于早期，先用 gRPC 把功能和恢复做正确，暂不追求 Aeron 一类的极致延迟。
+
+| 环节 | 现在 | 以后可以换成 |
+|---|---|---|
+| 跨机传输 | gRPC，走内核 TCP，每条消息都要编解码 | Aeron UDP，配合免解码的 SBE 格式 |
+| 同机进程间 | 同样走 gRPC 回环 | Aeron IPC，通过共享内存零拷贝 |
+| 落盘 | 每批先同步到磁盘，再确认 | 只写页缓存、靠多副本兜底。这是 Aeron Cluster 的默认做法，多数节点同时断电会丢数据 |
+| 线程 | tokio 多线程调度 | 绑核并忙等 |
+
+单机压测中提交到回包约 1.4 ms，其中一次 WAL 同步约 0.8 ms，gRPC 推送一跳只有约 15 µs，所以应先优化落盘，再换传输。传输只在 `network.rs` 和 `market_data.rs` 中实现，更换时不影响订单簿、日志和恢复。
 
 ## 2. 存储与恢复
 
@@ -240,6 +270,7 @@ MQ 只接收四种回报：`OrderAccepted`、`OrderRejected`、`TradeExecuted` �
 | `cluster/relay.rs`、`election.rs` | 流水线与重发、积压上限，未确认成交跨两次切主，快照和 Follower 领先于停顿的 Leader |
 | `cluster/chaos.rs` | 并发下单时随机断网、切主、重启和中断 MQ，再用单机订单簿逐条核对回报、回包和状态哈希 |
 | `cluster/snapshot.rs`、`large_snapshot.rs`、`learners.rs`、`process.rs` | 调度、发布、损坏的快照、S3 中断、百万挂单安装、强制终止 Learner，漏掉行情后用全量盘口接上 |
+| `cluster/market_data.rs` | 边下单边订阅和拉全量，各节点编号一致，安装快照、切主和关闭时结束订阅，换节点接着读，慢客户端 |
 | `cluster/transport.rs` | 迟到的回复、断线、静默中断、损坏的快照流，慢速链路上的 Follower 分批追上 |
 | `match-kafka/tests/kafka.rs` | broker 中断或卡死、消息被永久拒绝、隔离 Leader。模拟集群不检查幂等序号，另有默认跳过的真实集群用例 |
 
@@ -248,6 +279,6 @@ MQ 只接收四种回报：`OrderAccepted`、`OrderRejected`、`TradeExecuted` �
 | 位置 | 职责 |
 |---|---|
 | `match-core` | 订单簿、指令、事件和状态哈希 |
-| `match-raft` | 攒批、投递、状态机、WAL、快照、S3、gRPC 和指标 |
+| `match-raft` | 攒批、投递、状态机、WAL、快照、S3、节点间传输、行情接口和指标 |
 | `match-wire`、`match-kafka` | 回报的 Protobuf 编解码和 Kafka 适配器 |
 | `match-bench` | `demo`、`bench` 和 E2E 用例 |

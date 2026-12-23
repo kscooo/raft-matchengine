@@ -4,13 +4,15 @@
 
 用 **Rust、OpenRaft 0.10 和内存订单簿**实现的撮合引擎。合约按 Raft 组分片，每组有自己的日志、投递队列、确认水位和快照。
 
+> 项目处于早期，先用 gRPC 把功能做正确，暂不考虑 Aeron 一类的极致优化，见[性能取舍](./DESIGN.zh-CN.md#性能取舍)。
+
 [设计文档](./DESIGN.zh-CN.md) · [压测报告](./BENCHMARK.zh-CN.md)
 
 - **订单**　GTC、IOC、FOK、PostOnly 限价单，带滑点保护的市价单，撤单。价位、数量、名义额、自成交防护和挂单上限按合约配置。
 - **一致性**　所有副本在提交后按同一份日志撮合，得到相同的订单簿、事件和状态哈希。
 - **投递**　每个合约按序、至少一次写入 Kafka 或 Redpanda，下游按 `(contract_id, seq)` 去重。
 - **恢复**　只有 Snapshot Learner 构建快照，校验后发布到 S3，Leader 不为快照停顿。
-- **行情**　Market Data Learner 推送公开成交和盘口变化，也可以拉取全量盘口。两者用同一套连续编号对齐，不经过 MQ。
+- **行情**　Leader 以外的节点通过 gRPC 推送公开成交和盘口变化，并提供全量盘口。两者用同一套连续编号对齐，不经过 MQ。
 
 ## 快速开始
 
@@ -37,6 +39,7 @@ kafka.check_topic(opts.relay_config.max_record_bytes).await?;
 
 let mut node = MultiRaftNode::new(1, router);
 node.serve(bind_addr).await?;
+node.serve_market_data(market_data_addr).await?;
 let batcher = node.add_contract_group(opts, Some(kafka), None).await?.batcher.clone();
 node.bootstrap_group(42, voters, learners).await?;
 let reply = batcher.submit(7, command).await?;
@@ -48,6 +51,7 @@ let reply = batcher.submit(7, command).await?;
 - **重试必须原样重发。** 去重只覆盖当前分钟和之前 10 分钟。结果未知时先核对回报流，见[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
 - **同组合约互相影响。** 一个合约的分区不可用时，整组的水位停止推进。需要隔离时分到不同的组。
 - **快照依赖 S3。** Learner 需要读写权限，其他节点只读。不配置 S3，或者 S3、Learner 离线时，撮合照常进行，但投票节点的 WAL 会持续增长，需要监控磁盘。
+- **行情接口用单独的端口。** 客户端从 [market_data.proto](./crates/match-raft/proto/market_data.proto) 生成，不需要了解 Raft。先 `Subscribe` 再 `GetDepth`，断开后重做一遍，见[行情](./DESIGN.zh-CN.md#行情)。
 - **同一集群的节点必须使用同一版本。** 新集群使用新的目录和 S3 前缀。
 
 ## 下游

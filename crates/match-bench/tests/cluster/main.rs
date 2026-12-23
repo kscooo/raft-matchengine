@@ -53,6 +53,7 @@ mod election;
 mod groups;
 mod large_snapshot;
 mod learners;
+mod market_data;
 mod partial_commit;
 mod process;
 mod relay;

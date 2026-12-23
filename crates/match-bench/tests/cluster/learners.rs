@@ -1,7 +1,7 @@
 use super::*;
 use match_raft::MarketDataSink;
 
-fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
+pub fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
     let mut book = OrderBook::new(1, 64);
     book.public.events = Some(vec![]);
     for &cmd in commands {
@@ -10,7 +10,7 @@ fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
     book.public.events.unwrap()
 }
 
-fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
+pub fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
     let mut seq = full.seq;
     let mut levels = [full.bids, full.asks].map(|side| {
         let levels = side

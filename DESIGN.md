@@ -16,7 +16,9 @@ flowchart TB
     end
     L -->|Relay, one pipeline per contract| MQ[("Kafka / Redpanda")]
     MQ -.->|AdvanceWatermark after the ack| L
-    M --> MD["Public market data"]
+    M -->|market data over gRPC| MM["Internal market makers"]
+    F -.->|a Follower can serve them too| MM
+    F -->|market data over gRPC| MD["Market data service"]
     S -->|publish snapshots| S3[("S3")]
     S3 -.->|download and verify| L
     S3 -.-> F
@@ -88,16 +90,31 @@ Unconfirmed events are limited in bytes per group.
 
 ### Market data
 
-The MQ receives four kinds of events only: `OrderAccepted`, `OrderRejected`, `TradeExecuted` and `OrderCanceled`. Book changes stay out of the MQ. The Market Data Learner provides them to an external market data service.
+The MQ receives four kinds of events only: `OrderAccepted`, `OrderRejected`, `TradeExecuted` and `OrderCanceled`. Book changes stay out of the MQ. Every node except the leader provides them over gRPC, see [market_data.proto](./crates/match-raft/proto/market_data.proto). `serve_market_data` uses its own port, separate from Raft.
 
 | Way | Interface | Content |
 |---|---|---|
-| Push changes | `MarketDataSink` | Public trades, and the current total and order count of each changed price. A count of 0 removes the price |
-| Pull the full book | `state_machine.depth(contract_id)` | All prices, and `seq`, the last market data number included |
+| Push changes | `Subscribe` | Public trades, and the current total and order count of each changed price. A count of 0 removes the price |
+| Pull the full book | `GetDepth` | All prices, and `seq`, the last market data number included |
 
-- **Own numbering**　Market data of each contract is numbered from 1 without gaps, independent of the event `seq`. Every replica counts, and the counter is part of the snapshot and the state hash. A restarted learner continues the numbers, and all learners use the same ones.
-- **Alignment**　Changes are neither kept nor resent, so a learner that is down or installs a snapshot misses some. The service buffers changes, pulls the full book, drops changes numbered up to `seq` and continues from `seq + 1`. After a gap it pulls again.
-- **Division of work**　The service handles user subscriptions, merged pushes and depth limits. The push callback holds the state machine lock, so it must not call `depth`.
+- **Own numbering**　Market data of each contract is numbered from 1 without gaps, independent of the event `seq`. Every replica counts, and the counter is part of the snapshot and the state hash. A restarted node continues the numbers, and all nodes use the same ones, so a client can move between nodes.
+- **Alignment**　A client subscribes first, then pulls the full book, drops changes numbered up to `seq` and continues from `seq + 1`. Numbers within one subscription have no gaps. If there is a gap after moving to another node, pull again.
+- **Interruptions**　Changes are neither kept nor resent. When the node installs a snapshot, becomes leader or shuts down, the subscription ends with `ABORTED`, and the client subscribes and pulls again. When the node loses the leader the subscription stays open without new data, so monitor how far nodes lag.
+- **Slow clients**　A subscription ends once `subscriber_backlog` changes are waiting, 65,536 by default. Matching and other subscriptions are not affected.
+- **Not on the leader**　The leader answers both calls with `UNAVAILABLE`, and the client uses another node.
+- **Limits**　Connections are plaintext without authentication, for internal services only. Beyond roughly 200,000 prices a client must raise its default receive limit of 4 MB. User subscriptions, merged pushes and depth limits belong to the market data service.
+
+The deployment configuration assigns each use to a node. The engine does not elect one.
+
+| Use | Node |
+|---|---|
+| Internal market makers | A dedicated Market Data Learner, or any Follower. A dedicated one is not interrupted by a failover and shares nothing with other market data clients |
+| Market data service | Any Follower, switching to the other when disconnected |
+| Snapshots | One dedicated Snapshot Learner. Voters never build snapshots |
+
+A learner runs in its own process and can share a machine with a voter, so three machines are enough. Do not subscribe to market data on the Snapshot Learner, because every snapshot of a million orders pauses its pushes for about 0.1 s.
+
+Code in the same process can also receive changes through the `MarketDataSink` callback, on a Market Data Learner only. It runs under the state machine lock, so it must not block or call `depth`.
 
 ### Failover
 
@@ -119,6 +136,19 @@ Nodes talk over gRPC, defined in [raft_transport.proto](./crates/match-raft/prot
 | A snapshot is damaged or incomplete | The receiver checks the SHA-256 before installing, and the sender starts over |
 
 A message is limited to 256 MiB and a snapshot to 8 GiB. Requests that carry log entries are split at about 65,536 commands and time out after a fixed 5 s instead of the heartbeat interval, otherwise a lagging node would time out again and again and never catch up. `install_snapshot_timeout_ms` is 5,000 ms by default and covers transfer, decoding, rebuilding and writing to disk, so raise it for larger books. Connections are plaintext and unauthenticated, so deploy only in an isolated network.
+
+### Performance trade-offs
+
+The project is at an early stage. It uses gRPC to get features and recovery right first and does not aim for the extreme latency of Aeron and similar libraries yet.
+
+| Part | Now | Possible replacement |
+|---|---|---|
+| Between machines | gRPC over kernel TCP, every message is encoded and decoded | Aeron UDP with SBE, which needs no decoding step |
+| Between processes on one machine | Also gRPC, over loopback | Aeron IPC, zero-copy through shared memory |
+| Disk | Each batch is synced before it is acknowledged | Page cache only, relying on the replicas. This is the Aeron Cluster default and loses data if most nodes lose power together |
+| Threads | tokio's multi-threaded scheduler | Pinned threads that busy-wait |
+
+On one machine an order takes about 1.4 ms from submit to reply. One WAL sync takes about 0.8 ms of that, while one gRPC push takes only about 15 µs, so the disk path comes before the transport. The transport lives only in `network.rs` and `market_data.rs`. Replacing it does not affect the books, the log or recovery.
 
 ## 2. Storage and recovery
 
@@ -240,6 +270,7 @@ The repository has only E2E tests and no unit tests. Every node runs real OpenRa
 | `cluster/relay.rs`, `election.rs` | Pipelining and resends, backlog limits, unconfirmed trades across two failovers, snapshots and Followers ahead of a stalled Leader |
 | `cluster/chaos.rs` | Random partitions, failovers, restarts and MQ outages under concurrent load. Every event, reply and state hash is then checked against a single book |
 | `cluster/snapshot.rs`, `large_snapshot.rs`, `learners.rs`, `process.rs` | Scheduling, publication, damaged snapshots, S3 outages, installing a million orders, killing the learner, catching up on missed market data with the full book |
+| `cluster/market_data.rs` | Subscribing and pulling while orders arrive, equal numbers on every node, subscriptions ending on snapshot install, failover and shutdown, continuing on another node, slow clients |
 | `cluster/transport.rs` | Late replies, broken and silent connections, damaged snapshot streams, a Follower behind a slow link catching up in steps |
 | `match-kafka/tests/kafka.rs` | Broker outages and hangs, permanently rejected messages, isolated leaders. The mock does not check idempotent sequences, so there is also a test for real clusters, ignored by default |
 
@@ -248,6 +279,6 @@ The repository has only E2E tests and no unit tests. Every node runs real OpenRa
 | Location | Responsibility |
 |---|---|
 | `match-core` | Order book, commands, events and state hash |
-| `match-raft` | Batching, delivery, state machine, WAL, snapshots, S3, gRPC and metrics |
+| `match-raft` | Batching, delivery, state machine, WAL, snapshots, S3, transport between nodes, the market data interface and metrics |
 | `match-wire`, `match-kafka` | Protobuf codec for events and the Kafka adapter |
 | `match-bench` | `demo`, `bench` and the E2E tests |

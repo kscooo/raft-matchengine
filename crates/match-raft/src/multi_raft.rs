@@ -16,9 +16,10 @@ use tokio::time::{Instant, sleep};
 
 use crate::batcher::{BatcherConfig, CommandBatcher};
 use crate::config::{GroupId, LogId, MatchRaft, NodeId, TypeConfig, new_cluster_node};
+use crate::market_data::{ServedContracts, market_data_service};
 use crate::metrics::{GroupObserver, Telemetry};
 use crate::network::{
-    DispatchTable, GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, spawn_grpc_server,
+    DispatchTable, GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, raft_service, spawn_grpc_server,
 };
 use crate::relay::{Backlog, DownstreamSink, RelayConfig, RelaySender, relay};
 use crate::state_machine::{MarketDataSink, MatchStateMachine, NodeRole};
@@ -87,6 +88,7 @@ pub struct GroupOptions {
     pub max_in_snapshot_log_to_keep: u64,
     pub relay_config: RelayConfig,
     pub batcher_config: BatcherConfig,
+    pub subscriber_backlog: usize,
 }
 
 impl GroupOptions {
@@ -112,6 +114,7 @@ impl GroupOptions {
             max_in_snapshot_log_to_keep: 100,
             relay_config: RelayConfig::default(),
             batcher_config: BatcherConfig::default(),
+            subscriber_backlog: 65_536,
         }
     }
 
@@ -146,7 +149,8 @@ impl GroupOptions {
             batcher.queue_capacity > 0
                 && batcher.max_batch_size > 0
                 && batcher.max_batch_wait < batcher.max_queue_wait
-                && self.relay_config.valid(),
+                && self.relay_config.valid()
+                && self.subscriber_backlog > 0,
             "invalid queue or relay limits"
         );
         ensure!(
@@ -198,6 +202,7 @@ pub struct MultiRaftNode {
     pub groups: BTreeMap<GroupId, ContractGroupHandle>,
     routes: BTreeMap<ContractId, GroupId>,
     dispatch_table: DispatchTable,
+    market_data: ServedContracts,
 }
 
 impl MultiRaftNode {
@@ -209,11 +214,21 @@ impl MultiRaftNode {
             groups: BTreeMap::new(),
             routes: BTreeMap::new(),
             dispatch_table: Default::default(),
+            market_data: Default::default(),
         }
     }
 
     pub async fn serve(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
-        Ok(spawn_grpc_server(bind_addr, self.dispatch_table.clone()).await?)
+        let service = raft_service(self.dispatch_table.clone());
+        Ok(spawn_grpc_server(bind_addr, "Raft", service).await?)
+    }
+
+    pub async fn serve_market_data(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, JoinHandle<()>)> {
+        let service = market_data_service(self.market_data.clone());
+        Ok(spawn_grpc_server(bind_addr, "market data", service).await?)
     }
 
     pub async fn add_contract_group(
@@ -301,8 +316,11 @@ impl MultiRaftNode {
             backlog,
         );
         tasks.push(writer);
-        self.routes.extend(contracts.map(|id| (id, group_id)));
+        self.routes
+            .extend(contracts.clone().map(|id| (id, group_id)));
         self.dispatch_table.write().insert(group_id, raft.clone());
+        let served = contracts.map(|id| (id, sm.clone()));
+        self.market_data.write().extend(served);
         let handle = ContractGroupHandle {
             node_id,
             group_id,
@@ -391,6 +409,7 @@ impl MultiRaftNode {
 
     pub async fn shutdown(self) {
         self.dispatch_table.write().clear();
+        self.market_data.write().clear();
         for g in self.groups.into_values() {
             g.shutdown().await;
         }

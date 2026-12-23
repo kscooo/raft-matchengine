@@ -28,6 +28,7 @@ use crate::config::{
     TypeConfig, cluster_id,
 };
 use crate::invalid;
+use crate::market_data::{Events, Subscribers};
 use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::network::PeerInfo;
 use crate::relay::RelaySender;
@@ -80,6 +81,7 @@ struct Inner {
     confirmed_watermark: u64,
     pending: VecDeque<DownstreamBatch>,
     event_buf: Vec<MatchEvent>,
+    subscribers: BTreeMap<ContractId, Subscribers>,
     metrics_rx: Option<Metrics>,
 }
 
@@ -97,6 +99,7 @@ pub struct MatchStateMachine {
     inner: Arc<Mutex<Inner>>,
     relay_tx: Option<RelaySender>,
     md_sink: Option<MarketDataSink>,
+    subscriber_backlog: usize,
 }
 
 impl MatchStateMachine {
@@ -129,10 +132,12 @@ impl MatchStateMachine {
                 confirmed_watermark: 0,
                 pending: VecDeque::new(),
                 event_buf: Vec::new(),
+                subscribers: BTreeMap::new(),
                 metrics_rx: None,
             })),
             relay_tx,
             md_sink,
+            subscriber_backlog: options.subscriber_backlog,
         };
         let path = sm.snapshot_path.clone();
         let local = spawn_blocking(move || snapshot::load(&path)).await?;
@@ -193,6 +198,22 @@ impl MatchStateMachine {
         Some(inner.books.get(&contract_id)?.depth())
     }
 
+    pub(crate) fn leads(&self) -> bool {
+        self.inner.lock().leader_term.is_some()
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        contract_id: ContractId,
+    ) -> Option<impl Stream<Item = Events> + use<>> {
+        let mut inner = self.inner.lock();
+        if inner.leader_term.is_some() {
+            return None;
+        }
+        let subscribers = inner.subscribers.entry(contract_id).or_default();
+        Some(subscribers.subscribe())
+    }
+
     fn snapshot_index(&self) -> u64 {
         self.current.borrow().as_ref().map_or(0, index_of)
     }
@@ -217,7 +238,10 @@ impl MatchStateMachine {
         let events = &mut inner.event_buf;
         events.clear();
         let sink = (self.md_sink.as_ref()).filter(|_| inner.metrics_rx.is_some());
-        book.public.events = sink.map(|_| Vec::new());
+        let subscribers = inner.subscribers.get_mut(&contract_id);
+        let subscribers = subscribers.filter(|s| !s.is_empty());
+        let wanted = sink.is_some() || subscribers.is_some();
+        book.public.events = wanted.then(Vec::new);
         let mut responses = Vec::new();
         let mut trades = 0;
         for &cmd in commands {
@@ -251,8 +275,13 @@ impl MatchStateMachine {
         metrics.pool_grow_count.fetch_max(grown, Relaxed);
 
         let public = book.public.events.take().filter(|p| !p.is_empty());
-        if let (Some(sink), Some(public)) = (sink, public) {
-            sink(index, &public);
+        if let Some(public) = public {
+            if let Some(sink) = sink {
+                sink(index, &public);
+            }
+            if let Some(subscribers) = subscribers {
+                subscribers.publish(&public, self.subscriber_backlog);
+            }
         }
         let batch = (!events.is_empty() && self.role != NodeRole::MarketDataLearner).then(|| {
             DownstreamBatch {
@@ -283,6 +312,7 @@ impl MatchStateMachine {
         if std::mem::replace(&mut inner.leader_term, term) != term
             && let Some(term) = term
         {
+            inner.subscribers.clear();
             inner.pending.iter_mut().for_each(|b| b.leader_term = term);
             downstream.extend(inner.pending.iter().cloned());
         }
@@ -599,6 +629,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         inner.membership = header.meta.last_membership;
         inner.leader_term = None;
         inner.books = books;
+        inner.subscribers.clear();
         inner.confirmed_watermark = header.confirmed_watermark;
         inner.pending = match self.role {
             NodeRole::MarketDataLearner => VecDeque::new(),

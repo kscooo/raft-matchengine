@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package exchange.market.v1;
+
+service MarketData {
+  rpc GetDepth(ContractRequest) returns (Depth);
+  rpc Subscribe(ContractRequest) returns (stream UpdateBatch);
+}
+
+message ContractRequest {
+  uint32 contract_id = 1;
+}
+
+message Depth {
+  uint64 seq = 1;
+  repeated Level bids = 2;
+  repeated Level asks = 3;
+}
+
+message UpdateBatch {
+  uint64 first_seq = 1;
+  repeated Update updates = 2;
+}
+
+message Update {
+  oneof kind {
+    Trade trade = 1;
+    Level bid = 2;
+    Level ask = 3;
+  }
+}
+
+message Level {
+  sint64 price = 1;
+  uint64 qty_low = 2;
+  uint64 qty_high = 3;
+  uint32 order_count = 4;
+}
+
+message Trade {
+  Side taker_side = 1;
+  sint64 price = 2;
+  uint64 qty = 3;
+}
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BID = 1;
+  SIDE_ASK = 2;
+}
