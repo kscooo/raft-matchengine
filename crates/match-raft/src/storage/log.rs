@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use match_core::RaftPayload;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader};
@@ -23,6 +24,8 @@ use crate::config::{Entry, LogId, TypeConfig, Vote, cluster_id};
 use crate::invalid;
 use crate::metrics::{GroupMetrics, monotonic_ns};
 use crate::storage::snapshot::persist;
+
+const MAX_SENT_COMMANDS: usize = 1 << 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct MsgPack<T>(T);
@@ -104,11 +107,29 @@ impl LogStore {
         self.log.read().await.stat().flush_metrics
     }
 
+    async fn read(&self, start: u64, end: u64, max_commands: usize) -> io::Result<Vec<Entry>> {
+        let log = self.log.read().await;
+        let end = end.min(log.log_state().last().map_or(0, |id| id.0.index + 1));
+        let (mut entries, mut commands) = (Vec::new(), 0);
+        if start >= end {
+            return Ok(entries);
+        }
+        for entry in log.read(start, end) {
+            let entry = entry?.1.0;
+            if let EntryPayload::Normal(RaftPayload::Batch { commands: sent, .. }) = &entry.payload
+            {
+                commands += sent.len();
+            }
+            entries.push(entry);
+            if commands >= max_commands {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+
     pub async fn contains(&self, id: LogId) -> io::Result<bool> {
-        let entries = self
-            .clone()
-            .try_get_log_entries(id.index..=id.index)
-            .await?;
+        let entries = self.read(id.index, id.index + 1, usize::MAX).await?;
         let entry = entries.first();
         let entry = entry.ok_or_else(|| invalid("incomplete recovery log"))?;
         Ok(entry.log_id() == id)
@@ -150,7 +171,6 @@ impl RaftLogReader<TypeConfig> for LogStore {
         &mut self,
         range: RB,
     ) -> io::Result<Vec<Entry>> {
-        let log = self.log.read().await;
         let start = match range.start_bound() {
             Bound::Included(&n) => n,
             Bound::Excluded(&n) => n.saturating_add(1),
@@ -161,13 +181,11 @@ impl RaftLogReader<TypeConfig> for LogStore {
             Bound::Excluded(&n) => n,
             Bound::Unbounded => u64::MAX,
         };
-        let end = end.min(log.log_state().last().map_or(0, |id| id.0.index + 1));
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        log.read(start, end)
-            .map(|entry| entry.map(|(_, payload)| payload.0))
-            .collect()
+        self.read(start, end, usize::MAX).await
+    }
+
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        self.read(start, end, MAX_SENT_COMMANDS).await
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {

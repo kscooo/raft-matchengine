@@ -47,9 +47,11 @@ A failover does not replay the WAL, so its time does not depend on the WAL size.
 
 Nodes use gRPC over loopback. See [restart.csv](./benchmarks/restart.csv) and [snapshot-install.csv](./benchmarks/snapshot-install.csv).
 
+**A lagging Follower**　One Follower is cut off for 2 s at full load on a 1 Gbit/s link. One group catches up in 7.6 s while the load continues. With 16 groups the gap shrinks slowly, and closes 1.6 s after the load stops.
+
 ## Real Kafka and Redpanda
 
-Measured on 2026-12-23 with Kafka 4.4.0 and Redpanda 26.2.2 on the build before the simplification. The delivery logic has not changed since. Both used three nodes, 3 replicas, `min.insync.replicas=2` and one partition. They ran on different machines and differ in whether they flush before the ack, so **do not compare them with each other**.
+Measured on 2026-12-23 with Kafka 4.4.0 and Redpanda 26.2.2 with the build before the simplification. The simplified build repeated the failovers and the first two and the last fault for both brokers in Docker on one machine, again without a gap. Both used three nodes, 3 replicas, `min.insync.replicas=2` and one partition. In the tables below they ran on different machines and differ in whether they flush before the ack, so **do not compare them with each other**.
 
 | Broker | Concurrency | Accepted and delivered (per second) | Ack P50 ms | Ack P99 ms |
 |---|---:|---:|---:|---:|

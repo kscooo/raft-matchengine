@@ -31,9 +31,17 @@ struct Link {
     hold_uploads: watch::Sender<usize>,
     hold_replies: watch::Sender<usize>,
     cut: watch::Sender<usize>,
+    pace: Duration,
 }
 
 impl Link {
+    async fn open(self, addr: SocketAddr) -> (SocketAddr, Arc<Self>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (proxy, link) = (listener.local_addr().unwrap(), Arc::new(self));
+        tokio::spawn(link.clone().serve(listener, addr));
+        (proxy, link)
+    }
+
     async fn copy(&self, id: usize, up: bool, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
         let hold = if up {
             &self.hold_uploads
@@ -45,6 +53,7 @@ impl Link {
         while let Ok(n @ 1..) = from.read(&mut buf).await {
             held.wait_for(|&last| id > last).await.unwrap();
             if up {
+                sleep(self.pace).await;
                 self.uploaded.fetch_add(n, SeqCst);
                 self.damage(&mut buf[..n]);
             }
@@ -112,13 +121,11 @@ impl Remote {
             let added = node.add_contract_group(opts, Some(MemoryDownstream::new()), None);
             added.await.unwrap();
         }
-        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (addr, _) = node.serve(any).await.unwrap();
-        let listener = TcpListener::bind(any).await.unwrap();
+        let served = node.serve("127.0.0.1:0".parse().unwrap()).await;
+        let addr = served.unwrap().0;
+        let (proxy, link) = Link::default().open(addr).await;
         let router = GrpcRouter::default();
-        router.add_peer(2, listener.local_addr().unwrap());
-        let link = Arc::new(Link::default());
-        tokio::spawn(link.clone().serve(listener, addr));
+        router.add_peer(2, proxy);
         Self {
             _dir: dir,
             node,
@@ -330,4 +337,57 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
     assert_eq!(reply, Ok(Some(id)));
     assert_eq!(peer.connections(), 1);
     peer.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
+    const ENTRIES: u64 = 12;
+    let net = Net::new();
+    let mut nodes = vec![];
+    for id in 1..=3 {
+        let n = open(id, net.opts(Voter), MemoryDownstream::new()).await;
+        let served = n.serve("127.0.0.1:0".parse().unwrap()).await;
+        let mut addr = served.unwrap().0;
+        if id == 3 {
+            let pace = Duration::from_millis(20);
+            let link = Link {
+                pace,
+                ..Default::default()
+            };
+            addr = link.open(addr).await.0;
+        }
+        net.connect(&n, addr);
+        nodes.push(n);
+    }
+    group(&nodes[2]).elect(false);
+    bootstrap(&nodes, 1).await;
+    let id = wait_for_leader(&group(&nodes[0]).raft, WAIT).await.unwrap();
+    let (leader, slow) = (group(&nodes[id as usize - 1]), group(&nodes[2]));
+    let held = leader.send(order(1, Ask)).await;
+    wait_until!(slow.applied() >= held);
+    net.isolate(3);
+    let info = nodes[0]
+        .router
+        .call(2, Lane::Replication, 1, Rpc::PeerInfo, WAIT);
+    let (_, _, config_id): PeerInfo = info.await.unwrap();
+    for batch_id in 1..=ENTRIES {
+        let batch = RaftPayload::Batch {
+            contract_id: 1,
+            config_id,
+            batch_id,
+            commands: vec![cancel(u64::MAX, u64::MAX); 1 << 14],
+        };
+        leader.raft.client_write(batch).await.unwrap();
+    }
+    let received = || {
+        let metrics = slow.raft.metrics();
+        metrics.borrow_watched().last_log_index.unwrap()
+    };
+    let before = received();
+    net.heal(3);
+    leader.reconnect(3).await;
+    wait_until!(received() > before);
+    assert!(received() <= before + ENTRIES / 2, "sent in one step");
+    leader.settle(&nodes).await;
+    stop(nodes).await;
 }

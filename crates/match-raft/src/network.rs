@@ -44,6 +44,7 @@ const MAX_SNAPSHOT: usize = 8 << 30;
 const STREAM_WINDOW: u32 = 8 << 20;
 const CONNECTION_WINDOW: u32 = 32 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const APPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -305,6 +306,11 @@ impl RaftNetworkV2<TypeConfig> for GroupNetwork {
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let replicates = !rpc.entries.is_empty();
+        let option = if replicates {
+            RPCOption::new(APPEND_TIMEOUT)
+        } else {
+            option
+        };
         self.record_first_send(&rpc);
         let start_ns = monotonic_ns();
         let reply: AppendReply = self.call(Rpc::AppendEntries(rpc), option).await?;

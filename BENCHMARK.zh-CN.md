@@ -47,9 +47,11 @@
 
 节点间使用回环 gRPC。数据见 [restart.csv](./benchmarks/restart.csv) 和 [snapshot-install.csv](./benchmarks/snapshot-install.csv)。
 
+**落后的 Follower**　限速 1 Gbit/s、满载时断开一个 Follower 2 秒。1 个组在压测中 7.6 秒追上。16 个组时差距逐渐缩小，停止压测后 1.6 秒追平。
+
 ## 真实 Kafka 和 Redpanda
 
-2026-12-23 用精简前的版本测试 Kafka 4.4.0 和 Redpanda 26.2.2，投递逻辑此后未改。均为三节点、3 副本、`min.insync.replicas=2`、单分区。两者在不同的机器上，确认前是否刷盘也不同，**不能互相比较**。
+2026-12-23 测试 Kafka 4.4.0 和 Redpanda 26.2.2，数据来自精简前的版本。精简后在同一台机器上用 Docker 重跑了切主和前两种、最后一种故障，同样没有缺号。均为三节点、3 副本、`min.insync.replicas=2`、单分区。下表的两者在不同的机器上，确认前是否刷盘也不同，**不能互相比较**。
 
 | Broker | 并发 | 接单和投递（条/秒） | 确认 P50 ms | 确认 P99 ms |
 |---|---:|---:|---:|---:|

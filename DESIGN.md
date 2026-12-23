@@ -105,7 +105,7 @@ Nodes talk over gRPC, defined in [raft_transport.proto](./crates/match-raft/prot
 | The network goes silent | A PING every second, reconnect after 3 s without an answer |
 | A snapshot is damaged or incomplete | The receiver checks the SHA-256 before installing, and the sender starts over |
 
-A message is limited to 256 MiB and a snapshot to 8 GiB. `install_snapshot_timeout_ms` is 5,000 ms by default and covers transfer, decoding, rebuilding and writing to disk, so raise it for larger books. Connections are plaintext and unauthenticated, so deploy only in an isolated network.
+A message is limited to 256 MiB and a snapshot to 8 GiB. Requests that carry log entries are split at about 65,536 commands and time out after a fixed 5 s instead of the heartbeat interval, otherwise a lagging node would time out again and again and never catch up. `install_snapshot_timeout_ms` is 5,000 ms by default and covers transfer, decoding, rebuilding and writing to disk, so raise it for larger books. Connections are plaintext and unauthenticated, so deploy only in an isolated network.
 
 ## 2. Storage and recovery
 
@@ -227,7 +227,7 @@ The repository has only E2E tests and no unit tests. Every node runs real OpenRa
 | `cluster/relay.rs`, `election.rs` | Pipelining and resends, backlog limits, unconfirmed trades across two failovers, snapshots and Followers ahead of a stalled Leader |
 | `cluster/chaos.rs` | Random partitions, failovers, restarts and MQ outages under concurrent load. Every event, reply and state hash is then checked against a single book |
 | `cluster/snapshot.rs`, `large_snapshot.rs`, `learners.rs`, `process.rs` | Scheduling, publication, damaged snapshots, S3 outages, installing a million orders, killing the learner |
-| `cluster/transport.rs` | Late replies, broken and silent connections, damaged snapshot streams |
+| `cluster/transport.rs` | Late replies, broken and silent connections, damaged snapshot streams, a Follower behind a slow link catching up in steps |
 | `match-kafka/tests/kafka.rs` | Broker outages and hangs, permanently rejected messages, isolated leaders. The mock does not check idempotent sequences, so there is also a test for real clusters, ignored by default |
 
 ## 6. Code layout

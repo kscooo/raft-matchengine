@@ -105,7 +105,7 @@ Raft 日志只记录输入指令。所有副本在提交后按相同顺序执行
 | 网络静默中断 | 每 1 秒发送 PING，3 秒无应答就重连 |
 | 快照损坏或不完整 | 接收端先核对 SHA-256 再安装，失败后从头重传 |
 
-单条消息上限 256 MiB，快照上限 8 GiB。`install_snapshot_timeout_ms` 默认 5,000 ms，覆盖传输、解码、重建和落盘，挂单越多越需要调大。连接为明文，没有身份认证，只能部署在隔离的内网。
+单条消息上限 256 MiB，快照上限 8 GiB。携带日志的请求约每 65,536 条指令分一次，超时固定为 5 秒，不随心跳间隔缩短，否则落后的节点会反复超时，永远追不上。`install_snapshot_timeout_ms` 默认 5,000 ms，覆盖传输、解码、重建和落盘，挂单越多越需要调大。连接为明文，没有身份认证，只能部署在隔离的内网。
 
 ## 2. 存储与恢复
 
@@ -227,7 +227,7 @@ Raft 日志只记录输入指令。所有副本在提交后按相同顺序执行
 | `cluster/relay.rs`、`election.rs` | 流水线与重发、积压上限，未确认成交跨两次切主，快照和 Follower 领先于停顿的 Leader |
 | `cluster/chaos.rs` | 并发下单时随机断网、切主、重启和中断 MQ，再用单机订单簿逐条核对回报、回包和状态哈希 |
 | `cluster/snapshot.rs`、`large_snapshot.rs`、`learners.rs`、`process.rs` | 调度、发布、损坏的快照、S3 中断、百万挂单安装、强制终止 Learner |
-| `cluster/transport.rs` | 迟到的回复、断线、静默中断、损坏的快照流 |
+| `cluster/transport.rs` | 迟到的回复、断线、静默中断、损坏的快照流，慢速链路上的 Follower 分批追上 |
 | `match-kafka/tests/kafka.rs` | broker 中断或卡死、消息被永久拒绝、隔离 Leader。模拟集群不检查幂等序号，另有默认跳过的真实集群用例 |
 
 ## 6. 代码结构
