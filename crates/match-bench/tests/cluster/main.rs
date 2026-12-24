@@ -150,6 +150,18 @@ fn delivered(mq: &MemoryDownstream) -> Vec<MatchEvent> {
     untimed(mq.snapshot_events())
 }
 
+fn reported(mq: &MemoryDownstream, contract: u32) -> Vec<MatchEvent> {
+    let mut events = mq.snapshot_events();
+    events.retain(|event| {
+        let (MatchEvent::OrderAccepted { contract_id, .. }
+        | MatchEvent::OrderRejected { contract_id, .. }
+        | MatchEvent::TradeExecuted { contract_id, .. }
+        | MatchEvent::OrderCanceled { contract_id, .. }) = event;
+        *contract_id == contract
+    });
+    events
+}
+
 fn describe(event: MatchEvent) -> String {
     match event {
         MatchEvent::OrderAccepted {

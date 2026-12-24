@@ -14,13 +14,15 @@ message ContractRequest {
 
 message Depth {
   uint64 seq = 1;
-  repeated Level bids = 2;
-  repeated Level asks = 3;
+  uint64 timestamp_ns = 2;
+  repeated Level bids = 3;
+  repeated Level asks = 4;
 }
 
 message UpdateBatch {
   uint64 first_seq = 1;
-  repeated Update updates = 2;
+  uint64 timestamp_ns = 2;
+  repeated Update updates = 3;
 }
 
 message Update {
@@ -42,7 +44,6 @@ message Trade {
   Side taker_side = 1;
   sint64 price = 2;
   uint64 qty = 3;
-  uint64 timestamp_ns = 4;
 }
 
 message FillsRequest {

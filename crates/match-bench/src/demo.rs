@@ -142,7 +142,9 @@ pub async fn run(s3_bucket: Option<String>) -> Result<()> {
         ensure!(hash == expected, "state hash mismatch on node {id}");
     }
     let depth = leader.state_machine.depth(CONTRACT);
-    let Depth { seq, bids, asks } = depth.context("missing contract")?;
+    let Depth {
+        seq, bids, asks, ..
+    } = depth.context("missing contract")?;
     ensure!(
         bids == [(99_900, 15, 1)] && asks == [(100_200, 18, 1)],
         "unexpected depth after retry"

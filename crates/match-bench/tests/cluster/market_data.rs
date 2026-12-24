@@ -12,27 +12,28 @@ const WINDOW: u32 = 65_535;
 
 pub(super) type Client = MarketDataClient<Channel>;
 
-fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
-    let mut book = OrderBook::new(1, 64);
+async fn quotes(
+    g: Group<'_>,
+    mq: &MemoryDownstream,
+    contract: u32,
+    commands: &[MatchCommand],
+) -> Vec<PublicMarketEvent> {
+    wait_until!(g.pending() == 0);
+    let reported = reported(mq, contract);
+    let mut book = OrderBook::new(contract, 64);
     book.public.events = Some(vec![]);
+    let mut events = vec![];
     for &cmd in commands {
-        book.execute(cmd, &mut vec![]);
+        book.timestamp_ns = reported[events.len()].timestamp_ns();
+        book.execute(cmd, &mut events);
     }
+    assert_eq!(events, reported);
+    assert_eq!(book.depth(), full(g, contract));
     book.public.events.unwrap()
 }
 
-fn unstamped(events: &[PublicMarketEvent]) -> Vec<PublicMarketEvent> {
-    let mut events = events.to_vec();
-    for event in &mut events {
-        if let PublicMarketEvent::Trade { timestamp_ns, .. } = event {
-            assert!(std::mem::take(timestamp_ns) > 0);
-        }
-    }
-    events
-}
-
 fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
-    let mut seq = full.seq;
+    let (mut seq, mut timestamp_ns) = (full.seq, full.timestamp_ns);
     let mut levels = [full.bids, full.asks].map(|side| {
         let levels = side
             .into_iter()
@@ -42,6 +43,8 @@ fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
     for event in events.iter().filter(|event| event.seq() > full.seq) {
         seq += 1;
         assert_eq!(event.seq(), seq);
+        assert!(event.timestamp_ns() >= timestamp_ns);
+        timestamp_ns = event.timestamp_ns();
         if let PublicMarketEvent::BookLevelDelta {
             side,
             price,
@@ -59,6 +62,7 @@ fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
     });
     Depth {
         seq,
+        timestamp_ns,
         bids: bids.rev().collect(),
         asks: asks.collect(),
     }
@@ -69,6 +73,7 @@ fn total(level: &Level) -> u128 {
 }
 
 fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
+    let timestamp_ns = batch.timestamp_ns;
     let updates = (batch.first_seq..).zip(batch.updates);
     let events = updates.map(|(seq, update)| {
         let (side, level) = match update.kind.unwrap() {
@@ -82,7 +87,7 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
                         proto::Side::Ask => Ask,
                         proto::Side::Unspecified => panic!("missing side"),
                     },
-                    timestamp_ns: trade.timestamp_ns,
+                    timestamp_ns,
                     price: trade.price,
                     qty: trade.qty,
                 };
@@ -90,6 +95,7 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
         };
         PublicMarketEvent::BookLevelDelta {
             seq,
+            timestamp_ns,
             side,
             price: level.price,
             total_qty: total(&level),
@@ -112,12 +118,17 @@ pub(super) async fn dial(n: &MultiRaftNode) -> Client {
 async fn pull(client: &Client, contract_id: u32) -> Result<Depth, Status> {
     let mut client = client.clone();
     let reply = client.get_depth(ContractRequest { contract_id });
-    let proto::Depth { seq, bids, asks } = timeout(WAIT, reply).await.unwrap()?.into_inner();
-    let [bids, asks] = [bids, asks].map(|side| {
+    let book = timeout(WAIT, reply).await.unwrap()?.into_inner();
+    let [bids, asks] = [book.bids, book.asks].map(|side| {
         let levels = side.iter().map(|l| (l.price, total(l), l.order_count));
         levels.collect()
     });
-    Ok(Depth { seq, bids, asks })
+    Ok(Depth {
+        seq: book.seq,
+        timestamp_ns: book.timestamp_ns,
+        bids,
+        asks,
+    })
 }
 
 struct Feed {
@@ -234,10 +245,11 @@ async fn full_books_and_updates_align_and_match_on_every_learner() {
     g.settle(&nodes).await;
 
     let end = full(g, 7);
+    let expected = quotes(g, &mq, 7, &cmds).await;
     assert!((end.asks.iter()).any(|&(_, qty, _)| qty > u128::from(u64::MAX)));
     for (feed, client) in feeds.iter_mut().zip([&left, &right]) {
         feed.until(end.seq).await;
-        assert_eq!(unstamped(&feed.events), quotes(&cmds));
+        assert_eq!(feed.events, expected);
         assert_eq!(pull(client, 7).await.unwrap(), end);
     }
     assert!((joined.iter()).any(|(book, _)| (1..end.seq).contains(&book.seq)));
@@ -251,27 +263,19 @@ async fn full_books_and_updates_align_and_match_on_every_learner() {
         feed.until(1).await;
         assert_eq!(follow(Depth::default(), &feed.events), full(g, 8));
     }
-    let trades = feeds[0].events.iter().filter_map(|event| match *event {
-        PublicMarketEvent::Trade {
+    let before = unix_ns();
+    g.on(7, cancel(1, 2)).await;
+    g.settle(&nodes).await;
+    let now = pull(&left, 7).await.unwrap();
+    assert!((before..=unix_ns()).contains(&now.timestamp_ns));
+    let timestamp_ns = end.timestamp_ns;
+    assert_eq!(
+        Depth {
             timestamp_ns,
-            taker_side,
-            price,
-            qty,
-            ..
-        } => Some((timestamp_ns, taker_side, price, qty)),
-        _ => None,
-    });
-    let reported = mq.snapshot_events().into_iter().filter_map(|e| match e {
-        MatchEvent::TradeExecuted {
-            timestamp_ns,
-            taker_side,
-            price,
-            qty,
-            ..
-        } => Some((timestamp_ns, taker_side, price, qty)),
-        _ => None,
-    });
-    assert!(trades.eq(reported));
+            ..now
+        },
+        end
+    );
     finish(nodes, &mq).await;
 }
 
@@ -299,9 +303,9 @@ async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
     }
     backup.until(30).await;
     let end = full(g, 1);
-    assert_eq!(follow(book, &backup.events), end);
     builder.publish_to(g, last).await;
-    assert_eq!(pull(&main, 1).await.unwrap().seq, 10);
+    assert_eq!(pull(&main, 1).await.unwrap(), book);
+    assert_eq!(follow(book, &backup.events), end);
 
     net.heal(3);
     g.reconnect(3).await;
@@ -358,7 +362,7 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
         tokio::join!(submit(g, 1, &batch), fast.until(end));
         cmds.extend(batch);
     }
-    assert_eq!(unstamped(&fast.events), quotes(&cmds));
+    assert_eq!(fast.events, quotes(g, &mq, 1, &cmds).await);
     assert_eq!(fast.largest, 4_096);
     assert_eq!(slow.end().await, Code::Aborted);
     assert!(slow.last() < fast.last(), "{:?}", slow.last());

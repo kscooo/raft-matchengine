@@ -96,7 +96,6 @@ fn level(price: Price, qty: u128, order_count: u32) -> Level {
 fn update(event: PublicMarketEvent) -> Update {
     let kind = match event {
         PublicMarketEvent::Trade {
-            timestamp_ns,
             taker_side,
             price,
             qty,
@@ -107,7 +106,6 @@ fn update(event: PublicMarketEvent) -> Update {
                 taker_side,
                 price,
                 qty,
-                timestamp_ns,
             })
         }
         PublicMarketEvent::BookLevelDelta {
@@ -162,6 +160,7 @@ fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
 fn update_batch(events: &[PublicMarketEvent]) -> Option<UpdateBatch> {
     Some(UpdateBatch {
         first_seq: events[0].seq(),
+        timestamp_ns: events[0].timestamp_ns(),
         updates: events.iter().copied().map(update).collect(),
     })
 }
@@ -220,12 +219,22 @@ impl MarketData for MarketDataService {
         if sm.leads() {
             return Err(on_leader());
         }
-        let Depth { seq, bids, asks } = sm.depth(id).expect("served contract");
+        let Depth {
+            seq,
+            timestamp_ns,
+            bids,
+            asks,
+        } = sm.depth(id).expect("served contract");
         let [bids, asks] = [bids, asks].map(|side| {
             let levels = side.into_iter();
             levels.map(|(price, qty, n)| level(price, qty, n)).collect()
         });
-        Ok(Response::new(proto::Depth { seq, bids, asks }))
+        Ok(Response::new(proto::Depth {
+            seq,
+            timestamp_ns,
+            bids,
+            asks,
+        }))
     }
 
     async fn subscribe(

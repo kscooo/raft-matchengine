@@ -37,14 +37,7 @@ async fn write_at(n: &MultiRaftNode, timestamp_ns: u64, id: u64) {
 
 async fn times(g: Group<'_>, mq: &MemoryDownstream, contract: u32, ids: &[u64]) -> Vec<u64> {
     wait_until!(g.pending() == 0);
-    let mut events = mq.snapshot_events();
-    events.retain(|event| {
-        let (MatchEvent::OrderAccepted { contract_id, .. }
-        | MatchEvent::OrderRejected { contract_id, .. }
-        | MatchEvent::TradeExecuted { contract_id, .. }
-        | MatchEvent::OrderCanceled { contract_id, .. }) = event;
-        *contract_id == contract
-    });
+    let events = reported(mq, contract);
     let commands: Vec<_> = ids.iter().flat_map(|&id| every_kind(id)).collect();
     assert_eq!(untimed(events.clone()), replay(contract, &commands));
     assert_eq!(events.len(), ids.len() * EVENTS);

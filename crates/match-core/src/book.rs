@@ -155,6 +155,7 @@ impl OrderBook {
         let view = |(&price, l): (&Price, &PriceLevel)| (price, l.total_qty, l.order_count);
         Depth {
             seq: self.public.next_seq - 1,
+            timestamp_ns: self.timestamp_ns,
             bids: bids.iter().rev().map(view).collect(),
             asks: asks.iter().map(view).collect(),
         }
@@ -578,8 +579,10 @@ impl OrderBook {
     }
 
     fn publish_level(&mut self, side: Side, price: Price, level: PriceLevel) {
+        let timestamp_ns = self.timestamp_ns;
         self.public.push(|seq| PublicMarketEvent::BookLevelDelta {
             seq,
+            timestamp_ns,
             side,
             price,
             total_qty: level.total_qty,

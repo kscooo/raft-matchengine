@@ -12,6 +12,7 @@ pub type Qty = u64;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Depth {
     pub seq: SeqId,
+    pub timestamp_ns: u64,
     pub bids: Vec<(Price, u128, u32)>,
     pub asks: Vec<(Price, u128, u32)>,
 }
@@ -293,6 +294,7 @@ pub enum PublicMarketEvent {
     },
     BookLevelDelta {
         seq: SeqId,
+        timestamp_ns: u64,
         side: Side,
         price: Price,
         total_qty: u128,
@@ -306,6 +308,14 @@ impl PublicMarketEvent {
         match *self {
             PublicMarketEvent::Trade { seq, .. }
             | PublicMarketEvent::BookLevelDelta { seq, .. } => seq,
+        }
+    }
+
+    #[inline]
+    pub const fn timestamp_ns(&self) -> u64 {
+        match *self {
+            PublicMarketEvent::Trade { timestamp_ns, .. }
+            | PublicMarketEvent::BookLevelDelta { timestamp_ns, .. } => timestamp_ns,
         }
     }
 }
