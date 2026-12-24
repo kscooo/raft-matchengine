@@ -169,9 +169,11 @@ The gateway supplies trusted timestamps and keeps `order_id` unique within a con
 
 The bitmap size depends on how IDs are spread. For a million IOC orders, sequential IDs take about 0.23 MB, snowflake IDs about 43 MB, and random 64-bit IDs about 254 MB.
 
-### Trade time
+### Event time
 
-The `timestamp_ns` of a trade is the clock of the leader when it writes the log entry. It is replicated with the log, so it is the same on all replicas and in resent messages, and candles are assigned by it. Within a contract it never goes back. If the clock of a new leader is behind, the last time is kept until the clock catches up, so keep the clocks of the voters in sync.
+Every event has a `timestamp_ns`. For a trade it is the match time, which the public trade carries too, and candles are assigned by it. For an accepted, cancelled or rejected order it is the time of that result, unrelated to the creation time the gateway puts on the order.
+
+It is the clock of the leader when it writes the log entry, replicated with the log, so it is the same on all replicas and in resent messages. Events from one log entry share one time, and `seq` gives their order. Within a contract the time never goes back. If the clock of a new leader is behind, the last time is kept until the clock catches up, so keep the clocks of the voters in sync.
 
 ## 4. Observability
 

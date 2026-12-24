@@ -34,7 +34,7 @@ impl EventBatch {
         let batch = proto::EventBatch::decode(payload)?;
         let events = batch.events.into_iter().map(|event| {
             let kind = event.kind.ok_or(DecodeError::Unknown("event"))?;
-            decode_event(event.seq, batch.contract_id, kind)
+            decode_event(event.seq, batch.contract_id, event.timestamp_ns, kind)
         });
         Ok(Self {
             contract_id: batch.contract_id,
@@ -60,8 +60,11 @@ impl BatchEncoder {
     }
 
     pub fn push(&mut self, event: MatchEvent) -> bool {
-        let (seq, kind) = (event.seq(), Some(encode_event(event)));
-        self.append(&proto::Event { seq, kind })
+        self.append(&proto::Event {
+            seq: event.seq(),
+            timestamp_ns: event.timestamp_ns(),
+            kind: Some(encode_event(event)),
+        })
     }
 
     pub fn push_trade(&mut self, event: MatchEvent) -> bool {
@@ -166,12 +169,14 @@ macro_rules! wire_events {
         fn decode_event(
             seq: SeqId,
             contract_id: ContractId,
+            timestamp_ns: u64,
             kind: Kind,
         ) -> Result<MatchEvent, DecodeError> {
             Ok(match kind {
                 $(Kind::$name(e) => MatchEvent::$name {
                     seq,
                     contract_id,
+                    timestamp_ns,
                     $($field: Wire::decode(e.$field)?,)+
                 },)+
             })
@@ -192,7 +197,7 @@ wire_events! {
     OrderRejected { order_id, user_id, reason }
     TradeExecuted {
         maker_order_id, maker_user_id, taker_order_id, taker_user_id, taker_side, price, qty,
-        maker_remaining, timestamp_ns
+        maker_remaining
     }
     OrderCanceled { order_id, user_id, canceled_qty, reason }
 }

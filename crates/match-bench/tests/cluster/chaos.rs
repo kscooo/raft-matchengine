@@ -313,20 +313,12 @@ async fn random_faults_never_change_what_was_matched() {
         let mut book = OrderBook::with_rules(contract, 64, rules.clone());
         while !stream.is_empty() {
             let cmd = load.command(contract, stream);
+            let time = stream[0].timestamp_ns();
+            assert!(time >= book.timestamp_ns);
+            book.timestamp_ns = time;
             let mut model = vec![];
             let trades = book.execute(cmd, &mut model);
             let (actual, rest) = stream.split_at(model.len().min(stream.len()));
-            let time = actual.iter().find_map(|event| match event {
-                MatchEvent::TradeExecuted { timestamp_ns, .. } => Some(*timestamp_ns),
-                _ => None,
-            });
-            assert!(time.is_none_or(|time| time >= book.timestamp_ns));
-            book.timestamp_ns = time.unwrap_or(book.timestamp_ns);
-            for event in &mut model {
-                if let MatchEvent::TradeExecuted { timestamp_ns, .. } = event {
-                    *timestamp_ns = book.timestamp_ns;
-                }
-            }
             assert_eq!(actual, model, "contract {contract}, {cmd:?}");
             executed.insert((contract, book.next_seq - 1), (cmd, trades));
             stream = rest;

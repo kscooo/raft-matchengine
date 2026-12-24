@@ -111,6 +111,7 @@ impl Consumers {
         }
         for (contract, all) in &merged {
             assert!(all.keys().copied().eq(1..=all.len() as u64));
+            assert!(all.values().is_sorted_by_key(|e| e.timestamp_ns()));
             for shard in 0..self.shards {
                 let own = all.values().filter(|e| owned(e, self.shards, shard));
                 let seen = self.reports.get(&(shard, *contract));
@@ -118,7 +119,6 @@ impl Consumers {
             }
             if self.shards > 1 {
                 let trades: Vec<_> = all.values().filter_map(public).collect();
-                assert!(trades.is_sorted_by_key(|trade| trade.timestamp_ns));
                 assert_eq!(self.trades.get(contract), Some(&trades));
             }
         }

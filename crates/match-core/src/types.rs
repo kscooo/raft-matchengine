@@ -221,6 +221,7 @@ pub enum MatchEvent {
     OrderAccepted {
         seq: SeqId,
         contract_id: ContractId,
+        timestamp_ns: u64,
         order_id: OrderId,
         user_id: UserId,
         side: Side,
@@ -230,6 +231,7 @@ pub enum MatchEvent {
     OrderRejected {
         seq: SeqId,
         contract_id: ContractId,
+        timestamp_ns: u64,
         order_id: OrderId,
         user_id: UserId,
         reason: RejectReason,
@@ -250,6 +252,7 @@ pub enum MatchEvent {
     OrderCanceled {
         seq: SeqId,
         contract_id: ContractId,
+        timestamp_ns: u64,
         order_id: OrderId,
         user_id: UserId,
         canceled_qty: Qty,
@@ -265,6 +268,16 @@ impl MatchEvent {
             | MatchEvent::OrderRejected { seq, .. }
             | MatchEvent::TradeExecuted { seq, .. }
             | MatchEvent::OrderCanceled { seq, .. } => seq,
+        }
+    }
+
+    #[inline]
+    pub const fn timestamp_ns(&self) -> u64 {
+        match *self {
+            MatchEvent::OrderAccepted { timestamp_ns, .. }
+            | MatchEvent::OrderRejected { timestamp_ns, .. }
+            | MatchEvent::TradeExecuted { timestamp_ns, .. }
+            | MatchEvent::OrderCanceled { timestamp_ns, .. } => timestamp_ns,
         }
     }
 }

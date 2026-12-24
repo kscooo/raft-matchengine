@@ -169,12 +169,15 @@ impl OrderBook {
         }
         | MatchCommand::CancelOrder { order_id, user_id }) = cmd;
         self.try_execute(cmd, out).unwrap_or_else(|reason| {
-            self.emit(out, |seq, contract_id| MatchEvent::OrderRejected {
-                seq,
-                contract_id,
-                order_id,
-                user_id,
-                reason,
+            self.emit(out, |seq, contract_id, timestamp_ns| {
+                MatchEvent::OrderRejected {
+                    seq,
+                    contract_id,
+                    timestamp_ns,
+                    order_id,
+                    user_id,
+                    reason,
+                }
             });
             0
         })
@@ -325,14 +328,17 @@ impl OrderBook {
             TimeInForce::Ioc => CancelReason::IocRemainder,
             TimeInForce::Gtc | TimeInForce::PostOnly => {
                 if let Some(level) = self.insert(&order) {
-                    self.emit(out, |seq, contract_id| MatchEvent::OrderAccepted {
-                        seq,
-                        contract_id,
-                        order_id: order.order_id,
-                        user_id: order.user_id,
-                        side: order.side,
-                        price: order.price,
-                        resting_qty: order.remaining,
+                    self.emit(out, |seq, contract_id, timestamp_ns| {
+                        MatchEvent::OrderAccepted {
+                            seq,
+                            contract_id,
+                            timestamp_ns,
+                            order_id: order.order_id,
+                            user_id: order.user_id,
+                            side: order.side,
+                            price: order.price,
+                            resting_qty: order.remaining,
+                        }
                     });
                     self.publish_level(order.side, order.price, level);
                     return Ok(trades);
@@ -417,6 +423,7 @@ impl OrderBook {
                     out.push(MatchEvent::OrderCanceled {
                         seq,
                         contract_id,
+                        timestamp_ns,
                         order_id: maker.order_id,
                         user_id: maker.user_id,
                         canceled_qty: maker.remaining,
@@ -543,9 +550,9 @@ impl OrderBook {
     fn emit(
         &mut self,
         out: &mut Vec<MatchEvent>,
-        event: impl FnOnce(SeqId, ContractId) -> MatchEvent,
+        event: impl FnOnce(SeqId, ContractId, u64) -> MatchEvent,
     ) {
-        out.push(event(self.next_seq, self.contract_id));
+        out.push(event(self.next_seq, self.contract_id, self.timestamp_ns));
         self.next_seq += 1;
     }
 
@@ -557,13 +564,16 @@ impl OrderBook {
         reason: CancelReason,
         out: &mut Vec<MatchEvent>,
     ) {
-        self.emit(out, |seq, contract_id| MatchEvent::OrderCanceled {
-            seq,
-            contract_id,
-            order_id,
-            user_id,
-            canceled_qty,
-            reason,
+        self.emit(out, |seq, contract_id, timestamp_ns| {
+            MatchEvent::OrderCanceled {
+                seq,
+                contract_id,
+                timestamp_ns,
+                order_id,
+                user_id,
+                canceled_qty,
+                reason,
+            }
         });
     }
 
