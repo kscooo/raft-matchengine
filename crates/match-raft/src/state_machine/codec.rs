@@ -19,6 +19,7 @@ struct Book {
     rules: ContractRules,
     next_seq: u64,
     next_public_seq: u64,
+    timestamp_ns: u64,
     buckets: u32,
     orders: u32,
 }
@@ -35,6 +36,7 @@ pub(super) fn encode(out: &mut Vec<u8>, state: &State) -> io::Result<()> {
             rules: b.rules.clone(),
             next_seq: b.next_seq,
             next_public_seq: b.next_public_seq,
+            timestamp_ns: b.timestamp_ns,
             buckets: b.recent.len().try_into().map_err(invalid)?,
             orders: b.orders.len().try_into().map_err(invalid)?,
         };
@@ -104,6 +106,7 @@ pub(super) fn decode(body: &[u8]) -> io::Result<State> {
             rules: b.rules,
             next_seq: b.next_seq,
             next_public_seq: b.next_public_seq,
+            timestamp_ns: b.timestamp_ns,
             recent,
             orders,
         };

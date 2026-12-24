@@ -1,15 +1,16 @@
 use bytes::Bytes;
 use match_core::{CancelReason, ContractId, MatchEvent, RejectReason, SeqId, Side};
 use prost::Message;
-use prost::encoding::encoded_len_varint;
+use prost::encoding::message;
 use thiserror::Error;
 
-mod proto {
+pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/exchange.events.v1.rs"));
 }
 use proto::event::Kind;
 
-const MAX_HEADER_BYTES: usize = 50;
+const ITEMS_TAG: u32 = 2;
+const MAX_HEADER_BYTES: usize = 39;
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -22,7 +23,6 @@ pub enum DecodeError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventBatch {
     pub contract_id: ContractId,
-    pub first_seq: SeqId,
     pub leader_term: u64,
     pub first_log_index: u64,
     pub last_log_index: u64,
@@ -32,14 +32,12 @@ pub struct EventBatch {
 impl EventBatch {
     pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
         let batch = proto::EventBatch::decode(payload)?;
-        let events = (batch.first_seq..).zip(batch.events);
-        let events = events.map(|(seq, event)| {
+        let events = batch.events.into_iter().map(|event| {
             let kind = event.kind.ok_or(DecodeError::Unknown("event"))?;
-            decode_event(seq, batch.contract_id, kind)
+            decode_event(event.seq, batch.contract_id, kind)
         });
         Ok(Self {
             contract_id: batch.contract_id,
-            first_seq: batch.first_seq,
             leader_term: batch.leader_term,
             first_log_index: batch.first_log_index,
             last_log_index: batch.last_log_index,
@@ -49,50 +47,71 @@ impl EventBatch {
 }
 
 pub struct BatchEncoder {
-    events: Vec<proto::Event>,
-    bytes: usize,
+    payload: Vec<u8>,
     limit: usize,
 }
 
 impl BatchEncoder {
     pub fn new(limit: usize) -> Self {
         Self {
-            events: Vec::new(),
-            bytes: MAX_HEADER_BYTES,
+            payload: Vec::new(),
             limit,
         }
     }
 
-    pub fn push(&mut self, event: &MatchEvent) -> bool {
-        let kind = Some(encode_event(*event));
-        let event = proto::Event { kind };
-        let len = event.encoded_len();
-        let bytes = self.bytes + 1 + encoded_len_varint(len as u64) + len;
-        if bytes > self.limit && !self.events.is_empty() {
-            return false;
+    pub fn push(&mut self, event: MatchEvent) -> bool {
+        let (seq, kind) = (event.seq(), Some(encode_event(event)));
+        self.append(&proto::Event { seq, kind })
+    }
+
+    pub fn push_trade(&mut self, event: MatchEvent) -> bool {
+        let MatchEvent::TradeExecuted {
+            seq,
+            timestamp_ns,
+            taker_side,
+            price,
+            qty,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        self.append(&proto::Trade {
+            seq,
+            timestamp_ns,
+            taker_side: taker_side.encode(),
+            price,
+            qty,
+        })
+    }
+
+    fn append(&mut self, item: &impl Message) -> bool {
+        let len = self.payload.len();
+        message::encode(ITEMS_TAG, item, &mut self.payload);
+        let fits = len == 0 || self.payload.len() + MAX_HEADER_BYTES <= self.limit;
+        if !fits {
+            self.payload.truncate(len);
         }
-        self.bytes = bytes;
-        self.events.push(event);
-        true
+        fits
     }
 
     pub fn finish(
-        self,
+        mut self,
         contract_id: ContractId,
-        first_seq: SeqId,
         leader_term: u64,
         first_log_index: u64,
         last_log_index: u64,
     ) -> Bytes {
-        let batch = proto::EventBatch {
+        let header = proto::EventBatch {
             contract_id,
-            first_seq,
             leader_term,
             first_log_index,
             last_log_index,
-            events: self.events,
+            events: vec![],
         };
-        batch.encode_to_vec().into()
+        let encoded = header.encode(&mut self.payload);
+        encoded.expect("a Vec grows on demand");
+        self.payload.into()
     }
 }
 
@@ -173,7 +192,7 @@ wire_events! {
     OrderRejected { order_id, user_id, reason }
     TradeExecuted {
         maker_order_id, maker_user_id, taker_order_id, taker_user_id, taker_side, price, qty,
-        maker_remaining
+        maker_remaining, timestamp_ns
     }
     OrderCanceled { order_id, user_id, canceled_qty, reason }
 }

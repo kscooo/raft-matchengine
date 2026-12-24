@@ -41,17 +41,33 @@ Each group has one bounded queue. Every round takes the queued commands, buckets
 
 ### Delivery
 
-Delivery is **at least once**, and consumers deduplicate by `(contract_id, seq)`. Every replica keeps unconfirmed events, but only the leader sends them.
+Delivery is **at least once**, and consumers deduplicate. Every replica keeps unconfirmed events, but only the leader sends them.
 
-- **Merging**　A message holds events of one contract with contiguous `seq`, up to `max_record_bytes`, 900,000 bytes by default. Each contract has at most 5 messages in flight.
-- **Watermark**　It reaches a log entry only after all events up to and including it are acknowledged. One `AdvanceWatermark` is written every 16 batches or 10 ms, and the replicas then release the events.
-- **Resending**　Any failed message ends the whole session. Sending restarts from the first unconfirmed message of every contract, with a delay that doubles from 1 ms to 1 s.
+- **Merging**　A message holds events of one contract with increasing `seq`, up to `max_record_bytes`, 900,000 bytes by default. Each contract has at most 5 messages in flight per topic.
+- **Watermark**　It reaches a log entry only after all events up to and including it are acknowledged on every topic. One `AdvanceWatermark` is written every 16 batches or 10 ms, and the replicas then release the events.
+- **Resending**　Any failed message ends the whole session. Sending restarts from the first unconfirmed message of every contract on every topic, with a delay that doubles from 1 ms to 1 s.
 - **First message alone**　A new session sends its first message alone and opens up to 5 after the ack. Otherwise the first could be rejected after later ones were written, which leaves a gap.
 - **Backlog**　When a group reaches `order_reject_bytes` (1 GiB) of unconfirmed events, new orders return `DownstreamLagging` and cancels still work. At `apply_stall_bytes` (2 GiB) it stops applying its log.
 
-Other systems can implement `DownstreamSink` under three rules: `send` does not block; messages of one contract are written in call order; after a failed message, no later message of the session is written. The format is in [events.proto](./crates/match-events/proto/events.proto).
+Other systems can implement `DownstreamSink` under three rules: `send` does not block; messages of one contract and one `route` are written in call order; after a failed message, no later message of the session is written. The format is in [events.proto](./crates/match-events/proto/events.proto).
 
-**Kafka adapter**　Each group on each voter uses one producer. Each contract always writes to one partition.
+#### Topics
+
+By default everything goes to one topic, which the gateway and the candle service each consume. A sharded gateway is supported with several topics, configured in `Topics`:
+
+| | One topic (default) | Sharded by gateway |
+|---|---|---|
+| `reports` | 1 topic with all events | N topics, number `user_id % N` holds only the events of that user |
+| `trades` | Optional | Required, holds all trades without order IDs or `user_id` |
+| Gateway | Reads all events | Each shard reads only its own topic |
+| Candle service | Reads the same topic and keeps the trades | Reads `trades` |
+
+- **Separate trades**　With shards a trade goes to the gateways of both maker and taker, so trades are spread out and repeated. `trades` is not filtered and holds each trade once, so candles need no merging.
+- **Deduplication and accounting**　Keep the largest `seq` per topic and contract, skip anything not larger, and never share it between topics. A gateway shard books only the side of a trade that belongs to its own users.
+- **Gaps**　With one report topic `seq` is contiguous, and a gap means lost messages. In sharded topics and `trades` it is not contiguous.
+- **Fixed shard count**　Changing N later breaks the order of events of one user, and `Topics` must be the same on all voters. Create some spare topics up front and only reassign them when scaling out.
+
+**Kafka adapter**　Each group on each voter uses one producer. Each contract always writes to the same partition of every topic.
 
 | Setting | Value | Reason |
 |---|---|---|
@@ -67,9 +83,9 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 
 | Interface | Content |
 |---|---|
-| `Subscribe` pushes changes | Public trades, and the current total and order count of each changed price. A count of 0 removes the price |
+| `Subscribe` pushes changes | Public trades with their match time, and the current total and order count of each changed price. A count of 0 removes the price |
 | `GetDepth` returns the full book | All prices, and `seq`, the last market data number included |
-| `SubscribeFills` pushes fills | Fills with the order IDs and `user_id` of both sides, numbered with the `seq` of the MQ events. With a `user_id` only the fills of that user, without one all fills |
+| `SubscribeFills` pushes fills | Fills with the match time and the order IDs and `user_id` of both sides, numbered with the `seq` of the MQ events. With a `user_id` only the fills of that user, without one all fills |
 
 - **Market data numbers**　Each contract is numbered from 1 without gaps, independent of the event `seq`. All nodes use the same numbers, so they continue after a restart or on another node.
 - **Alignment**　Subscribe first, then pull the full book and drop changes numbered up to `seq`. Pull again on a gap.
@@ -152,6 +168,10 @@ The gateway supplies trusted timestamps and keeps `order_id` unique within a con
 **When the result is unknown**, these rejections only say that this attempt did not run, nothing about the original order. First look up `(contract_id, order_id)` in the event stream, at least up to the `last_seq` of the response. Retry unchanged only if the order is still wanted and may run now for the first time, and never replace the timestamp or order ID.
 
 The bitmap size depends on how IDs are spread. For a million IOC orders, sequential IDs take about 0.23 MB, snowflake IDs about 43 MB, and random 64-bit IDs about 254 MB.
+
+### Trade time
+
+The `timestamp_ns` of a trade is the clock of the leader when it writes the log entry. It is replicated with the log, so it is the same on all replicas and in resent messages, and candles are assigned by it. Within a contract it never goes back. If the clock of a new leader is behind, the last time is kept until the clock catches up, so keep the clocks of the voters in sync.
 
 ## 4. Observability
 

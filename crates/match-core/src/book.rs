@@ -112,6 +112,7 @@ impl PublicFeed {
 pub struct OrderBook {
     pub contract_id: ContractId,
     pub next_seq: SeqId,
+    pub timestamp_ns: u64,
     pub public: PublicFeed,
     pub(crate) pool: OrderPool,
     pub(crate) rules: ContractRules,
@@ -131,6 +132,7 @@ impl OrderBook {
         Self {
             contract_id,
             next_seq: 1,
+            timestamp_ns: 0,
             public: PublicFeed {
                 next_seq: 1,
                 events: None,
@@ -409,6 +411,7 @@ impl OrderBook {
                 let slot = level.head;
                 let maker = self.pool.get_mut(slot);
                 let (seq, contract_id) = (self.next_seq, self.contract_id);
+                let timestamp_ns = self.timestamp_ns;
                 self.next_seq += 1;
                 if maker.user_id == order.user_id {
                     out.push(MatchEvent::OrderCanceled {
@@ -428,6 +431,7 @@ impl OrderBook {
                     out.push(MatchEvent::TradeExecuted {
                         seq,
                         contract_id,
+                        timestamp_ns,
                         maker_order_id: maker.order_id,
                         maker_user_id: maker.user_id,
                         taker_order_id: order.order_id,
@@ -439,6 +443,7 @@ impl OrderBook {
                     });
                     self.public.push(|seq| PublicMarketEvent::Trade {
                         seq,
+                        timestamp_ns,
                         taker_side: order.side,
                         price,
                         qty,

@@ -60,7 +60,9 @@ mod process;
 mod relay;
 mod retries;
 mod s3;
+mod shards;
 mod snapshot;
+mod trade_time;
 mod transport;
 
 fn place(order_id: u64, side: Side, price: i64, qty: u64, tif: TimeInForce) -> MatchCommand {
@@ -131,6 +133,19 @@ fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
         book.execute(cmd, &mut events);
     }
     events
+}
+
+fn untimed(mut events: Vec<MatchEvent>) -> Vec<MatchEvent> {
+    for event in &mut events {
+        if let MatchEvent::TradeExecuted { timestamp_ns, .. } = event {
+            assert!(std::mem::take(timestamp_ns) > 0);
+        }
+    }
+    events
+}
+
+fn delivered(mq: &MemoryDownstream) -> Vec<MatchEvent> {
+    untimed(mq.snapshot_events())
 }
 
 fn describe(event: MatchEvent) -> String {

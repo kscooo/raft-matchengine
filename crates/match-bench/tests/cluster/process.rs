@@ -97,7 +97,7 @@ async fn learner_crash_over_grpc() {
     let last = g.send(cmds[2]).await;
     g.confirm(last).await;
     assert_eq!(g.purged(), purged);
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
 
     let mut child = launch(root, &router, &endpoint, first, last).await;
     g.reconnect(2).await;

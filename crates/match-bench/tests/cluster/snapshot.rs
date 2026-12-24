@@ -54,7 +54,7 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     }
     g.raft.write_blank().await.unwrap();
     let hash = g.hash();
-    assert_eq!(mq.snapshot_events(), expected(&cmds[..1]));
+    assert_eq!(delivered(&mq), expected(&cmds[..1]));
     voter.shutdown().await;
     let file = net.file(1, "snapshot.bin");
     let original = std::fs::read(&file).unwrap();
@@ -73,7 +73,7 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     assert_eq!(std::fs::read(file).unwrap(), original);
     g.confirm(last).await;
     assert_eq!(sink.attempts.lock()[0], trade);
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     assert_eq!((g.hash(), g.pending()), (hash, 0));
     finish([voter], &mq).await;
 }
@@ -102,7 +102,7 @@ async fn restarted_learner_publishes_its_last_durable_snapshot_without_new_order
     assert_eq!(service.lock().published, 1);
     assert_eq!(g.stored().await, original);
     assert_eq!((builds(&learner), builds(&voter)), (0, 0));
-    assert_eq!(mq.snapshot_events(), expected(&[order(1, Ask)]));
+    assert_eq!(delivered(&mq), expected(&[order(1, Ask)]));
     finish([voter, learner], &mq).await;
 }
 
@@ -126,7 +126,7 @@ async fn s3_outage_and_corrupted_downloads_do_not_move_the_voter_purge_point() {
         wait_until!(producer.snapshot_index() >= Some(through));
         wait_until!(service.lock().failed_requests > 0);
     }
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     assert_eq!(service.lock().published, 1);
     assert_eq!((g.purged(), g.stored().await), (base, cached.clone()));
     service.lock().corrupt_downloads = true;
@@ -164,7 +164,7 @@ async fn late_upload_from_a_second_learner_cannot_replace_a_newer_recovery_point
     wait_until!(service.lock().stale_uploads == 1);
     assert_eq!(service.lock().published, 2);
     assert_eq!(g.stored().await, fast.stored().await);
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     finish(nodes, &mq).await;
 }
 
@@ -200,7 +200,7 @@ async fn inconsistent_learner_snapshot_keeps_the_last_recovery_point_and_wal() {
     learner.shutdown().await;
 
     assert_eq!(g.send(cmds[1]).await, ahead);
-    wait_until!(mq.snapshot_events() == expected(&cmds));
+    wait_until!(delivered(&mq) == expected(&cmds));
     g.trigger_snapshot().await;
     g.raft.write_blank().await.unwrap();
     assert_eq!(service.lock().published, 1);
@@ -274,7 +274,7 @@ async fn a_rebuilt_cluster_refuses_the_snapshot_left_under_its_prefix() {
     std::fs::remove_file(net.file(1, "snapshot.bin")).unwrap();
     let error = refused(&mut node(1), net.opts(Voter)).await;
     assert!(error.contains("another cluster"), "{error}");
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -554,7 +554,7 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
         let magic = [0x28, 0xb5, 0x2f, 0xfd];
         let at = b.windows(4).position(|w| w == magic).unwrap();
         let mut body = zstd::decode_all(&b[at..]).unwrap();
-        let last = body.len() - 72;
+        let last = body.len() - 80;
         assert_eq!(body[last..last + 8], trade.last_seq.to_le_bytes());
         body[last] ^= 1;
         b.truncate(at);

@@ -60,7 +60,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
         assert_eq!((g.watermark(), g.pending()), (confirmed, 1));
         assert_eq!(g.hash(), live);
     }
-    assert_eq!(mq.snapshot_events(), expected(&cmds[..5]));
+    assert_eq!(delivered(&mq), expected(&cmds[..5]));
 
     follower.elect(false);
     net.isolate(leader.node_id);
@@ -68,7 +68,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     lagging.confirm(trade).await;
     assert_eq!(*sinks[target].attempts.lock(), [trade]);
     assert_eq!(lagging.hash(), live);
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     assert!(trail(&mq).ends_with(&[
         "cancel 1 1 SelfTradePrevention".into(),
         "trade 6x2 1@100 left 0".into()
@@ -78,7 +78,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     net.heal(leader.node_id);
     net.heal(learner.node_id);
     lagging.settle(&nodes).await;
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
 
     leader.elect(false);
     follower.elect(true);
@@ -97,7 +97,7 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     follower.reconnect(lagging.node_id).await;
     follower.settle(&nodes).await;
     assert_eq!(follower.hash(), live);
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     if let Some(service) = service {
         wait_until!(service.lock().failed_requests > 0);
     }
@@ -138,7 +138,7 @@ async fn re_elected_leader_resends_retained_events_without_executing_twice() {
     transfer(b, a).await;
     let fifth = a.send(cmds[5]).await;
     assert_eq!((a.watermark(), a.pending()), (first, 5));
-    assert_eq!(mq.snapshot_events(), expected(&cmds[..1]));
+    assert_eq!(delivered(&mq), expected(&cmds[..1]));
     block(false);
     a.settle(&nodes).await;
     let mut attempts = sinks[0].attempts.lock().clone();
@@ -151,7 +151,7 @@ async fn re_elected_leader_resends_retained_events_without_executing_twice() {
     block(false);
     b.send(cmds[7]).await;
     b.settle(&nodes).await;
-    assert_eq!(mq.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&mq), expected(&cmds));
     for n in &nodes {
         assert_eq!(stats(n).commands_executed, 8);
     }

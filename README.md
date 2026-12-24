@@ -26,8 +26,9 @@ opts.s3_snapshots = Some(S3Snapshots::from_env("matching-snapshots", "cluster-a"
 
 let mut client = ClientConfig::new();
 client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]))?;
-kafka.check_topic(opts.relay_config.max_record_bytes).await?;
+let topics = Topics { reports: vec!["match-events".into()], trades: None };
+let kafka = KafkaDownstream::new(client, topics, BTreeMap::from([(7, 0), (8, 1)]))?;
+kafka.check_topics(opts.relay_config.max_record_bytes).await?;
 
 let mut node = MultiRaftNode::new(1, router);
 node.serve(bind_addr).await?;
@@ -42,8 +43,8 @@ Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_gro
 - **Orders**　`order_id` is unique within a contract, `timestamp_ns` is trusted Unix time in nanoseconds, and retries must be identical, see [order time and deduplication](./DESIGN.md#order-time-and-deduplication).
 - **Groups**　Contracts in one group affect each other. If the partition of one contract is down, the watermark of the whole group stops. Use separate groups for isolation.
 - **Snapshots**　Learners need read and write access to S3, other nodes read only. While S3 or the learner is down, matching continues but the WAL of the voters keeps growing, so monitor the disk.
-- **Consuming events**　Decode with `match_events::EventBatch::decode` and check every event. Process it when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap.
-- **Topic**　3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topic` returns every problem it finds.
+- **Consuming events**　Decode with `match_events::EventBatch::decode` and check every event. Process it when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap. A sharded gateway can use several topics, with the rules in [topics](./DESIGN.md#topics).
+- **Topic**　3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topics` returns every problem it finds.
 - **Market data**　Call `Subscribe`, then `GetDepth`, and repeat both after a disconnect. Market makers receive fills directly through `SubscribeFills`, see [market data](./DESIGN.md#market-data).
 
 ## Benchmarks and further checks

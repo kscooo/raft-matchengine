@@ -1,6 +1,52 @@
 use super::*;
 use match_events::EventBatch;
+use match_raft::Routing;
 use tokio::sync::oneshot;
+
+type Sent = (DownstreamRecord, Option<oneshot::Sender<()>>);
+
+#[derive(Clone)]
+pub(super) struct Manual {
+    routing: Routing,
+    sent: Arc<Mutex<Vec<Sent>>>,
+}
+
+impl Manual {
+    pub fn new(routing: Routing) -> Arc<Self> {
+        let sent = Default::default();
+        Arc::new(Self { routing, sent })
+    }
+
+    pub fn ack(&self, i: usize) {
+        self.sent.lock()[i].1.take().unwrap().send(()).unwrap();
+    }
+
+    pub fn sent(&self) -> usize {
+        self.sent.lock().len()
+    }
+
+    pub fn records(&self) -> Vec<DownstreamRecord> {
+        self.sent.lock().iter().map(|(r, _)| r.clone()).collect()
+    }
+}
+
+impl DownstreamSink for Manual {
+    fn routing(&self) -> Routing {
+        self.routing
+    }
+
+    fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
+        Ok(Box::new(Self::clone(&self)))
+    }
+}
+
+impl DownstreamSession for Manual {
+    fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
+        let (tx, rx) = oneshot::channel();
+        self.sent.lock().push((record, Some(tx)));
+        Box::pin(async move { Ok(rx.await?) })
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
@@ -9,7 +55,7 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
     let [g] = groups(&nodes);
     let sides = [Ask, Bid, Ask, Ask, Bid];
     let cmds: Vec<_> = (1..).zip(sides).map(|(id, side)| order(id, side)).collect();
-    let events = || sink.downstream.snapshot_events();
+    let events = || delivered(&sink.downstream);
     let first = g.send(cmds[0]).await;
     g.confirm(first).await;
 
@@ -41,28 +87,8 @@ async fn failed_head_blocks_later_batches_and_retries_without_new_input() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix() {
-    type Sent = (DownstreamRecord, Option<oneshot::Sender<()>>);
-    #[derive(Clone, Default)]
-    struct Manual(Arc<Mutex<Vec<Sent>>>);
-    impl Manual {
-        fn ack(&self, i: usize) {
-            self.0.lock()[i].1.take().unwrap().send(()).unwrap();
-        }
-    }
-    impl DownstreamSink for Manual {
-        fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
-            Ok(Box::new(Self::clone(&self)))
-        }
-    }
-    impl DownstreamSession for Manual {
-        fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
-            let (tx, rx) = oneshot::channel();
-            self.0.lock().push((record, Some(tx)));
-            Box::pin(async move { Ok(rx.await?) })
-        }
-    }
-    let mq = Arc::new(Manual::default());
-    let sent = || mq.0.lock().len();
+    let mq = Manual::new(Routing::default());
+    let sent = || mq.sent();
     let net = Net::new();
     let nodes = net.start([Voter], plain, |_| mq.clone()).await;
     let [g] = groups(&nodes);
@@ -83,12 +109,12 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
     mq.ack(1);
     g.confirm(logs[3]).await;
     wait_until!(sent() == 7);
-    let records: Vec<_> = mq.0.lock().iter().map(|(r, _)| r.clone()).collect();
+    let records = mq.records();
     let merged = (records[6].first_log_index, records[6].last_log_index);
     assert_eq!(merged, (logs[6], logs[8]));
     let decoded = records.iter().map(|r| EventBatch::decode(&r.payload));
     let events: Vec<_> = decoded.flat_map(|batch| batch.unwrap().events).collect();
-    assert_eq!(events, expected(&cmds));
+    assert_eq!(untimed(events), expected(&cmds));
     (4..7).for_each(|i| mq.ack(i));
     g.confirm(logs[8]).await;
     assert_eq!(g.pending(), 0);
@@ -134,7 +160,7 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
     cmds.push(order(4, Bid));
     let last = g.send(order(4, Bid)).await;
     g.confirm(last).await;
-    assert_eq!(sink.downstream.snapshot_events(), expected(&cmds));
+    assert_eq!(delivered(&sink.downstream), expected(&cmds));
     let rejected = stats().downstream_lagging_rejected;
     assert_eq!((rejected, stats().write_errors), (1, 0));
     finish(nodes, &sink.downstream).await;

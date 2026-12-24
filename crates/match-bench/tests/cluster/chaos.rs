@@ -2,24 +2,29 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
 use match_core::CancelReason;
-use match_raft::CommandBatcher;
 use match_raft::network::{Lane, PeerInfo, Rpc};
+use match_raft::{CommandBatcher, Routing};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom, thread_rng};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
+use super::shards::Consumers;
 use super::*;
 
 type Key = (u32, u64);
 
 struct Flaky {
-    mq: Arc<MemoryDownstream>,
+    mq: Mutex<Consumers>,
     down: AtomicBool,
 }
 
 struct FlakySession(Arc<Flaky>, bool);
 
 impl DownstreamSink for Flaky {
+    fn routing(&self) -> Routing {
+        self.mq.lock().routing()
+    }
+
     fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
         Ok(Box::new(FlakySession(self, false)))
     }
@@ -28,10 +33,11 @@ impl DownstreamSink for Flaky {
 impl DownstreamSession for FlakySession {
     fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
         let Self(sink, failed) = self;
-        *failed = *failed
-            || sink.down.load(SeqCst)
-            || sink.mq.deliver(&record).is_err()
-            || thread_rng().gen_ratio(1, 300);
+        *failed = *failed || sink.down.load(SeqCst);
+        if !*failed {
+            sink.mq.lock().read(record.route, &record.payload);
+            *failed = thread_rng().gen_ratio(1, 300);
+        }
         let (failed, delay) = (*failed, thread_rng().gen_range(0..4));
         Box::pin(async move {
             sleep(Duration::from_millis(delay)).await;
@@ -155,12 +161,12 @@ async fn random_faults_never_change_what_was_matched() {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.parse().unwrap());
     let seed = env("MATCH_E2E_CHAOS_SEED").unwrap_or_else(rand::random);
     let rounds = env("MATCH_E2E_CHAOS_ROUNDS").unwrap_or(1);
-    println!("seed {seed}");
     let mut rng = StdRng::seed_from_u64(seed);
+    let shards = if rng.r#gen() { 1 } else { 3 };
+    println!("seed {seed}, {shards} report topics");
     let net = Net::with(&s3::mock().await.0);
-    let mq = MemoryDownstream::new();
     let sink = Arc::new(Flaky {
-        mq: mq.clone(),
+        mq: Mutex::new(Consumers::new(shards)),
         down: AtomicBool::new(false),
     });
     let rules = ContractRules {
@@ -286,10 +292,16 @@ async fn random_faults_never_change_what_was_matched() {
     sleep(Duration::from_millis(300)).await;
     wait_until!(leader(&nodes).is_some());
     let last = group(&nodes[leader(&nodes).unwrap()]);
+    for contract in [1, 2] {
+        for (id, side, price) in [(1, Ask, 2_000), (2, Bid, 3_000)] {
+            let cmd = at(unix_ns(), by_user(100 + id, place(id, side, price, 1, Gtc)));
+            load.orders.lock().insert((contract, id), cmd);
+            last.on(contract, cmd).await;
+        }
+    }
     last.settle(&nodes).await;
 
-    mq.assert_contiguous_no_gaps().unwrap();
-    let events = mq.snapshot_events();
+    let events = sink.mq.lock().check();
     let second = events.iter().rposition(|e| e.seq() == 1).unwrap();
     let info = nodes[0]
         .router
@@ -304,6 +316,17 @@ async fn random_faults_never_change_what_was_matched() {
             let mut model = vec![];
             let trades = book.execute(cmd, &mut model);
             let (actual, rest) = stream.split_at(model.len().min(stream.len()));
+            let time = actual.iter().find_map(|event| match event {
+                MatchEvent::TradeExecuted { timestamp_ns, .. } => Some(*timestamp_ns),
+                _ => None,
+            });
+            assert!(time.is_none_or(|time| time >= book.timestamp_ns));
+            book.timestamp_ns = time.unwrap_or(book.timestamp_ns);
+            for event in &mut model {
+                if let MatchEvent::TradeExecuted { timestamp_ns, .. } = event {
+                    *timestamp_ns = book.timestamp_ns;
+                }
+            }
             assert_eq!(actual, model, "contract {contract}, {cmd:?}");
             executed.insert((contract, book.next_seq - 1), (cmd, trades));
             stream = rest;
@@ -316,7 +339,8 @@ async fn random_faults_never_change_what_was_matched() {
         let done = executed.get(&(key.0, reply.last_seq));
         assert_eq!(done, Some(&(*cmd, reply.trades_executed)), "{reply:?}");
     }
-    let (commands, trades) = (executed.len(), only("trade", &mq).len());
+    let trades = |e: &&MatchEvent| matches!(e, MatchEvent::TradeExecuted { .. });
+    let (commands, trades) = (executed.len(), events.iter().filter(trades).count());
     println!(
         "{commands} commands, {trades} trades, {} replies",
         replies.len()

@@ -55,11 +55,13 @@ impl Fills {
                 price,
                 qty,
                 maker_remaining,
+                timestamp_ns,
                 ..
             } = fill;
             MatchEvent::TradeExecuted {
                 seq,
                 contract_id,
+                timestamp_ns,
                 maker_order_id,
                 maker_user_id,
                 taker_order_id,

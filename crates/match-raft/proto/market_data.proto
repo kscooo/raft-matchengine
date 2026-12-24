@@ -42,6 +42,7 @@ message Trade {
   Side taker_side = 1;
   sint64 price = 2;
   uint64 qty = 3;
+  uint64 timestamp_ns = 4;
 }
 
 message FillsRequest {
@@ -64,6 +65,7 @@ message Fill {
   sint64 price = 7;
   uint64 qty = 8;
   uint64 maker_remaining = 9;
+  uint64 timestamp_ns = 10;
 }
 
 enum Side {

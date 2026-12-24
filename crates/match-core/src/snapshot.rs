@@ -30,6 +30,7 @@ pub struct OrderBookSnapshot {
     pub contract_id: ContractId,
     pub next_seq: SeqId,
     pub next_public_seq: SeqId,
+    pub timestamp_ns: u64,
     pub orders: Vec<SnapshotOrder>,
 }
 
@@ -77,6 +78,7 @@ impl OrderBook {
             contract_id: self.contract_id,
             next_seq: self.next_seq,
             next_public_seq: self.public.next_seq,
+            timestamp_ns: self.timestamp_ns,
             orders,
         }
     }
@@ -92,6 +94,7 @@ impl OrderBook {
         book.recent = snap.recent.clone();
         book.next_seq = snap.next_seq;
         book.public.next_seq = snap.next_public_seq;
+        book.timestamp_ns = snap.timestamp_ns;
         for order in &snap.orders {
             book.insert(order)?;
         }
@@ -108,6 +111,7 @@ impl OrderBook {
             self.contract_id,
             self.next_seq,
             self.public.next_seq,
+            self.timestamp_ns,
             r.tick_size,
             r.qty_step,
             r.min_qty

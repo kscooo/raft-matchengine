@@ -185,6 +185,7 @@ pub enum RaftPayload {
     Batch {
         contract_id: ContractId,
         config_id: [u8; 32],
+        timestamp_ns: u64,
         commands: Vec<MatchCommand>,
     },
     AdvanceWatermark {
@@ -236,6 +237,7 @@ pub enum MatchEvent {
     TradeExecuted {
         seq: SeqId,
         contract_id: ContractId,
+        timestamp_ns: u64,
         maker_order_id: OrderId,
         maker_user_id: UserId,
         taker_order_id: OrderId,
@@ -271,6 +273,7 @@ impl MatchEvent {
 pub enum PublicMarketEvent {
     Trade {
         seq: SeqId,
+        timestamp_ns: u64,
         taker_side: Side,
         price: Price,
         qty: Qty,

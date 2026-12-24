@@ -26,8 +26,9 @@ opts.s3_snapshots = Some(S3Snapshots::from_env("matching-snapshots", "cluster-a"
 
 let mut client = ClientConfig::new();
 client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let kafka = KafkaDownstream::new(client, "match-events", BTreeMap::from([(7, 0), (8, 1)]))?;
-kafka.check_topic(opts.relay_config.max_record_bytes).await?;
+let topics = Topics { reports: vec!["match-events".into()], trades: None };
+let kafka = KafkaDownstream::new(client, topics, BTreeMap::from([(7, 0), (8, 1)]))?;
+kafka.check_topics(opts.relay_config.max_record_bytes).await?;
 
 let mut node = MultiRaftNode::new(1, router);
 node.serve(bind_addr).await?;
@@ -42,8 +43,8 @@ let reply = batcher.submit(7, command).await?;
 - **下单**　`order_id` 在合约内唯一，`timestamp_ns` 是可信的 Unix 纳秒时间，重试必须原样重发，见[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
 - **分组**　同组合约互相影响，一个合约的分区不可用时，整组的水位停止推进。需要隔离时分到不同的组。
 - **快照**　Learner 需要 S3 读写权限，其他节点只读。S3 或 Learner 离线时撮合照常，但投票节点的 WAL 会持续增长，需要监控磁盘。
-- **消费回报**　用 `match_events::EventBatch::decode` 解码后逐条判断。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。
-- **主题**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topic` 会返回全部不合格项。
+- **消费回报**　用 `match_events::EventBatch::decode` 解码后逐条判断。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。柜台分片时可以写多个 topic，规则见[写入的 topic](./DESIGN.zh-CN.md#写入的-topic)。
+- **主题**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topics` 会返回全部不合格项。
 - **行情**　先 `Subscribe` 再 `GetDepth`，断开后重做一遍。做市商用 `SubscribeFills` 直接收成交，见[行情](./DESIGN.zh-CN.md#行情)。
 
 ## 压测和更多验证

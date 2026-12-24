@@ -21,6 +21,16 @@ fn quotes(commands: &[MatchCommand]) -> Vec<PublicMarketEvent> {
     book.public.events.unwrap()
 }
 
+fn unstamped(events: &[PublicMarketEvent]) -> Vec<PublicMarketEvent> {
+    let mut events = events.to_vec();
+    for event in &mut events {
+        if let PublicMarketEvent::Trade { timestamp_ns, .. } = event {
+            assert!(std::mem::take(timestamp_ns) > 0);
+        }
+    }
+    events
+}
+
 fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
     let mut seq = full.seq;
     let mut levels = [full.bids, full.asks].map(|side| {
@@ -72,6 +82,7 @@ fn decode(batch: UpdateBatch) -> Vec<PublicMarketEvent> {
                         proto::Side::Ask => Ask,
                         proto::Side::Unspecified => panic!("missing side"),
                     },
+                    timestamp_ns: trade.timestamp_ns,
                     price: trade.price,
                     qty: trade.qty,
                 };
@@ -226,7 +237,7 @@ async fn full_books_and_updates_align_and_match_on_every_learner() {
     assert!((end.asks.iter()).any(|&(_, qty, _)| qty > u128::from(u64::MAX)));
     for (feed, client) in feeds.iter_mut().zip([&left, &right]) {
         feed.until(end.seq).await;
-        assert_eq!(feed.events, quotes(&cmds));
+        assert_eq!(unstamped(&feed.events), quotes(&cmds));
         assert_eq!(pull(client, 7).await.unwrap(), end);
     }
     assert!((joined.iter()).any(|(book, _)| (1..end.seq).contains(&book.seq)));
@@ -242,20 +253,22 @@ async fn full_books_and_updates_align_and_match_on_every_learner() {
     }
     let trades = feeds[0].events.iter().filter_map(|event| match *event {
         PublicMarketEvent::Trade {
+            timestamp_ns,
             taker_side,
             price,
             qty,
             ..
-        } => Some((taker_side, price, qty)),
+        } => Some((timestamp_ns, taker_side, price, qty)),
         _ => None,
     });
     let reported = mq.snapshot_events().into_iter().filter_map(|e| match e {
         MatchEvent::TradeExecuted {
+            timestamp_ns,
             taker_side,
             price,
             qty,
             ..
-        } => Some((taker_side, price, qty)),
+        } => Some((timestamp_ns, taker_side, price, qty)),
         _ => None,
     });
     assert!(trades.eq(reported));
@@ -345,7 +358,7 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
         tokio::join!(submit(g, 1, &batch), fast.until(end));
         cmds.extend(batch);
     }
-    assert_eq!(fast.events, quotes(&cmds));
+    assert_eq!(unstamped(&fast.events), quotes(&cmds));
     assert_eq!(fast.largest, 4_096);
     assert_eq!(slow.end().await, Code::Aborted);
     assert!(slow.last() < fast.last(), "{:?}", slow.last());

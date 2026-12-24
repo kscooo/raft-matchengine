@@ -20,7 +20,7 @@ pub use multi_raft::{
 pub use network::GrpcRouter;
 pub use relay::{
     DeliveryFuture, DownstreamRecord, DownstreamSession, DownstreamSink, MemoryDownstream,
-    NoopDownstream, RelayConfig,
+    NoopDownstream, RelayConfig, Route, Routing,
 };
 pub use state_machine::{MatchStateMachine, NodeRole};
 pub use storage::s3::S3Snapshots;

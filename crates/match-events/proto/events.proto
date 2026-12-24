@@ -4,19 +4,35 @@ package exchange.events.v1;
 
 message EventBatch {
   uint32 contract_id = 1;
-  uint64 first_seq = 2;
+  repeated Event events = 2;
   uint64 leader_term = 3;
   uint64 first_log_index = 4;
   uint64 last_log_index = 5;
-  repeated Event events = 6;
+}
+
+message TradeBatch {
+  uint32 contract_id = 1;
+  repeated Trade trades = 2;
+  uint64 leader_term = 3;
+  uint64 first_log_index = 4;
+  uint64 last_log_index = 5;
+}
+
+message Trade {
+  uint64 seq = 1;
+  uint64 timestamp_ns = 2;
+  Side taker_side = 3;
+  sint64 price = 4;
+  uint64 qty = 5;
 }
 
 message Event {
+  uint64 seq = 1;
   oneof kind {
-    OrderAccepted order_accepted = 1;
-    OrderRejected order_rejected = 2;
-    TradeExecuted trade_executed = 3;
-    OrderCanceled order_canceled = 4;
+    OrderAccepted order_accepted = 2;
+    OrderRejected order_rejected = 3;
+    TradeExecuted trade_executed = 4;
+    OrderCanceled order_canceled = 5;
   }
 }
 
@@ -43,6 +59,7 @@ message TradeExecuted {
   sint64 price = 6;
   uint64 qty = 7;
   uint64 maker_remaining = 8;
+  uint64 timestamp_ns = 9;
 }
 
 message OrderCanceled {

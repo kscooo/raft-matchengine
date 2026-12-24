@@ -53,6 +53,11 @@ impl Default for BatcherConfig {
     }
 }
 
+fn unix_time() -> Duration {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default()
+}
+
 type Reply = oneshot::Sender<Result<RaftResponse, BatcherError>>;
 
 struct PendingCmd {
@@ -119,12 +124,14 @@ impl GroupWriter {
         }
         metrics.batch_size.record(count);
         metrics.entries_per_batch.record(batches.len() as u64);
+        let timestamp_ns = unix_time().as_nanos() as u64;
         let batches = batches
             .into_iter()
             .map(|(contract_id, (commands, replies))| {
                 let batch = RaftPayload::Batch {
                     contract_id,
                     config_id: self.config_id,
+                    timestamp_ns,
                     commands,
                 };
                 (batch, replies)
@@ -211,9 +218,7 @@ impl CommandBatcher {
         if let MatchCommand::PlaceLimit { timestamp_ns, .. }
         | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
         {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let limit = now.unwrap_or_default() + MAX_CLOCK_SKEW;
-            if Duration::from_nanos(timestamp_ns) > limit {
+            if Duration::from_nanos(timestamp_ns) > unix_time() + MAX_CLOCK_SKEW {
                 metrics.future_timestamp_rejected.add(1);
                 return Err(BatcherError::FutureTimestamp);
             }

@@ -283,6 +283,7 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
     let batch = RaftPayload::Batch {
         contract_id: 7,
         config_id: [0; 32],
+        timestamp_ns: 0,
         commands: vec![cancel(u64::MAX, u64::MAX); 1 << 19],
     };
     let id = LogId::new(*vote.leader_id(), 0);
@@ -338,6 +339,7 @@ async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
         let batch = RaftPayload::Batch {
             contract_id: 1,
             config_id,
+            timestamp_ns: 0,
             commands: vec![cancel(u64::MAX, u64::MAX); 1 << 14],
         };
         leader.raft.client_write(batch).await.unwrap();

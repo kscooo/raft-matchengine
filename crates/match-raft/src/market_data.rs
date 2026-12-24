@@ -96,6 +96,7 @@ fn level(price: Price, qty: u128, order_count: u32) -> Level {
 fn update(event: PublicMarketEvent) -> Update {
     let kind = match event {
         PublicMarketEvent::Trade {
+            timestamp_ns,
             taker_side,
             price,
             qty,
@@ -106,6 +107,7 @@ fn update(event: PublicMarketEvent) -> Update {
                 taker_side,
                 price,
                 qty,
+                timestamp_ns,
             })
         }
         PublicMarketEvent::BookLevelDelta {
@@ -128,6 +130,7 @@ fn update(event: PublicMarketEvent) -> Update {
 fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
     let MatchEvent::TradeExecuted {
         seq,
+        timestamp_ns,
         maker_order_id,
         maker_user_id,
         taker_order_id,
@@ -152,6 +155,7 @@ fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
         price,
         qty,
         maker_remaining,
+        timestamp_ns,
     })
 }
 

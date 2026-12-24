@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, ready};
 use futures::stream::{FuturesUnordered, StreamExt};
-use match_core::{ContractId, MatchEvent, RaftPayload, SeqId};
+use match_core::{ContractId, MatchEvent, RaftPayload, SeqId, UserId};
 use match_events::{BatchEncoder, EventBatch};
 use openraft::async_runtime::WatchReceiver;
 use openraft::impls::ProgressResponder;
@@ -26,8 +27,54 @@ const MAX_IN_FLIGHT: usize = 5;
 const MIN_RETRY_DELAY: Duration = Duration::from_millis(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Route {
+    Reports { shard: u64 },
+    Trades,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Routing {
+    pub report_shards: NonZeroU64,
+    pub trades: bool,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            report_shards: NonZeroU64::MIN,
+            trades: false,
+        }
+    }
+}
+
+impl Routing {
+    fn routes(self) -> impl Iterator<Item = Route> {
+        let reports = (0..self.report_shards.get()).map(|shard| Route::Reports { shard });
+        reports.chain(self.trades.then_some(Route::Trades))
+    }
+
+    fn sends(self, event: &MatchEvent, route: Route) -> bool {
+        let Route::Reports { shard } = route else {
+            return matches!(event, MatchEvent::TradeExecuted { .. });
+        };
+        let owns = |user: UserId| user % self.report_shards == shard;
+        match *event {
+            MatchEvent::TradeExecuted {
+                maker_user_id,
+                taker_user_id,
+                ..
+            } => owns(maker_user_id) || owns(taker_user_id),
+            MatchEvent::OrderAccepted { user_id, .. }
+            | MatchEvent::OrderRejected { user_id, .. }
+            | MatchEvent::OrderCanceled { user_id, .. } => owns(user_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownstreamRecord {
+    pub route: Route,
     pub contract_id: ContractId,
     pub leader_term: u64,
     pub first_log_index: u64,
@@ -42,6 +89,10 @@ pub type DeliveryFuture = BoxFuture<'static, Result<()>>;
 pub trait DownstreamSink: Send + Sync + 'static {
     fn supports(&self, _contract_id: ContractId) -> bool {
         true
+    }
+
+    fn routing(&self) -> Routing {
+        Routing::default()
     }
 
     fn open(self: Arc<Self>, group_id: GroupId) -> Result<Box<dyn DownstreamSession>>;
@@ -259,34 +310,42 @@ impl Lane {
         if self.established { MAX_IN_FLIGHT } else { 1 }
     }
 
-    fn seal(&mut self, limit: usize) -> Option<DownstreamRecord> {
+    fn seal(&mut self, routing: Routing, route: Route, limit: usize) -> Option<DownstreamRecord> {
         let first = self.queue.front()?;
-        let seq = first.events[self.offset].seq();
         let mut record = DownstreamRecord {
+            route,
             contract_id: first.contract_id,
             leader_term: first.leader_term,
             first_log_index: first.log_index,
             last_log_index: first.log_index,
-            first_seq: seq,
-            last_seq: seq,
+            first_seq: 0,
+            last_seq: 0,
             payload: Bytes::new(),
         };
         let mut encoder = BatchEncoder::new(limit);
         'fill: while let Some(batch) = self.queue.front() {
-            for event in &batch.events[self.offset..] {
-                if !encoder.push(event) {
-                    break 'fill;
+            for &event in &batch.events[self.offset..] {
+                if routing.sends(&event, route) {
+                    let fits = match route {
+                        Route::Reports { .. } => encoder.push(event),
+                        Route::Trades => encoder.push_trade(event),
+                    };
+                    if !fits {
+                        break 'fill;
+                    }
+                    record.last_log_index = batch.log_index;
+                    record.last_seq = event.seq();
+                    if record.first_seq == 0 {
+                        record.first_seq = record.last_seq;
+                    }
                 }
                 self.offset += 1;
-                record.last_log_index = batch.log_index;
-                record.last_seq = event.seq();
             }
             self.queue.pop_front();
             self.offset = 0;
         }
         record.payload = encoder.finish(
             record.contract_id,
-            record.first_seq,
             record.leader_term,
             record.first_log_index,
             record.last_log_index,
@@ -295,15 +354,16 @@ impl Lane {
     }
 }
 
+type LaneId = (ContractId, Route);
+
 struct Unconfirmed {
     log_index: u64,
-    contract_id: ContractId,
-    last_seq: SeqId,
+    ends: Vec<(LaneId, SeqId)>,
     bytes: u64,
 }
 
 struct Delivery {
-    contract_id: ContractId,
+    lane: LaneId,
     last_seq: SeqId,
     sent_ns: u64,
     result: Result<()>,
@@ -311,12 +371,13 @@ struct Delivery {
 
 struct Relay {
     sink: Arc<dyn DownstreamSink>,
+    routing: Routing,
     backlog: Arc<Backlog>,
     ack: watch::Sender<Acknowledged>,
     confirmed: Acknowledged,
     session: Option<Box<dyn DownstreamSession>>,
     deliveries: FuturesUnordered<BoxFuture<'static, Delivery>>,
-    lanes: BTreeMap<ContractId, Lane>,
+    lanes: BTreeMap<LaneId, Lane>,
     unconfirmed: VecDeque<Unconfirmed>,
     retry_at: Option<Instant>,
     retry_delay: Duration,
@@ -369,14 +430,21 @@ impl Relay {
             self.discard();
             self.confirmed.term = batch.leader_term;
         }
+        let mut ends = Vec::new();
+        for route in self.routing.routes() {
+            let mut events = batch.events.iter().rev();
+            if let Some(last) = events.find(|event| self.routing.sends(event, route)) {
+                let lane = (batch.contract_id, route);
+                ends.push((lane, last.seq()));
+                let lane = self.lanes.entry(lane).or_default();
+                lane.queue.push_back(batch.clone());
+            }
+        }
         self.unconfirmed.push_back(Unconfirmed {
             log_index: batch.log_index,
-            contract_id: batch.contract_id,
-            last_seq: batch.events[batch.events.len() - 1].seq(),
+            ends,
             bytes: batch.bytes(),
         });
-        let lane = self.lanes.entry(batch.contract_id).or_default();
-        lane.queue.push_back(batch);
     }
 
     fn send_next(&mut self) -> bool {
@@ -384,12 +452,13 @@ impl Relay {
             return false;
         };
         let mut sent = false;
-        for (&contract_id, lane) in &mut self.lanes {
+        for (&id, lane) in &mut self.lanes {
             if lane.sent == lane.window() {
                 continue;
             }
             if lane.sent == lane.records.len() {
-                let Some(record) = lane.seal(self.backlog.config.max_record_bytes) else {
+                let limit = self.backlog.config.max_record_bytes;
+                let Some(record) = lane.seal(self.routing, id.1, limit) else {
                     continue;
                 };
                 lane.records.push_back((record, false));
@@ -399,7 +468,7 @@ impl Relay {
             sent = true;
             let (last_seq, sent_ns) = (record.last_seq, monotonic_ns());
             let delivery = session.send(record).map(move |result| Delivery {
-                contract_id,
+                lane: id,
                 last_seq,
                 sent_ns,
                 result,
@@ -416,7 +485,7 @@ impl Relay {
         let metrics = &self.backlog.observer.metrics;
         metrics.relay_deliver_ns.record_since(delivery.sent_ns);
         self.retry_delay = MIN_RETRY_DELAY;
-        let lane = self.lanes.get_mut(&delivery.contract_id);
+        let lane = self.lanes.get_mut(&delivery.lane);
         let lane = lane.expect("lane with a record in flight");
         lane.established = true;
         for (record, acked) in &mut lane.records {
@@ -429,7 +498,7 @@ impl Relay {
         }
         let mut released = 0;
         while let Some(batch) = self.unconfirmed.front()
-            && batch.last_seq <= self.lanes[&batch.contract_id].acked_seq
+            && (batch.ends.iter()).all(|(lane, seq)| *seq <= self.lanes[lane].acked_seq)
         {
             self.confirmed.log_index = batch.log_index;
             self.confirmed.batches += 1;
@@ -528,6 +597,7 @@ pub(crate) async fn relay(
 ) {
     let (tx, ack) = watch::channel(Acknowledged::default());
     let relay = Relay {
+        routing: sink.routing(),
         sink,
         backlog: backlog.clone(),
         ack: tx,

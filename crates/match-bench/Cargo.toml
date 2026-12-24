@@ -31,6 +31,7 @@ bincode.workspace = true
 match-kafka.workspace = true
 match-events.workspace = true
 object_store.workspace = true
+prost.workspace = true
 rdkafka.workspace = true
 rmp-serde.workspace = true
 sha2.workspace = true

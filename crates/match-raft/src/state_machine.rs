@@ -229,11 +229,13 @@ impl MatchStateMachine {
         inner: &mut Inner,
         index: u64,
         contract_id: ContractId,
+        timestamp_ns: u64,
         commands: &[MatchCommand],
     ) -> (Vec<RaftResponse>, Option<DownstreamBatch>) {
         let start_ns = monotonic_ns();
         let book = inner.books.get_mut(&contract_id);
         let book = book.expect("validated contract");
+        book.timestamp_ns = book.timestamp_ns.max(timestamp_ns);
         let events = &mut inner.event_buf;
         events.clear();
         let feeds = inner.feeds.entry(contract_id).or_default();
@@ -321,8 +323,8 @@ impl MatchStateMachine {
             EntryPayload::Normal(RaftPayload::Batch {
                 contract_id,
                 config_id,
+                timestamp_ns,
                 commands,
-                ..
             }) => {
                 if config_id != self.config_id || !self.rules.contains_key(&contract_id) {
                     return Err(invalid("contract or group config mismatch"));
@@ -332,7 +334,8 @@ impl MatchStateMachine {
                     metrics.commit_to_apply_ns.record_since(start_ns);
                 }
                 let batch;
-                (responses, batch) = self.execute(inner, index, contract_id, &commands);
+                (responses, batch) =
+                    self.execute(inner, index, contract_id, timestamp_ns, &commands);
                 inner.pending.extend(batch.clone());
                 downstream.extend(batch.filter(|_| term.is_some()));
             }
