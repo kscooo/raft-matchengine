@@ -160,7 +160,7 @@ flowchart TB
 |---|---|
 | 价格不变，总数量不增加 | 原地修改，保留排队位置 |
 | 改价或加量 | 排到该价位的队尾。新价格能成交时立即成交，`PostOnly` 单则返回 `PostOnlyWouldCross` |
-| 新的总数量不大于已成交量 | 撤销剩余，回报为 `OrderCanceled` |
+| 新的总数量不大于已成交量 | 撤销剩余，不检查价格和数量，回报为 `OrderCanceled` |
 | 订单不在簿上 | `OrderNotFound` |
 
 - **被拒绝**　原订单不变，也不丢排队位置。价格和数量按 `ContractRules` 检查，数量看总数量。

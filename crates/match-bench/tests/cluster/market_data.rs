@@ -289,6 +289,7 @@ async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
     let (main, spare) = (dial(&nodes[2]).await, dial(&nodes[3]).await);
     let mut feed = Feed::open(&main, 1).await.unwrap();
     let mut backup = Feed::open(&spare, 1).await.unwrap();
+    let mut fills = Fills::open(&main, 1, None).await.unwrap();
     for id in 1..=10 {
         g.send(gtc(id, Bid, 100 + id as i64, 1)).await;
     }
@@ -309,7 +310,7 @@ async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
 
     net.heal(3);
     g.reconnect(3).await;
-    assert_eq!(feed.end().await, Code::Aborted);
+    assert_eq!([feed.end().await, fills.end().await], [Code::Aborted; 2]);
     assert_eq!(feed.last(), Some(10));
     wait_until!(dedicated.snapshot_index() >= Some(last));
     let mut feed = Feed::open(&main, 1).await.unwrap();

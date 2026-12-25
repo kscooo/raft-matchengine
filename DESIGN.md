@@ -160,7 +160,7 @@ Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one pr
 |---|---|
 | Same price, total quantity not raised | Changed in place, keeps its place in the queue |
 | New price or larger quantity | Goes to the back of the queue at its price. It trades at once if the price crosses, or returns `PostOnlyWouldCross` for a `PostOnly` order |
-| New total not above the filled quantity | The rest is cancelled, reported as `OrderCanceled` |
+| New total not above the filled quantity | The rest is cancelled without checking price or quantity, reported as `OrderCanceled` |
 | Order not in the book | `OrderNotFound` |
 
 - **Rejections**　The original order stays unchanged and keeps its place. Price and quantity are checked against `ContractRules`, using the total quantity.

@@ -185,3 +185,29 @@ async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
     assert_eq!(feeds[0].events, delivered);
     finish(nodes, &mq).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_whose_only_fill_ends_a_huge_sweep_still_gets_it() {
+    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let roles = [Voter, MarketDataLearner];
+    let nodes = net.start(roles, plain, |_| mq.clone()).await;
+    let [g, _] = groups(&nodes);
+    let asks = (1..=4_097).map(|id| g.check(order(id, Ask), None, 0));
+    futures::future::join_all(asks).await;
+    g.settle(&nodes).await;
+    let client = dial(&nodes[1]).await;
+    let mut all = Fills::open(&client, 1, None).await.unwrap();
+    let mut last = Fills::open(&client, 1, Some(4_097)).await.unwrap();
+
+    let sweep = place(9_000, Bid, 100, 4_097, Ioc);
+    g.check(sweep, None, 4_097).await;
+    all.next().await.unwrap();
+    assert_eq!(all.events.len(), 4_096);
+    all.until(4_097).await;
+    last.until(1).await;
+    assert_eq!(describe(last.events[0]), "trade 9000x4097 1@100 left 0");
+    assert_eq!(last.events, all.events[4_096..]);
+    g.settle(&nodes).await;
+    assert_eq!(all.events, trades(&mq.snapshot_events(), 1, ..));
+    finish(nodes, &mq).await;
+}
