@@ -54,6 +54,7 @@ mod election;
 mod event_time;
 mod fills;
 mod groups;
+mod invariants;
 mod kafka;
 mod large_snapshot;
 mod market_data;

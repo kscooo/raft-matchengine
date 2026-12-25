@@ -81,7 +81,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "contract filters",
-            strict,
+            strict.clone(),
             steps![
                 market(1, Bid, 4, 500, None) => "reject 1 NoCounterpartyLiquidity",
                 gtc(2, Bid, 0, 4) => "reject 2 InvalidPrice",
@@ -99,6 +99,22 @@ fn cases() -> Vec<Case> {
                 market(14, Bid, 4, 0, Some(-5)) => "reject 14 InvalidPrice",
                 gtc(15, Bid, 100, 20) => "accept 15 20, Bid 100 20/1",
                 market(16, Ask, 8, 500, None) => "trade 16x15 8@100 left 12, Bid 100 12/1",
+            ],
+        ),
+        (
+            "filters include their bounds and ignore what is left of an order",
+            strict,
+            steps![
+                gtc(1, Bid, 100, 4) => "accept 1 4, Bid 100 4/1",
+                market(2, Ask, 2, 0, None) => "reject 2 InvalidQty",
+                market(3, Ask, 5, 0, None) => "reject 3 InvalidQty",
+                market(4, Ask, 4, 0, None) => "trade 4x1 4@100 left 0, Bid 100 0/0",
+                gtc(5, Bid, 100, 6) => "accept 5 6, Bid 100 6/1",
+                market(6, Ask, 4, 0, None) => "trade 6x5 4@100 left 2, Bid 100 2/1",
+                gtc(7, Ask, 100, 4) => "trade 7x5 2@100 left 0, Bid 100 0/0, accept 7 2, Ask 100 2/1",
+                cancel(7, 7) => "cancel 7 2 UserRequest, Ask 100 0/0",
+                gtc(8, Bid, 90, 6) => "accept 8 6, Bid 90 6/1",
+                market(9, Ask, 4, 0, None) => "reject 9 NotionalTooSmall",
             ],
         ),
         (
@@ -296,7 +312,79 @@ fn cases() -> Vec<Case> {
                 cancel(6, 1) => "cancel 6 1 UserRequest, Bid 100 0/0",
             ],
         ),
+        (
+            "own quotes at every price expire before the order rests",
+            any(),
+            steps![
+                by_user(1, gtc(1, Bid, 12, 12)) => "accept 1 12, Bid 12 12/1",
+                by_user(1, gtc(2, Bid, 11, 13)) => "accept 2 13, Bid 11 13/1",
+                by_user(1, gtc(3, Bid, 10, 81)) => "accept 3 81, Bid 10 81/1",
+                by_user(1, gtc(4, Ask, 10, 30)) => "cancel 1 12 SelfTradePrevention, Bid 12 0/0, cancel 2 13 SelfTradePrevention, Bid 11 0/0, cancel 3 81 SelfTradePrevention, Bid 10 0/0, accept 4 30, Ask 10 30/1",
+                by_user(1, market(5, Bid, 10, 0, None)) => "cancel 4 30 SelfTradePrevention, Ask 10 0/0, cancel 5 10 IocRemainder",
+            ],
+        ),
+        (
+            "an order that is gone cannot be cancelled",
+            any(),
+            steps![
+                cancel(9, 9) => "reject 9 OrderNotFound",
+                order(1, Ask) => "accept 1 1, Ask 100 1/1",
+                cancel(1, 1) => "cancel 1 1 UserRequest, Ask 100 0/0",
+                cancel(1, 1) => "reject 1 OrderNotFound",
+                order(2, Ask) => "accept 2 1, Ask 100 1/1",
+                order(3, Bid) => "trade 3x2 1@100 left 0, Ask 100 0/0",
+                cancel(2, 2) => "reject 2 OrderNotFound",
+                cancel(3, 3) => "reject 3 OrderNotFound",
+                place(4, Bid, 100, 1, Ioc) => "cancel 4 1 IocRemainder",
+                cancel(4, 4) => "reject 4 OrderNotFound",
+                own(5, Ask, 1) => "accept 5 1, Ask 100 1/1",
+                own(6, Bid, 1) => "cancel 5 1 SelfTradePrevention, Ask 100 0/0, accept 6 1, Bid 100 1/1",
+                cancel(5, 1) => "reject 5 OrderNotFound",
+                place(7, Ask, 100, 1, PostOnly) => "reject 7 PostOnlyWouldCross",
+                cancel(7, 7) => "reject 7 OrderNotFound",
+                cancel(6, 1) => "cancel 6 1 UserRequest, Bid 100 0/0",
+            ],
+        ),
     ];
+    for (side, step) in [(Ask, 1), (Bid, -1)] {
+        let other = side.opposite();
+        let [p0, p1, p2] = [100, 100 + step, 100 + 2 * step];
+        let probe = |id, price| place(id, other, price, 1, PostOnly);
+        let steps = steps![
+            gtc(1, side, p2, 1) => format!("accept 1 1, {side:?} {p2} 1/1"),
+            probe(2, p2) => "reject 2 PostOnlyWouldCross",
+            probe(3, p1) => format!("accept 3 1, {other:?} {p1} 1/1"),
+            cancel(3, 3) => format!("cancel 3 1 UserRequest, {other:?} {p1} 0/0"),
+            gtc(4, side, p0, 1) => format!("accept 4 1, {side:?} {p0} 1/1"),
+            probe(5, p1) => "reject 5 PostOnlyWouldCross",
+            cancel(4, 4) => format!("cancel 4 1 UserRequest, {side:?} {p0} 0/0"),
+            probe(6, p1) => format!("accept 6 1, {other:?} {p1} 1/1"),
+            cancel(6, 6) => format!("cancel 6 1 UserRequest, {other:?} {p1} 0/0"),
+            gtc(7, side, p1, 1) => format!("accept 7 1, {side:?} {p1} 1/1"),
+            probe(8, p1) => "reject 8 PostOnlyWouldCross",
+            place(9, other, p1, 1, Ioc) => format!("trade 9x7 1@{p1} left 0, {side:?} {p1} 0/0"),
+            probe(10, p1) => format!("accept 10 1, {other:?} {p1} 1/1"),
+        ];
+        cases.push(("post-only follows the best price", any(), steps));
+        let rest = |id| gtc(id, side, 100, 3);
+        let take = |id, qty| place(id, other, 100, qty, Ioc);
+        let steps = steps![
+            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
+            rest(2) => format!("accept 2 3, {side:?} 100 6/2"),
+            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
+            rest(4) => format!("accept 4 3, {side:?} 100 12/4"),
+            rest(5) => format!("accept 5 3, {side:?} 100 15/5"),
+            rest(6) => format!("accept 6 3, {side:?} 100 18/6"),
+            take(11, 1) => format!("trade 11x1 1@100 left 2, {side:?} 100 17/6"),
+            cancel(3, 3) => format!("cancel 3 3 UserRequest, {side:?} 100 14/5"),
+            cancel(6, 6) => format!("cancel 6 3 UserRequest, {side:?} 100 11/4"),
+            rest(7) => format!("accept 7 3, {side:?} 100 14/5"),
+            take(12, 1) => format!("trade 12x1 1@100 left 1, {side:?} 100 13/5"),
+            cancel(1, 1) => format!("cancel 1 1 UserRequest, {side:?} 100 12/4"),
+            take(13, 11) => format!("trade 13x2 3@100 left 0, trade 13x4 3@100 left 0, trade 13x5 3@100 left 0, trade 13x7 2@100 left 1, {side:?} 100 1/1"),
+        ];
+        cases.push(("cancels and partial fills keep priority", any(), steps));
+    }
     for taker in [
         place(4, Bid, 101, 4, Gtc),
         place(4, Bid, 101, 4, Ioc),
