@@ -275,7 +275,7 @@ async fn random_orders_of_every_type_match_a_plain_reference_book() {
     let nodes = net.start(PAIR, limit, |_| mq.clone()).await;
     let [g, _] = groups(&nodes);
     let (mut book, mut outcomes) = (Reference::default(), BTreeSet::new());
-    let mut done = 0;
+    let (mut orders, mut done) = (Placed::default(), 0);
     let mut run = async |book: &mut Reference, cmds: Vec<MatchCommand>| {
         let replies = futures::future::join_all(cmds.iter().map(|&cmd| g.on(1, cmd))).await;
         g.settle(&nodes).await;
@@ -283,6 +283,7 @@ async fn random_orders_of_every_type_match_a_plain_reference_book() {
         for (cmd, reply) in cmds.into_iter().zip(replies) {
             let events = &all[done..reply.last_seq as usize];
             done += events.len();
+            orders.check(cmd, events);
             let actual: Vec<_> = events.iter().copied().map(describe).collect();
             assert_eq!(actual, book.execute(cmd), "{cmd:?}");
             if let PlaceLimit { order_id, qty, .. } | PlaceMarket { order_id, qty, .. } = cmd

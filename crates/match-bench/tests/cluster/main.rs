@@ -213,6 +213,66 @@ fn describe(event: MatchEvent) -> String {
     }
 }
 
+#[derive(Default)]
+struct Placed(BTreeMap<u64, (u64, Side, i64)>);
+
+impl Placed {
+    fn check(&mut self, cmd: MatchCommand, events: &[MatchEvent]) {
+        let (sender, placed) = match cmd {
+            PlaceLimit {
+                order_id,
+                user_id,
+                side,
+                price,
+                ..
+            } => (user_id, Some((order_id, side, price))),
+            PlaceMarket {
+                order_id,
+                user_id,
+                side,
+                ..
+            } => (user_id, Some((order_id, side, 0))),
+            CancelOrder { user_id, .. } | AmendOrder { user_id, .. } => (user_id, None),
+        };
+        if let Some((id, side, price)) = placed
+            && !matches!(events, [MatchEvent::OrderRejected { .. }])
+        {
+            self.0.insert(id, (sender, side, price));
+        }
+        for event in events {
+            let matches = match *event {
+                MatchEvent::OrderAccepted {
+                    order_id,
+                    user_id,
+                    side,
+                    price,
+                    ..
+                } => self.0[&order_id] == (user_id, side, price),
+                MatchEvent::OrderRejected { user_id, .. } => user_id == sender,
+                MatchEvent::OrderCanceled {
+                    order_id, user_id, ..
+                }
+                | MatchEvent::OrderAmended {
+                    order_id, user_id, ..
+                } => self.0[&order_id].0 == user_id,
+                MatchEvent::TradeExecuted {
+                    maker_order_id,
+                    maker_user_id,
+                    taker_order_id,
+                    taker_user_id,
+                    taker_side,
+                    ..
+                } => {
+                    let [maker, taker] = [maker_order_id, taker_order_id].map(|id| self.0[&id]);
+                    (maker.0, maker.1) == (maker_user_id, taker_side.opposite())
+                        && (taker.0, taker.1) == (taker_user_id, taker_side)
+                }
+            };
+            assert!(matches, "{cmd:?} {event:?}");
+        }
+    }
+}
+
 fn trail(mq: &MemoryDownstream) -> Vec<String> {
     mq.snapshot_events().into_iter().map(describe).collect()
 }

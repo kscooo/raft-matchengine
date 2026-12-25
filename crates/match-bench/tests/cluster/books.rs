@@ -520,6 +520,18 @@ fn quote(event: PublicMarketEvent) -> String {
     }
 }
 
+fn trade(event: &MatchEvent) -> Option<(Side, i64, u64)> {
+    match *event {
+        MatchEvent::TradeExecuted {
+            taker_side,
+            price,
+            qty,
+            ..
+        } => Some((taker_side, price, qty)),
+        _ => None,
+    }
+}
+
 fn split(events: &str) -> (Vec<&str>, Vec<&str>) {
     let level = |e: &&str| e.starts_with("Ask") || e.starts_with("Bid");
     let public = events.split(", ").filter_map(|e| match e {
@@ -533,20 +545,21 @@ fn split(events: &str) -> (Vec<&str>, Vec<&str>) {
 struct Step {
     contract: u32,
     cmd: MatchCommand,
-    events: Vec<String>,
-    last_seq: u64,
+    events: Vec<MatchEvent>,
 }
 
 async fn submit(g: Group<'_>, steps: &[Step]) {
     let check = async |step: &Step| {
         let r = g.on(step.contract, step.cmd).await;
-        let rejection = r.rejection.map(|reason| format!("{reason:?}"));
-        let rejected = step.events[0].starts_with("reject");
-        let expected = rejected.then(|| step.events[0].rsplit(' ').next().unwrap());
-        let trades = step.events.iter().filter(|e| e.starts_with("trade"));
+        let rejection = match step.events[0] {
+            MatchEvent::OrderRejected { reason, .. } => Some(reason),
+            _ => None,
+        };
+        let trades = step.events.iter().filter_map(trade).count() as u32;
+        let last_seq = step.events.last().unwrap().seq();
         assert_eq!(
-            (rejection.as_deref(), r.trades_executed, r.last_seq),
-            (expected, trades.count() as u32, step.last_seq),
+            (r.rejection, r.trades_executed, r.last_seq),
+            (rejection, trades, last_seq),
             "contract {} {:?}",
             step.contract,
             step.cmd
@@ -564,22 +577,33 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
     let contracts: BTreeMap<_, _> = (1..).zip(cases.iter().map(|case| case.1.clone())).collect();
     let mut models: BTreeMap<_, _> = contracts
         .iter()
-        .map(|(&id, rules)| (id, OrderBook::with_rules(id, 64, rules.clone())))
+        .map(|(&id, rules)| {
+            let book = OrderBook::with_rules(id, 64, rules.clone());
+            (id, (book, Placed::default()))
+        })
         .collect();
     let mut run = |contract: u32, cmd: MatchCommand| {
-        let model = models.get_mut(&contract).unwrap();
+        let (model, orders) = models.get_mut(&contract).unwrap();
         let mut events = vec![];
         model.public.events = Some(vec![]);
         model.execute(cmd, &mut events);
+        orders.check(cmd, &events);
         let public = model.public.events.take().unwrap();
+        let trades = public.iter().filter_map(|event| match *event {
+            PublicMarketEvent::Trade {
+                taker_side,
+                price,
+                qty,
+                ..
+            } => Some((taker_side, price, qty)),
+            _ => None,
+        });
+        assert!(trades.eq(events.iter().filter_map(trade)), "{cmd:?}");
         let public: Vec<_> = public.into_iter().map(quote).collect();
-        let last_seq = events.last().unwrap().seq();
-        let events = events.into_iter().map(describe).collect();
         let step = Step {
             contract,
             cmd,
             events,
-            last_seq,
         };
         (step, public)
     };
@@ -588,7 +612,8 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
         for (i, (cmd, events)) in steps.iter().enumerate() {
             let (step, public) = run(contract, *cmd);
             let (events, quotes) = split(events);
-            assert_eq!(step.events, events, "{name}: {cmd:?}");
+            let actual: Vec<_> = step.events.iter().copied().map(describe).collect();
+            assert_eq!(actual, events, "{name}: {cmd:?}");
             assert_eq!(public, quotes, "{name}: {cmd:?}");
             let half = if i < steps.len() / 2 {
                 &mut before
@@ -623,7 +648,7 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
     assert_eq!(g.hash(), hash);
     submit(g, &again).await;
     wait_until!(g.pending() == 0);
-    let mut expected = BTreeMap::<u32, Vec<String>>::new();
+    let mut expected = BTreeMap::<u32, Vec<MatchEvent>>::new();
     for step in before.into_iter().chain(after).chain(again) {
         expected
             .entry(step.contract)
@@ -631,7 +656,7 @@ async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
             .extend(step.events);
     }
     let expected: Vec<_> = expected.into_values().flatten().collect();
-    assert_eq!(trail(&mq), expected);
+    assert_eq!(delivered(&mq), expected);
     finish([voter], &mq).await;
 }
 
