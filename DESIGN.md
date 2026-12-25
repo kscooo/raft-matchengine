@@ -24,7 +24,7 @@ flowchart TB
 
 - **External gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, cancels and delivery, and refuses commands with unknown fields.
 - **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. The state machine therefore never reads the local clock, uses floating point, iterates over a hash map or depends on runtime configuration.
-- **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space.
+- **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space. If the partition of one contract is down, the watermark of the whole group stops, so use separate groups for isolation.
 - **Config digest**　Computed from the group ID and the trading rules, and carried by every log entry, every snapshot and `group.meta`. A mismatch stops the group. Any code change that alters matching results must raise `GROUP_CONFIG_VERSION`.
 - **Membership checks**　`bootstrap_group` and `change_membership` check the node ID, digest and voting eligibility of the peers, the underlying OpenRaft handle does not. Learners cannot become voters.
 
@@ -58,16 +58,15 @@ By default everything goes to one topic, which the gateway and the candle servic
 | | One topic (default) | Sharded by gateway |
 |---|---|---|
 | `reports` | 1 topic with all events | N topics, number `user_id % N` holds only the events of that user |
-| `trades` | Optional | Required, holds all trades without order IDs or `user_id` |
+| `trades` | Optional | Required, holds each trade once, without order IDs or `user_id` |
 | Gateway | Reads all events | Each shard reads only its own topic |
 | Candle service | Reads the same topic and keeps the trades | Reads `trades` |
 
-- **Separate trades**　With shards a trade goes to the gateways of both maker and taker, so trades are spread out and repeated. `trades` is not filtered and holds each trade once, so candles need no merging.
-- **Deduplication and accounting**　Keep the largest `seq` per topic and contract, skip anything not larger, and never share it between topics. A gateway shard books only the side of a trade that belongs to its own users.
-- **Gaps**　With one report topic `seq` is contiguous, and a gap means lost messages. In sharded topics and `trades` it is not contiguous.
+- **Deduplication and accounting**　Decode with `match_events::EventBatch::decode` and check every event. Keep the largest `seq` per topic and contract, skip anything not larger, and never share it between topics. With shards a trade goes to the gateways of both maker and taker, and each books only the side of its own users.
+- **Gaps**　With one report topic `seq` is contiguous, and a gap means lost messages, so stop consuming and raise an alert. In sharded topics and `trades` it is not contiguous.
 - **Fixed shard count**　Changing N later breaks the order of events of one user, and `Topics` must be the same on all voters. Create some spare topics up front and only reassign them when scaling out.
 
-**Kafka adapter**　Each group on each voter uses one producer. Each contract always writes to the same partition of every topic.
+**Kafka adapter**　Each group on each voter uses one producer. Each contract always writes to the same partition of every topic. Topics need 3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topics` returns every problem it finds.
 
 | Setting | Value | Reason |
 |---|---|---|
@@ -79,7 +78,7 @@ By default everything goes to one topic, which the gateway and the candle servic
 
 ### Market data
 
-Book changes stay out of the MQ. Every node except the leader provides them over gRPC on its own port, opened by `serve_market_data`, see [market_data.proto](./crates/match-raft/proto/market_data.proto).
+Book changes stay out of the MQ. Every node except the leader provides them over gRPC, and the leader answers all three calls with `UNAVAILABLE`. `serve_market_data` opens a separate port, see [market_data.proto](./crates/match-raft/proto/market_data.proto).
 
 | Interface | Content |
 |---|---|
@@ -93,15 +92,12 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 - **Interruptions**　Changes are not resent. A subscription ends with `ABORTED` when the node installs a snapshot, becomes leader or shuts down, or when `subscriber_backlog` (65,536) changes are waiting for the client, which then aligns again. It stays open when the node loses the leader, so monitor the lag.
 - **Missed fills**　`SubscribeFills` does not wait for the MQ. It first returns the starting number `last_seq` and then pushes every later fill. Fills missed while disconnected, after the last number received and up to the new `last_seq`, come from the MQ events.
 - **Fills are private**　There is no authentication, and `user_id` is only a filter. Fills show who both sides are, so keep them internal and never forward them to retail users.
-- **Not on the leader**　The leader answers all three calls with `UNAVAILABLE`.
 
 The deployment configuration assigns each use to a node, the engine does not elect one. A learner runs in its own process and can share a machine with a voter, so three machines are enough.
 
-| Use | Node |
-|---|---|
-| Internal market makers | A dedicated Market Data Learner, which a failover does not interrupt, or any Follower |
-| Market data service | Any Follower, switching to the other when disconnected |
-| Snapshots | One dedicated Snapshot Learner. Do not subscribe to it, each snapshot of a million orders pauses it for about 0.1 s |
+- **Internal market makers**　Use a dedicated Market Data Learner, which a failover does not interrupt, or any Follower.
+- **Market data service**　Use any Follower and switch to the other when disconnected.
+- **Snapshots**　Use one dedicated Snapshot Learner. Do not subscribe to it, each snapshot of a million orders pauses it for about 0.1 s.
 
 ### Failover
 
@@ -133,7 +129,7 @@ A snapshot holds all order books executed up to log entry S and the unconfirmed 
 2. A background task uploads to `<prefix>/market-<group_id>.snapshot` in S3 and retries until it succeeds. Uploads are conditional on the ETag, so a late one cannot replace a newer snapshot.
 3. Voters check every 5 seconds. They adopt a snapshot only if it is newer than the local one and its checksum, digest, log ID and membership all match. The WAL is purged only after it is on disk.
 
-Each cluster uses its own S3 prefix, and nodes refuse snapshots from other clusters. Without `s3:ListBucket`, S3 answers 403 instead of 404 before the first upload, which is retried as an error forever.
+Each cluster uses its own S3 prefix, and nodes refuse snapshots from other clusters. Learners need read and write access to S3, other nodes read only. While S3 or the learner is down, matching continues but the WAL of the voters keeps growing. Without `s3:ListBucket`, S3 answers 403 instead of 404 before the first upload, which is retried as an error forever.
 
 ### Restart
 
@@ -158,7 +154,7 @@ Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one pr
 
 ### Order time and deduplication
 
-The gateway supplies trusted timestamps and keeps `order_id` unique within a contract. A retry must keep every parameter.
+The gateway supplies trusted Unix time in nanoseconds as `timestamp_ns` and keeps `order_id` unique within a contract. A retry must keep every parameter.
 
 | Case | Result |
 |---|---|

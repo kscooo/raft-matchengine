@@ -239,52 +239,28 @@ async fn bursts_are_merged_split_by_size_and_decoded_without_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn broker_outage_pauses_new_orders_and_resumes_without_a_gap() {
+async fn broker_outage_neither_blocks_matching_nor_fails_the_session() {
     let (broker, kafka) = broker(5);
-    let tight = relay(|config| config.order_reject_bytes = 100_000);
     let net = Net::new();
-    let nodes = net.start([Voter], tight, |_| kafka.clone()).await;
+    let nodes = net.start([Voter], relay(|_| {}), |_| kafka.clone()).await;
     let [g] = groups(&nodes);
     let mut history = History::default();
     let ready = history.submit(g, 1, (1..=100).map(ask)).await;
     confirm(g, ready).await;
 
     broker.broker_down(1).unwrap();
-    let mut id = 101;
-    let lagging = async {
-        loop {
-            match g.try_on(1, ask(id)).await {
-                Ok(r) => history.add(1, r, ask(id)),
-                Err(BatcherError::DownstreamLagging) => break,
-                Err(e) => panic!("{e}"),
-            }
-            id += 1;
-        }
-    };
-    timeout(PATIENCE, lagging).await.unwrap();
     let down = Instant::now();
-    let cancels = |ids: std::ops::RangeInclusive<u64>| ids.map(|id| cancel(id, id));
-    history.submit(g, 1, cancels(1..=100)).await;
-    assert_eq!(g.active(), id as usize - 101);
+    history.submit(g, 1, (101..=300).map(ask)).await;
     sleep(Duration::from_secs(3)).await;
-    history.submit(g, 1, cancels(101..=200)).await;
-    let refused = g.try_on(2, ask(1)).await;
-    assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
-    assert!(down.elapsed() < Duration::from_secs(5));
+    let cancels = (1..=200).map(|id| cancel(id, id));
+    let held = history.submit(g, 1, cancels).await;
+    assert!(down.elapsed() < Duration::from_secs(5) && g.watermark() < held);
 
     broker.broker_up(1).unwrap();
-    wait_until!(
-        PATIENCE,
-        g.try_on(1, ask(id)).await.is_ok_and(|r| {
-            history.add(1, r, ask(id));
-            true
-        })
-    );
-    let last = history.submit(g, 1, (id + 1..id + 100).map(ask)).await;
+    let last = history.submit(g, 1, (301..=400).map(ask)).await;
     confirm(g, last).await;
     history.check(&broker, 1).await;
     assert_eq!(failures(&nodes[0]), 0);
-    assert!(stats(&nodes[0]).downstream_lagging_rejected >= 2);
     stop(nodes).await;
 }
 

@@ -17,6 +17,7 @@ use match_core::{
 use match_raft::NodeRole::{self, *};
 use match_raft::config::{SnapshotData, SnapshotMeta};
 use match_raft::metrics::GroupSnapshot;
+use match_raft::network::{Lane, PeerInfo, Rpc};
 use match_raft::{
     BatcherError, ContractGroupHandle, DeliveryFuture, DownstreamRecord, DownstreamSession,
     DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, RelayConfig,
@@ -127,7 +128,8 @@ fn expected(commands: &[MatchCommand]) -> Vec<MatchEvent> {
 }
 
 fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
-    let mut book = OrderBook::new(contract, 64);
+    let rules = two_books().remove(&contract).unwrap_or_default();
+    let mut book = OrderBook::with_rules(contract, 64, rules);
     let mut events = vec![];
     for &cmd in commands {
         book.execute(cmd, &mut events);
@@ -411,6 +413,29 @@ fn two_books() -> BTreeMap<u32, ContractRules> {
     let mut contracts = BTreeMap::from([(7, ContractRules::default()), (8, Default::default())]);
     contracts.get_mut(&8).unwrap().tick_size = 5;
     contracts
+}
+
+async fn config_id(n: &MultiRaftNode) -> [u8; 32] {
+    let (id, group_id) = (n.node_id, group(n).group_id);
+    let info = (n.router).call(id, Lane::Replication, group_id, Rpc::PeerInfo, WAIT);
+    let (_, _, config_id): PeerInfo = info.await.unwrap();
+    config_id
+}
+
+async fn write_batch(
+    n: &MultiRaftNode,
+    contract_id: u32,
+    timestamp_ns: u64,
+    commands: Vec<MatchCommand>,
+) -> Vec<RaftResponse> {
+    let batch = RaftPayload::Batch {
+        contract_id,
+        config_id: config_id(n).await,
+        timestamp_ns,
+        commands,
+    };
+    let committed = group(n).raft.client_write(batch).await.unwrap();
+    committed.response().clone()
 }
 
 struct Peer {

@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct Fills {
     contract_id: u32,
     stream: Streaming<FillBatch>,
-    start: u64,
+    pub start: u64,
     pub events: Vec<MatchEvent>,
 }
 
@@ -75,7 +75,7 @@ impl Fills {
         Ok(())
     }
 
-    async fn until(&mut self, count: usize) {
+    pub async fn until(&mut self, count: usize) {
         while self.events.len() < count {
             self.next().await.unwrap();
         }
@@ -91,12 +91,16 @@ impl Fills {
     }
 }
 
-async fn refusal(client: &Client, contract: u32) -> Code {
+pub(super) async fn refusal(client: &Client, contract: u32) -> Code {
     let opened = Fills::open(client, contract, None).await;
     opened.err().unwrap().code()
 }
 
-fn trades(events: &[MatchEvent], contract: u32, range: impl RangeBounds<u64>) -> Vec<MatchEvent> {
+pub(super) fn trades(
+    events: &[MatchEvent],
+    contract: u32,
+    range: impl RangeBounds<u64>,
+) -> Vec<MatchEvent> {
     let trades = events.iter().copied().filter(|event| {
         matches!(event, MatchEvent::TradeExecuted { seq, contract_id, .. }
             if *contract_id == contract && range.contains(seq))
@@ -179,58 +183,5 @@ async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
     assert_eq!(learner.active(), 0);
     let delivered = trades(&mq.snapshot_events(), 7, start + 1..);
     assert_eq!(feeds[0].events, delivered);
-    finish(nodes, &mq).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fills_missed_between_two_subscriptions_are_found_in_the_mq() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
-    let all = groups(&nodes);
-    let [old, target, other] = ring(&all).await;
-    let (first, second) = (dial(&nodes[target]).await, dial(&nodes[other]).await);
-    let load = async |leader: usize, ids: std::ops::RangeInclusive<u64>| {
-        for id in ids {
-            let side = if id % 2 == 1 { Ask } else { Bid };
-            all[leader].send(order(id, side)).await;
-        }
-    };
-    let mut feed = Fills::open(&first, 1, None).await.unwrap();
-    load(old, 1..=20).await;
-    feed.until(10).await;
-    all[old].settle(&nodes).await;
-
-    all[other].elect(false);
-    net.isolate(old as u64 + 1);
-    all[target].leads().await;
-    assert_eq!(feed.end().await, Code::Aborted);
-    assert_eq!(refusal(&first, 1).await, Code::Unavailable);
-    load(target, 21..=40).await;
-    let joiners = async {
-        let mut joined = vec![];
-        for _ in 0..20 {
-            joined.push(Fills::open(&second, 1, None).await.unwrap());
-            sleep(Duration::from_millis(2)).await;
-        }
-        joined
-    };
-    let ((), mut joined) = tokio::join!(load(target, 41..=140), joiners);
-    net.heal(old as u64 + 1);
-    all[target].reconnect(old as u64 + 1).await;
-    all[target].settle(&nodes).await;
-
-    let events = mq.snapshot_events();
-    let end = events.last().unwrap().seq();
-    assert!((joined.iter()).any(|f| (joined[0].start + 1..end).contains(&f.start)));
-    for f in &mut joined {
-        let expected = trades(&events, 1, f.start + 1..);
-        f.until(expected.len()).await;
-        assert_eq!(f.events, expected);
-    }
-    let last = feed.events.last().unwrap().seq();
-    let missed = trades(&events, 1, last + 1..=joined[0].start);
-    assert!(missed.len() >= 9);
-    let seen = [&feed.events[..], &missed, &joined[0].events].concat();
-    assert_eq!(seen, trades(&events, 1, ..));
     finish(nodes, &mq).await;
 }

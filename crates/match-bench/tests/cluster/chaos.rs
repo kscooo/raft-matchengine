@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
 use match_core::CancelReason;
-use match_raft::network::{Lane, PeerInfo, Rpc};
 use match_raft::{CommandBatcher, Routing};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom, thread_rng};
 use sha2::{Digest, Sha256};
@@ -303,11 +302,7 @@ async fn random_faults_never_change_what_was_matched() {
 
     let events = sink.mq.lock().check();
     let second = events.iter().rposition(|e| e.seq() == 1).unwrap();
-    let info = nodes[0]
-        .router
-        .call(2, Lane::Replication, 1, Rpc::PeerInfo, WAIT);
-    let (_, _, config_id): PeerInfo = info.await.unwrap();
-    let mut digest = Sha256::new_with_prefix(config_id);
+    let mut digest = Sha256::new_with_prefix(config_id(&nodes[0]).await);
     let mut executed = HashMap::new();
     for (contract, mut stream) in [(1, &events[..second]), (2, &events[second..])] {
         let mut book = OrderBook::with_rules(contract, 64, rules.clone());

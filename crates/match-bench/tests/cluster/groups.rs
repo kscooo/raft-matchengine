@@ -8,95 +8,6 @@ fn grouped(net: &Net, group_id: u32, role: NodeRole) -> GroupOptions {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_group_two_books_preserves_ids_and_pending_batches_across_s3_install_and_election() {
-    let (endpoint, service) = s3::mock().await;
-    let (net, mq) = (Net::with(&endpoint), MemoryDownstream::new());
-    let sinks = [(); 4].map(|_| Sink::new(mq.clone()));
-    let configure = |opts: &mut GroupOptions| {
-        opts.contracts = two_books();
-        opts.batcher_config.max_batch_size = 2;
-        opts.batcher_config.max_batch_wait = Duration::from_millis(25);
-    };
-    let nodes = net.start(CLUSTER, configure, |i| sinks[i].clone()).await;
-    let all = groups(&nodes);
-    let [old, target, other] = ring(&all).await;
-    let (leader, next, learner) = (all[old], all[target], all[3]);
-    let executed = |i: usize| stats(&nodes[i]).commands_executed;
-    let invalid = leader.try_on(1, order(1, Ask)).await;
-    assert!(matches!(invalid, Err(BatcherError::InvalidContract)));
-    let both = async |left, right| {
-        let (a, b) = tokio::join!(biased; leader.on(7, left), leader.on(8, right));
-        assert_eq!((a.rejection, b.rejection), (None, None));
-        assert_eq!(b.applied_log_index, a.applied_log_index + 1);
-        (a.applied_log_index, b.applied_log_index)
-    };
-
-    net.isolate(next.node_id);
-    let (buy, sell) = (place(777, Bid, 100, 10, Ioc), place(777, Ask, 100, 10, Ioc));
-    for (left, right) in [(gtc(1, Ask, 100, 30), gtc(1, Bid, 100, 30)), (buy, sell)] {
-        let (_, end) = both(left, right).await;
-        learner.confirm(end).await;
-    }
-    let watermark = learner.watermark();
-    assert_eq!(learner.depth(7), (vec![], vec![(100, 20)]));
-    assert_eq!(learner.depth(8), (vec![(100, 20)], vec![]));
-
-    sinks[old].block(true);
-    let last = [order(778, Bid), order(778, Ask)];
-    let (a, b) = both(last[0], last[1]).await;
-    let entries = stats(&nodes[old]).entries_per_batch;
-    assert_eq!((entries.count, entries.min, executed(old)), (3, 2, 6));
-    sinks[old].stuck_on(a).await;
-    assert!(!sinks[old].attempts.lock().contains(&b));
-    wait_until!(learner.pending() == 2);
-    let live = leader.hash();
-    assert_eq!((learner.hash(), learner.watermark()), (live, watermark));
-    learner.trigger_snapshot().await;
-    wait_until!(leader.purged() >= Some(a));
-    assert_eq!(service.lock().published, 1);
-    service.lock().offline = true;
-
-    net.isolate(learner.node_id);
-    net.heal(next.node_id);
-    leader.reconnect(next.node_id).await;
-    wait_until!(next.snapshot_index() == Some(b));
-    assert_eq!((next.hash(), next.pending()), (live, 2));
-    assert_eq!(next.watermark(), watermark);
-    all[other].elect(false);
-    net.isolate(leader.node_id);
-    next.leads().await;
-    next.confirm(b).await;
-    assert_eq!(*sinks[target].attempts.lock(), [a, b]);
-    assert_eq!((executed(target), next.hash()), (0, live));
-    assert_eq!(next.depth(7).1, [(100, 19)]);
-    assert_eq!(next.depth(8).0, [(100, 19)]);
-    for (contract, cmd) in [(7, buy), (8, sell), (7, last[0]), (8, last[1])] {
-        let duplicate = Some(DuplicateOrderId);
-        next.check_on(contract, cmd, duplicate, 0).await;
-    }
-
-    net.heal(leader.node_id);
-    net.heal(learner.node_id);
-    service.lock().offline = false;
-    let bid = gtc(779, Bid, 101, 1);
-    next.check_on(8, bid, Some(InvalidPrice), 0).await;
-    next.check_on(7, bid, None, 1).await;
-    next.settle(&nodes).await;
-    assert_eq!((executed(target), executed(3)), (6, 12));
-    assert_eq!(
-        only("trade", &mq),
-        [
-            "trade 777x1 10@100 left 20",
-            "trade 778x1 1@100 left 19",
-            "trade 779x1 1@100 left 18",
-            "trade 777x1 10@100 left 20",
-            "trade 778x1 1@100 left 19"
-        ]
-    );
-    finish(nodes, &mq).await;
-}
-
 #[tokio::test]
 async fn conflicting_routes_and_rules_fail_before_bootstrap() {
     let net = Net::new();
@@ -329,6 +240,8 @@ async fn shared_queue_backpressure_and_unsupported_order_fields_cannot_create_ex
     let nodes = net.start([Voter], configure, |_| mq.clone()).await;
     let [g] = groups(&nodes);
     let (ask, bid) = (order(1, Ask), order(2, Bid));
+    let invalid = g.try_on(1, ask).await;
+    assert!(matches!(invalid, Err(BatcherError::InvalidContract)));
     let (_, _, full) = tokio::join!(biased;
         g.check_on(7, ask, None, 0),
         g.check_on(8, ask, None, 0),

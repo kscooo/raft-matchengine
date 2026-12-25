@@ -125,6 +125,7 @@ async fn records_are_pipelined_merged_and_confirmed_only_as_a_contiguous_prefix(
 async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_limit() {
     let (net, sink) = (Net::new(), Sink::new(MemoryDownstream::new()));
     let tight = |opts: &mut GroupOptions| {
+        opts.contracts = [1, 2].map(|id| (id, Default::default())).into();
         opts.relay_config.order_reject_bytes = 140;
         opts.relay_config.apply_stall_bytes = 1_000;
     };
@@ -138,8 +139,10 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
     sink.block(true);
     g.send(cmds[1]).await;
     g.send(cmds[2]).await;
-    let refused = g.try_on(1, order(4, Bid)).await;
-    assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
+    for contract in [1, 2] {
+        let refused = g.try_on(contract, order(4, Bid)).await;
+        assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
+    }
     g.send(cmds[3]).await;
     g.send(cmds[4]).await;
     assert_eq!((g.active(), g.watermark()), (1, first));
@@ -162,7 +165,7 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
     g.confirm(last).await;
     assert_eq!(delivered(&sink.downstream), expected(&cmds));
     let rejected = stats().downstream_lagging_rejected;
-    assert_eq!((rejected, stats().write_errors), (1, 0));
+    assert_eq!((rejected, stats().write_errors), (2, 0));
     finish(nodes, &sink.downstream).await;
 }
 

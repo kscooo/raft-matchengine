@@ -24,7 +24,7 @@ flowchart TB
 
 - **外部柜台**　发放 `order_id`，管理鉴权、资金、持仓和 `reduce_only`。撮合只处理下单、撤单和投递，指令带有未知字段时直接拒绝。
 - **复制**　日志只记录输入指令，所有副本在提交后按相同顺序撮合，结果必须完全相同。因此状态机不读本机时钟，不用浮点数，不遍历哈希表，不依赖运行时配置。
-- **Raft 组**　承载一个或多个合约。同组合约共用队列、日志、水位和快照，订单簿、编号和订单号空间各自独立。
+- **Raft 组**　承载一个或多个合约。同组合约共用队列、日志、水位和快照，订单簿、编号和订单号空间各自独立。一个合约的分区不可用时，整组的水位停止推进，需要隔离时分到不同的组。
 - **配置摘要**　由组号和交易规则算出，写进每条日志、每份快照和 `group.meta`，不匹配就停止。凡是会改变撮合结果的代码改动，都要提升 `GROUP_CONFIG_VERSION`。
 - **成员检查**　`bootstrap_group` 和 `change_membership` 会核对对端的节点 ID、摘要和投票资格，底层 OpenRaft 句柄不检查。Learner 不能成为投票者。
 
@@ -58,16 +58,15 @@ flowchart TB
 | | 一个 topic（默认） | 按柜台分片 |
 |---|---|---|
 | `reports` | 1 个，含全部回报 | N 个，第 `user_id % N` 个只含该用户的回报 |
-| `trades` | 可以不配 | 必填，含全部成交，不带订单号和 `user_id` |
+| `trades` | 可以不配 | 必填，每笔成交只有一条，不带订单号和 `user_id` |
 | 柜台 | 读全部回报 | 只读自己的 topic |
 | K 线服务 | 读同一个 topic，只取成交 | 读 `trades` |
 
-- **行情独立**　分片后一笔成交要发给 maker 和 taker 两边的柜台，会散开并重复。`trades` 不过滤，每笔只有一条，画 K 线不用合并。
-- **去重和记账**　按（topic，合约）记住最大的 `seq`，不大于它就跳过，不同 topic 不能共用。分片柜台只记成交中自己用户的一侧。
-- **查漏**　只有一个回报 topic 时 `seq` 连续，跳号说明丢了消息。分片 topic 和 `trades` 的 `seq` 不连续。
+- **去重和记账**　用 `match_events::EventBatch::decode` 解码后逐条判断。按（topic，合约）记住最大的 `seq`，不大于它就跳过，不同 topic 不能共用。分片后一笔成交会发给 maker 和 taker 两边的柜台，各自只记自己用户的一侧。
+- **查漏**　只有一个回报 topic 时 `seq` 连续，跳号说明丢了消息，应停止消费并报警。分片 topic 和 `trades` 的 `seq` 不连续。
 - **分片数固定**　中途修改 N 会打乱同一用户的顺序，各投票节点的 `Topics` 必须相同。应预先多分几个，扩容时只重新分配。
 
-**Kafka 适配器**　每个投票节点的每个组使用一个生产者，每个合约在每个 topic 中固定写入同一个分区。
+**Kafka 适配器**　每个投票节点的每个组使用一个生产者，每个合约在每个 topic 中固定写入同一个分区。topic 要求 3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topics` 会返回全部不合格项。
 
 | 设置 | 值 | 原因 |
 |---|---|---|
@@ -79,7 +78,7 @@ flowchart TB
 
 ### 行情
 
-盘口变化不进 MQ，由 Leader 以外的节点通过 gRPC 提供，用 `serve_market_data` 开单独的端口，协议见 [market_data.proto](./crates/match-raft/proto/market_data.proto)。
+盘口变化不进 MQ，由 Leader 以外的节点通过 gRPC 提供，Leader 对三个接口都返回 `UNAVAILABLE`。用 `serve_market_data` 开单独的端口，协议见 [market_data.proto](./crates/match-raft/proto/market_data.proto)。
 
 | 接口 | 内容 |
 |---|---|
@@ -93,15 +92,12 @@ flowchart TB
 - **中断**　增量不重发。节点安装快照、当选 Leader、关闭，或客户端积压达到 `subscriber_backlog` 条（65,536）时，订阅以 `ABORTED` 结束，客户端重做对齐。节点与 Leader 失联时订阅不会结束，需要监控落后量。
 - **成交补漏**　`SubscribeFills` 不等 MQ 确认，先返回起始编号 `last_seq`，之后的成交全部推送。断开期间的成交，即上次收到的编号之后到新的 `last_seq` 为止，从 MQ 回报中补上。
 - **成交不公开**　接口没有鉴权，`user_id` 只用来过滤。成交含双方身份，只供内部使用，不能转给散户。
-- **不占用 Leader**　Leader 对三个接口都返回 `UNAVAILABLE`。
 
 用途由部署配置指定，引擎不选主。Learner 用单独的进程运行，可以与投票节点同机，所以最少三台机器。
 
-| 用途 | 节点 |
-|---|---|
-| 内部做市商 | 专用的 Market Data Learner（不会因切主中断），或任意 Follower |
-| 行情盘口服务 | 任意 Follower，断开后换另一个 |
-| 快照 | 一个专用的 Snapshot Learner。不要向它订阅行情，百万挂单时每次打快照会停顿约 0.1 秒 |
+- **内部做市商**　用专用的 Market Data Learner，不会因切主中断，也可以用任意 Follower。
+- **行情盘口服务**　用任意 Follower，断开后换另一个。
+- **快照**　用一个专用的 Snapshot Learner。不要向它订阅行情，百万挂单时每次打快照会停顿约 0.1 秒。
 
 ### 切主
 
@@ -133,7 +129,7 @@ flowchart TB
 2. 后台上传到 S3 的 `<prefix>/market-<group_id>.snapshot`，失败时持续重试。上传按 ETag 条件覆盖，迟到的旧快照不能覆盖新的。
 3. 投票节点每 5 秒检查一次，快照比本地新，并且校验和、摘要、日志标识和成员配置都一致时才采用，落盘后才清理 WAL。
 
-每个集群使用独立的 S3 前缀，节点会拒绝其他集群的快照。缺少 `s3:ListBucket` 时，首次发布前 S3 返回 403 而不是 404，会被当作错误持续重试。
+每个集群使用独立的 S3 前缀，节点会拒绝其他集群的快照。Learner 需要 S3 读写权限，其他节点只读。S3 或 Learner 离线时撮合照常，但投票节点的 WAL 会持续增长。缺少 `s3:ListBucket` 时，首次发布前 S3 返回 403 而不是 404，会被当作错误持续重试。
 
 ### 重启
 
@@ -158,7 +154,7 @@ flowchart TB
 
 ### 订单时间与去重
 
-柜台提供可信的时间戳，并保证 `order_id` 在合约内唯一。重试必须原样保留所有参数。
+柜台用 `timestamp_ns` 提供可信的 Unix 纳秒时间，并保证 `order_id` 在合约内唯一。重试必须原样保留所有参数。
 
 | 情况 | 结果 |
 |---|---|

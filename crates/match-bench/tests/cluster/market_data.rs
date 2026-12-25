@@ -5,7 +5,7 @@ use match_raft::market_data::proto::{self, ContractRequest, Level, UpdateBatch, 
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status, Streaming};
 
-use super::fills::Fills;
+use super::fills::{Fills, refusal, trades};
 use super::*;
 
 const WINDOW: u32 = 65_535;
@@ -376,7 +376,7 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn followers_serve_market_data_until_they_lead() {
+async fn followers_serve_until_they_lead_and_the_mq_has_the_fills_missed_meanwhile() {
     let (net, mq) = (Net::new(), MemoryDownstream::new());
     let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
     let all = groups(&nodes);
@@ -385,28 +385,46 @@ async fn followers_serve_market_data_until_they_lead() {
     for n in &nodes {
         clients.push(dial(n).await);
     }
+    let load = async |g: Group<'_>, ids: std::ops::RangeInclusive<u64>| {
+        for id in ids {
+            let cmd = match id % 3 {
+                0 => gtc(id, Bid, 50 + (id % 40) as i64, 1),
+                1 => order(id, Ask),
+                _ => order(id, Bid),
+            };
+            g.send(cmd).await;
+        }
+        full(g, 1)
+    };
     assert_eq!(refusals(&clients[old], 1).await, [Code::Unavailable; 2]);
     let mut feed = Feed::open(&clients[target], 1).await.unwrap();
     let mut backup = Feed::open(&clients[other], 1).await.unwrap();
-    for id in 1..=20 {
-        all[old].send(gtc(id, Bid, 100 + id as i64, 1)).await;
-    }
-    feed.until(20).await;
+    let mut fills = Fills::open(&clients[target], 1, None).await.unwrap();
+    let end = load(all[old], 1..=30).await;
+    feed.until(end.seq).await;
+    fills.until(10).await;
     let book = pull(&clients[target], 1).await.unwrap();
-    assert_eq!(book, full(all[old], 1));
+    assert_eq!(book, end);
     all[old].settle(&nodes).await;
 
     all[other].elect(false);
     net.isolate(old as u64 + 1);
     all[target].leads().await;
-    assert_eq!(feed.end().await, Code::Aborted);
+    assert_eq!([feed.end().await, fills.end().await], [Code::Aborted; 2]);
     assert_eq!(refusals(&clients[target], 1).await, [Code::Unavailable; 2]);
-    for id in 21..=40 {
-        all[target].send(gtc(id, Ask, 200 + id as i64, 1)).await;
-    }
-    backup.until(40).await;
-    let end = full(all[target], 1);
+    assert_eq!(refusal(&clients[target], 1).await, Code::Unavailable);
+    let end = load(all[target], 31..=60).await;
+    backup.until(end.seq).await;
     assert_eq!(follow(book, &backup.events), end);
+    let joiners = async {
+        let mut joined = vec![];
+        for _ in 0..20 {
+            joined.push(Fills::open(&clients[other], 1, None).await.unwrap());
+            sleep(Duration::from_millis(2)).await;
+        }
+        joined
+    };
+    let (end, mut joined) = tokio::join!(load(all[target], 61..=210), joiners);
 
     net.heal(old as u64 + 1);
     all[target].reconnect(old as u64 + 1).await;
@@ -414,9 +432,23 @@ async fn followers_serve_market_data_until_they_lead() {
     let mut feed = Feed::open(&clients[old], 1).await.unwrap();
     let book = pull(&clients[old], 1).await.unwrap();
     assert_eq!(book, end);
-    all[target].send(order(41, Bid)).await;
-    feed.until(41).await;
-    assert_eq!(follow(book, &feed.events), full(all[target], 1));
+    let end = load(all[target], 211..=212).await;
+    feed.until(end.seq).await;
+    assert_eq!(follow(book, &feed.events), end);
     all[target].settle(&nodes).await;
+
+    let events = mq.snapshot_events();
+    let last = events.last().unwrap().seq();
+    assert!((joined.iter()).any(|f| (joined[0].start + 1..last).contains(&f.start)));
+    for f in &mut joined {
+        let expected = trades(&events, 1, f.start + 1..);
+        f.until(expected.len()).await;
+        assert_eq!(f.events, expected);
+    }
+    let seen = fills.events.last().unwrap().seq();
+    let missed = trades(&events, 1, seen + 1..=joined[0].start);
+    assert!(missed.len() >= 10);
+    let seen = [&fills.events[..], &missed, &joined[0].events].concat();
+    assert_eq!(seen, trades(&events, 1, ..));
     finish(nodes, &mq).await;
 }

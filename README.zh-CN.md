@@ -40,12 +40,7 @@ let reply = batcher.submit(7, command).await?;
 
 每个节点先用 `GrpcRouter::add_peer` 登记对端地址，整个集群只调用一次 `bootstrap_group`。所有节点必须使用同一版本。
 
-- **下单**　`order_id` 在合约内唯一，`timestamp_ns` 是可信的 Unix 纳秒时间，重试必须原样重发，见[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
-- **分组**　同组合约互相影响，一个合约的分区不可用时，整组的水位停止推进。需要隔离时分到不同的组。
-- **快照**　Learner 需要 S3 读写权限，其他节点只读。S3 或 Learner 离线时撮合照常，但投票节点的 WAL 会持续增长，需要监控磁盘。
-- **消费回报**　用 `match_events::EventBatch::decode` 解码后逐条判断。`seq` 等于上次加 1 时处理，不大于上次时跳过，跳号时停止消费并报警。柜台分片时可以写多个 topic，规则见[写入的 topic](./DESIGN.zh-CN.md#写入的-topic)。
-- **主题**　3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topics` 会返回全部不合格项。
-- **行情**　先 `Subscribe` 再 `GetDepth`，断开后重做一遍。做市商用 `SubscribeFills` 直接收成交，见[行情](./DESIGN.zh-CN.md#行情)。
+接入前先读设计文档中的[投递](./DESIGN.zh-CN.md#投递)、[行情](./DESIGN.zh-CN.md#行情)、[快照](./DESIGN.zh-CN.md#快照)、[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
 
 ## 压测和更多验证
 
@@ -53,7 +48,7 @@ let reply = batcher.submit(7, command).await?;
 
 | 验证 | 命令 |
 |---|---|
-| 压测 | `TMPDIR=/var/tmp cargo run --release -p match-bench -- bench --contracts 4 --contracts-per-group 4 --concurrency 256` |
+| 压测 | `TMPDIR=/var/tmp cargo run --release -p match-bench -- bench --contracts 16 --dedicated-contracts 3 --contracts-per-group 13 --concurrency 32768 --batch-size 16384 --depth 8 --duration-secs 3` |
 | 百万挂单快照的安装和恢复 | `cargo test --release -p match-bench --test cluster lagging_node -- --nocapture` |
 | 随机故障 | `MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults -- --nocapture` |
 | 重启与切主耗时 | `MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture` |

@@ -2,9 +2,9 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use match_raft::config::{Entry, LogId, TypeConfig, Vote};
+use match_raft::network::AppendReply;
 use match_raft::network::proto::RaftRequest;
 use match_raft::network::proto::raft_transport_client::RaftTransportClient;
-use match_raft::network::{AppendReply, Lane, PeerInfo, Rpc};
 use openraft::EntryPayload;
 use openraft::entry::RaftEntry;
 use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
@@ -331,18 +331,9 @@ async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
     let held = leader.send(order(1, Ask)).await;
     wait_until!(slow.applied() >= held);
     net.isolate(3);
-    let info = nodes[0]
-        .router
-        .call(2, Lane::Replication, 1, Rpc::PeerInfo, WAIT);
-    let (_, _, config_id): PeerInfo = info.await.unwrap();
     for _ in 0..ENTRIES {
-        let batch = RaftPayload::Batch {
-            contract_id: 1,
-            config_id,
-            timestamp_ns: 0,
-            commands: vec![cancel(u64::MAX, u64::MAX); 1 << 14],
-        };
-        leader.raft.client_write(batch).await.unwrap();
+        let cancels = vec![cancel(u64::MAX, u64::MAX); 1 << 14];
+        write_batch(&nodes[id as usize - 1], 1, 0, cancels).await;
     }
     let received = || {
         let metrics = slow.raft.metrics();

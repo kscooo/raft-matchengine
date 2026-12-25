@@ -14,32 +14,60 @@ async fn cached_snapshot_serves_lagging_voter_and_failover_during_s3_outage() {
     run_elections(endpoint, Some(service)).await;
 }
 
+type Pair = [MatchCommand; 2];
+
+fn expected_pairs(pairs: &[Pair]) -> Vec<MatchEvent> {
+    let books = [(7, 0), (8, 1)].map(|(contract, i)| {
+        let commands: Vec<_> = pairs.iter().map(|pair| pair[i]).collect();
+        replay(contract, &commands)
+    });
+    books.concat()
+}
+
+async fn both(g: Group<'_>, pair: Pair, rejections: [Option<RejectReason>; 2]) -> [u64; 2] {
+    let (a, b) = tokio::join!(biased; g.on(7, pair[0]), g.on(8, pair[1]));
+    assert_eq!([a.rejection, b.rejection], rejections, "{pair:?}");
+    assert_eq!(b.applied_log_index, a.applied_log_index + 1);
+    [a.applied_log_index, b.applied_log_index]
+}
+
 async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Service>>>) {
     let net = Net::with(&endpoint);
     let mq = MemoryDownstream::new();
     let sinks = [(); 4].map(|_| Sink::new(mq.clone()));
-    let nodes = net.start(CLUSTER, plain, |i| sinks[i].clone()).await;
+    let configure = |opts: &mut GroupOptions| {
+        opts.contracts = two_books();
+        opts.batcher_config.max_batch_size = 2;
+        opts.batcher_config.max_batch_wait = Duration::from_millis(25);
+    };
+    let nodes = net.start(CLUSTER, configure, |i| sinks[i].clone()).await;
     let all = groups(&nodes);
     let [old, target, other] = ring(&all).await;
     let (leader, lagging, follower, learner) = (all[old], all[target], all[other], all[3]);
+    let executed = |i: usize| stats(&nodes[i]).commands_executed as usize;
     net.isolate(lagging.node_id);
 
-    let mut cmds: Vec<_> = (1..=5).map(|id| order(id, Ask)).collect();
+    let resting = |id| [gtc(id, Ask, 100, 3), gtc(id, Bid, 100, 3)];
+    let mut pairs: Vec<Pair> = (1..=5).map(resting).collect();
     let mut confirmed = 0;
-    for &cmd in &cmds {
-        confirmed = leader.send(cmd).await;
+    for &pair in &pairs {
+        [_, confirmed] = both(leader, pair, [None; 2]).await;
         leader.confirm(confirmed).await;
     }
     sinks[old].block(true);
-    cmds.push(by_user(1, order(6, Bid)));
-    let trade = leader.send(cmds[5]).await;
-    sinks[old].stuck_on(trade).await;
-    wait_until!(learner.applied() == trade);
+    let crossing = [by_user(1, order(6, Bid)), place(6, Ask, 100, 4, Ioc)];
+    pairs.push(crossing);
+    let [first, last] = both(leader, crossing, [None; 2]).await;
+    let entries = stats(&nodes[old]).entries_per_batch;
+    assert_eq!((entries.count, entries.min, executed(old)), (6, 2, 12));
+    sinks[old].stuck_on(first).await;
+    assert!(!sinks[old].attempts.lock().contains(&last));
+    wait_until!(learner.applied() == last);
     let live = leader.hash();
 
     learner.trigger_snapshot().await;
     for g in [leader, learner, follower] {
-        wait_until!(g.snapshot_index() == Some(trade));
+        wait_until!(g.snapshot_index() == Some(last));
         assert_eq!(g.stored().await, learner.stored().await);
     }
     let seen = lagging.raft.metrics().borrow_watched().last_log_index;
@@ -54,50 +82,55 @@ async fn run_elections(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s3::Ser
     }
     net.heal(lagging.node_id);
     leader.reconnect(lagging.node_id).await;
-    wait_until!(lagging.snapshot_index() == Some(trade));
+    wait_until!(lagging.snapshot_index() == Some(last));
     for g in [leader, lagging, follower, learner] {
-        wait_until!(g.applied() == trade);
-        assert_eq!((g.watermark(), g.pending()), (confirmed, 1));
+        wait_until!(g.applied() == last);
+        assert_eq!((g.watermark(), g.pending()), (confirmed, 2));
         assert_eq!(g.hash(), live);
     }
-    assert_eq!(delivered(&mq), expected(&cmds[..5]));
+    assert_eq!(lagging.depth(7), (vec![], vec![(100, 11)]));
+    assert_eq!(lagging.depth(8), (vec![(100, 11)], vec![]));
+    assert_eq!(delivered(&mq), expected_pairs(&pairs[..5]));
 
     follower.elect(false);
     net.isolate(leader.node_id);
     lagging.leads().await;
-    lagging.confirm(trade).await;
-    assert_eq!(*sinks[target].attempts.lock(), [trade]);
-    assert_eq!(lagging.hash(), live);
-    assert_eq!(delivered(&mq), expected(&cmds));
-    assert!(trail(&mq).ends_with(&[
-        "cancel 1 1 SelfTradePrevention".into(),
-        "trade 6x2 1@100 left 0".into()
-    ]));
-    cmds.push(order(7, Bid));
-    let last = lagging.send(cmds[6]).await;
+    lagging.confirm(last).await;
+    assert_eq!(*sinks[target].attempts.lock(), [first, last]);
+    assert_eq!((executed(target), lagging.hash()), (0, live));
+    assert_eq!(delivered(&mq), expected_pairs(&pairs));
+    assert_eq!(only("cancel", &mq), ["cancel 1 3 SelfTradePrevention"]);
+    let taken = ["trade 6x1 3@100 left 0", "trade 6x2 1@100 left 2"];
+    assert_eq!(only("trade", &mq), [taken[1], taken[0], taken[1]]);
+    pairs.push(crossing);
+    both(lagging, crossing, [Some(DuplicateOrderId); 2]).await;
+    pairs.push([gtc(7, Bid, 101, 1); 2]);
+    let [_, last] = both(lagging, pairs[7], [None, Some(InvalidPrice)]).await;
     net.heal(leader.node_id);
     net.heal(learner.node_id);
     lagging.settle(&nodes).await;
-    assert_eq!(delivered(&mq), expected(&cmds));
+    assert_eq!(delivered(&mq), expected_pairs(&pairs));
+    assert!(only("trade", &mq).contains(&"trade 7x2 1@100 left 1".into()));
 
     leader.elect(false);
     follower.elect(true);
     sinks[target].block(true);
-    cmds.push(order(8, Bid));
-    let pending = lagging.send(cmds[7]).await;
-    sinks[target].stuck_on(pending).await;
-    wait_until!(follower.applied() == pending);
-    assert_eq!((follower.watermark(), follower.pending()), (last, 1));
+    pairs.push([order(8, Bid), order(8, Ask)]);
+    let pending = both(lagging, pairs[8], [None; 2]).await;
+    sinks[target].stuck_on(pending[0]).await;
+    wait_until!(follower.applied() == pending[1]);
+    assert_eq!((follower.watermark(), follower.pending()), (last, 2));
     let live = lagging.hash();
     net.isolate(lagging.node_id);
     follower.leads().await;
-    follower.confirm(pending).await;
-    assert_eq!(*sinks[other].attempts.lock(), [pending]);
+    follower.confirm(pending[1]).await;
+    assert_eq!(*sinks[other].attempts.lock(), pending);
     net.heal(lagging.node_id);
     follower.reconnect(lagging.node_id).await;
     follower.settle(&nodes).await;
     assert_eq!(follower.hash(), live);
-    assert_eq!(delivered(&mq), expected(&cmds));
+    assert_eq!(delivered(&mq), expected_pairs(&pairs));
+    assert_eq!([old, target, other, 3].map(executed), [18, 6, 18, 18]);
     if let Some(service) = service {
         wait_until!(service.lock().failed_requests > 0);
     }

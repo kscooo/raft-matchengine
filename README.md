@@ -40,12 +40,7 @@ let reply = batcher.submit(7, command).await?;
 
 Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_group` is called once for the whole cluster. All nodes must run the same version.
 
-- **Orders**　`order_id` is unique within a contract, `timestamp_ns` is trusted Unix time in nanoseconds, and retries must be identical, see [order time and deduplication](./DESIGN.md#order-time-and-deduplication).
-- **Groups**　Contracts in one group affect each other. If the partition of one contract is down, the watermark of the whole group stops. Use separate groups for isolation.
-- **Snapshots**　Learners need read and write access to S3, other nodes read only. While S3 or the learner is down, matching continues but the WAL of the voters keeps growing, so monitor the disk.
-- **Consuming events**　Decode with `match_events::EventBatch::decode` and check every event. Process it when `seq` is the last one plus 1, skip it when it is not larger, and stop with an alert on a gap. A sharded gateway can use several topics, with the rules in [topics](./DESIGN.md#topics).
-- **Topic**　3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topics` returns every problem it finds.
-- **Market data**　Call `Subscribe`, then `GetDepth`, and repeat both after a disconnect. Market makers receive fills directly through `SubscribeFills`, see [market data](./DESIGN.md#market-data).
+Before integrating, read [delivery](./DESIGN.md#delivery), [market data](./DESIGN.md#market-data), [snapshots](./DESIGN.md#snapshots) and [order time and deduplication](./DESIGN.md#order-time-and-deduplication) in the design.
 
 ## Benchmarks and further checks
 
@@ -53,7 +48,7 @@ Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_gro
 
 | Check | Command |
 |---|---|
-| Benchmark | `TMPDIR=/var/tmp cargo run --release -p match-bench -- bench --contracts 4 --contracts-per-group 4 --concurrency 256` |
+| Benchmark | `TMPDIR=/var/tmp cargo run --release -p match-bench -- bench --contracts 16 --dedicated-contracts 3 --contracts-per-group 13 --concurrency 32768 --batch-size 16384 --depth 8 --duration-secs 3` |
 | Install and recover a snapshot of a million orders | `cargo test --release -p match-bench --test cluster lagging_node -- --nocapture` |
 | Random faults | `MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults -- --nocapture` |
 | Restart and failover time | `MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture` |
