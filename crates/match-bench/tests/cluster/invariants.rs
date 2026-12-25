@@ -11,7 +11,9 @@ struct Open {
     user: u64,
     side: Side,
     price: i64,
+    qty: u64,
     left: u64,
+    post_only: bool,
 }
 
 #[derive(Default)]
@@ -40,18 +42,78 @@ impl Reference {
         best.filter(|&i| crosses(side, limit, self.open[i].price))
     }
 
+    fn sweep(&mut self, taker: &mut Open, events: &mut Vec<String>) {
+        while taker.left > 0
+            && let Some(i) = self.maker(taker.side, taker.price)
+        {
+            let maker = &mut self.open[i];
+            if maker.user == taker.user {
+                events.push(format!(
+                    "cancel {} {} SelfTradePrevention",
+                    maker.id, maker.left
+                ));
+                self.open.remove(i);
+                continue;
+            }
+            let traded = taker.left.min(maker.left);
+            taker.left -= traded;
+            maker.left -= traded;
+            events.push(format!(
+                "trade {}x{} {traded}@{} left {}",
+                taker.id, maker.id, maker.price, maker.left
+            ));
+            if maker.left == 0 {
+                self.open.remove(i);
+            }
+        }
+    }
+
+    fn amend(&mut self, i: usize, price: i64, qty: u64) -> Vec<String> {
+        let Open {
+            id,
+            side,
+            left,
+            post_only,
+            ..
+        } = self.open[i];
+        let filled = self.open[i].qty - left;
+        if qty <= filled {
+            self.open.remove(i);
+            return vec![format!("cancel {id} {left} UserRequest")];
+        }
+        if post_only && self.maker(side, price).is_some() {
+            return vec![format!("reject {id} PostOnlyWouldCross")];
+        }
+        let left = qty - filled;
+        let mut events = vec![format!("amend {id} {qty}@{price} left {left}")];
+        let keeps_its_place = price == self.open[i].price && qty <= self.open[i].qty;
+        let order = &mut self.open[i];
+        (order.price, order.qty, order.left) = (price, qty, left);
+        if !keeps_its_place {
+            let mut order = self.open.remove(i);
+            self.sweep(&mut order, &mut events);
+            if order.left > 0 {
+                self.open.push(order);
+            }
+        }
+        events
+    }
+
     fn execute(&mut self, cmd: MatchCommand) -> Vec<String> {
         let reject = |id: u64, reason: RejectReason| vec![format!("reject {id} {reason:?}")];
         let (id, user, side, qty, limit, tif) = match cmd {
-            CancelOrder { order_id, user_id } => {
+            CancelOrder { order_id, user_id }
+            | AmendOrder {
+                order_id, user_id, ..
+            } => {
                 let found = self.open.iter().position(|o| o.id == order_id);
                 return match found {
                     None => reject(order_id, OrderNotFound),
-                    Some(i) if self.open[i].user != user_id => reject(order_id, UnauthorizedCancel),
-                    Some(i) => {
-                        let left = self.open.remove(i).left;
-                        vec![format!("cancel {order_id} {left} UserRequest")]
-                    }
+                    Some(i) if self.open[i].user != user_id => reject(order_id, Unauthorized),
+                    Some(i) => match cmd {
+                        AmendOrder { price, qty, .. } => self.amend(i, price, qty),
+                        _ => self.amend(i, 0, 0),
+                    },
                 };
             }
             PlaceLimit {
@@ -103,30 +165,18 @@ impl Reference {
             return reject(id, FokInsufficientLiquidity);
         }
 
-        let (mut left, mut events) = (qty, vec![]);
-        while left > 0
-            && let Some(i) = self.maker(side, limit)
-        {
-            let maker = &mut self.open[i];
-            if maker.user == user {
-                events.push(format!(
-                    "cancel {} {} SelfTradePrevention",
-                    maker.id, maker.left
-                ));
-                self.open.remove(i);
-                continue;
-            }
-            let traded = left.min(maker.left);
-            left -= traded;
-            maker.left -= traded;
-            events.push(format!(
-                "trade {id}x{} {traded}@{} left {}",
-                maker.id, maker.price, maker.left
-            ));
-            if maker.left == 0 {
-                self.open.remove(i);
-            }
-        }
+        let mut order = Open {
+            id,
+            user,
+            side,
+            price: limit,
+            qty,
+            left: qty,
+            post_only: tif == PostOnly,
+        };
+        let mut events = vec![];
+        self.sweep(&mut order, &mut events);
+        let left = order.left;
         if left == 0 {
             return events;
         }
@@ -134,14 +184,7 @@ impl Reference {
         events.push(match tif {
             Ioc | Fok => format!("cancel {id} {left} IocRemainder"),
             _ if resting < LIMIT => {
-                let price = limit;
-                self.open.push(Open {
-                    id,
-                    user,
-                    side,
-                    price,
-                    left,
-                });
+                self.open.push(order);
                 format!("accept {id} {left}")
             }
             _ if left < qty => format!("cancel {id} {left} OpenOrderLimitExceeded"),
@@ -185,17 +228,24 @@ fn accounted(id: u64, events: &[MatchEvent]) -> u64 {
     parts.sum()
 }
 
-fn random(rng: &mut StdRng, placed: &mut Vec<MatchCommand>) -> MatchCommand {
+fn random(rng: &mut StdRng, placed: &mut Vec<MatchCommand>, open: &[Open]) -> MatchCommand {
     let recent = placed[placed.len().saturating_sub(60)..].choose(rng);
-    match (rng.gen_range(0..100), recent) {
+    match (rng.gen_range(0..100), recent, open.choose(rng)) {
         (
             0..22,
             Some(&PlaceLimit {
                 order_id, user_id, ..
             }),
+            _,
         ) => cancel(order_id, user_id + u64::from(rng.gen_ratio(1, 6))),
-        (22..27, Some(&retry)) => retry,
-        (dice, _) => {
+        (22..27, Some(&retry), _) => retry,
+        (80.., _, Some(order)) => {
+            let other = rng.gen_range(95..=105);
+            let price = if rng.r#gen() { order.price } else { other };
+            let user = order.user + u64::from(rng.gen_ratio(1, 10));
+            amend(order.id, user, price, rng.gen_range(0..=20))
+        }
+        (dice, ..) => {
             let id = placed.len() as u64 + 1;
             let side = if rng.r#gen() { Bid } else { Ask };
             let (price, qty) = (rng.gen_range(95..=105), rng.gen_range(1..=20));
@@ -226,7 +276,7 @@ async fn random_orders_of_every_type_match_a_plain_reference_book() {
     let [g, _] = groups(&nodes);
     let (mut book, mut outcomes) = (Reference::default(), BTreeSet::new());
     let mut done = 0;
-    let mut run = async |cmds: Vec<MatchCommand>| {
+    let mut run = async |book: &mut Reference, cmds: Vec<MatchCommand>| {
         let replies = futures::future::join_all(cmds.iter().map(|&cmd| g.on(1, cmd))).await;
         g.settle(&nodes).await;
         let all = mq.snapshot_events();
@@ -240,15 +290,19 @@ async fn random_orders_of_every_type_match_a_plain_reference_book() {
             {
                 assert_eq!(accounted(order_id, events), qty, "{cmd:?}");
             }
-            let reasons = actual.iter().filter(|e| !e.starts_with("trade"));
-            outcomes.extend(reasons.map(|e| e.rsplit(' ').next().unwrap().to_owned()));
+            let amends = matches!(cmd, AmendOrder { .. });
+            let words = actual.iter().flat_map(|e| e.split(' '));
+            let words = words.filter(|word| word.chars().all(char::is_alphabetic));
+            outcomes.extend(words.map(|word| (amends, word.to_owned())));
         }
         book.check(g);
     };
     let mut placed = vec![];
     for _ in 0..100 {
         let count = rng.gen_range(1..=64);
-        run((0..count).map(|_| random(&mut rng, &mut placed)).collect()).await;
+        let cmds = (0..count).map(|_| random(&mut rng, &mut placed, &book.open));
+        let cmds = cmds.collect();
+        run(&mut book, cmds).await;
     }
     for _ in 0..2 {
         for orders in placed.chunks(256) {
@@ -259,13 +313,16 @@ async fn random_orders_of_every_type_match_a_plain_reference_book() {
                 | PlaceMarket {
                     order_id, user_id, ..
                 }
-                | CancelOrder { order_id, user_id } => cancel(order_id, user_id),
+                | CancelOrder { order_id, user_id }
+                | AmendOrder {
+                    order_id, user_id, ..
+                } => cancel(order_id, user_id),
             });
-            run(cancels.collect()).await;
+            run(&mut book, cancels.collect()).await;
         }
         assert_eq!(g.active(), 0);
     }
-    outcomes.retain(|reason| reason.parse::<u64>().is_err());
-    assert_eq!(outcomes.len(), 10, "{outcomes:?}");
+    outcomes.remove(&(true, "SelfTradePrevention".to_owned()));
+    assert_eq!(outcomes.len(), 24, "{outcomes:?}");
     finish(nodes, &mq).await;
 }

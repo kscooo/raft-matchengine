@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use match_core::MatchCommand::{self, CancelOrder, PlaceLimit, PlaceMarket};
+use match_core::MatchCommand::{self, AmendOrder, CancelOrder, PlaceLimit, PlaceMarket};
 use match_core::RejectReason::{self, *};
 use match_core::Side::{self, *};
 use match_core::TimeInForce::{self, *};
@@ -103,11 +103,21 @@ fn cancel(order_id: u64, user_id: u64) -> MatchCommand {
     CancelOrder { order_id, user_id }
 }
 
+fn amend(order_id: u64, user_id: u64, price: i64, qty: u64) -> MatchCommand {
+    AmendOrder {
+        order_id,
+        user_id,
+        price,
+        qty,
+    }
+}
+
 fn by_user(user: u64, mut cmd: MatchCommand) -> MatchCommand {
     match &mut cmd {
-        PlaceLimit { user_id, .. } | PlaceMarket { user_id, .. } | CancelOrder { user_id, .. } => {
-            *user_id = user
-        }
+        PlaceLimit { user_id, .. }
+        | PlaceMarket { user_id, .. }
+        | CancelOrder { user_id, .. }
+        | AmendOrder { user_id, .. } => *user_id = user,
     }
     cmd
 }
@@ -115,7 +125,7 @@ fn by_user(user: u64, mut cmd: MatchCommand) -> MatchCommand {
 fn at(time: u64, mut cmd: MatchCommand) -> MatchCommand {
     match &mut cmd {
         PlaceLimit { timestamp_ns, .. } | PlaceMarket { timestamp_ns, .. } => *timestamp_ns = time,
-        CancelOrder { .. } => {}
+        CancelOrder { .. } | AmendOrder { .. } => {}
     }
     cmd
 }
@@ -143,7 +153,8 @@ fn untimed(mut events: Vec<MatchEvent>) -> Vec<MatchEvent> {
         let (MatchEvent::OrderAccepted { timestamp_ns, .. }
         | MatchEvent::OrderRejected { timestamp_ns, .. }
         | MatchEvent::TradeExecuted { timestamp_ns, .. }
-        | MatchEvent::OrderCanceled { timestamp_ns, .. }) = event;
+        | MatchEvent::OrderCanceled { timestamp_ns, .. }
+        | MatchEvent::OrderAmended { timestamp_ns, .. }) = event;
         assert!(std::mem::take(timestamp_ns) > 0);
     }
     events
@@ -159,7 +170,8 @@ fn reported(mq: &MemoryDownstream, contract: u32) -> Vec<MatchEvent> {
         let (MatchEvent::OrderAccepted { contract_id, .. }
         | MatchEvent::OrderRejected { contract_id, .. }
         | MatchEvent::TradeExecuted { contract_id, .. }
-        | MatchEvent::OrderCanceled { contract_id, .. }) = event;
+        | MatchEvent::OrderCanceled { contract_id, .. }
+        | MatchEvent::OrderAmended { contract_id, .. }) = event;
         *contract_id == contract
     });
     events
@@ -191,6 +203,13 @@ fn describe(event: MatchEvent) -> String {
             reason,
             ..
         } => format!("cancel {order_id} {canceled_qty} {reason:?}"),
+        MatchEvent::OrderAmended {
+            order_id,
+            price,
+            qty,
+            remaining,
+            ..
+        } => format!("amend {order_id} {qty}@{price} left {remaining}"),
     }
 }
 

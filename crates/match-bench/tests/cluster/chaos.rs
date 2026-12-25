@@ -66,13 +66,17 @@ impl Load {
                 return;
             }
             let recent = own[own.len().saturating_sub(40)..].choose(&mut rng);
-            let (key, cmd) = match (rng.gen_range(0..100), recent) {
-                (0..25, Some(&key)) => {
+            let (key, cmd) = match (rng.gen_range(0..100), recent, own.last()) {
+                (0..25, Some(&key), _) => {
                     let stranger = u64::from(rng.gen_ratio(1, 10));
                     (key, cancel(key.1, owner(key.1) + stranger))
                 }
-                (25..30, Some(&key)) => (key, self.orders.lock()[&key]),
-                (dice, _) => {
+                (25..30, Some(&key), _) => (key, self.orders.lock()[&key]),
+                (70.., _, Some(&key)) if self.is_gtc(key) => {
+                    let (price, qty) = (rng.gen_range(994..=1006), rng.gen_range(1..=20));
+                    (key, amend(key.1, owner(key.1), price, qty))
+                }
+                (dice, ..) => {
                     let id = (client << 32) | n;
                     let side = if rng.r#gen() { Bid } else { Ask };
                     let (price, qty) = (rng.gen_range(994..=1006), rng.gen_range(1..=20));
@@ -104,12 +108,16 @@ impl Load {
         }
     }
 
+    fn is_gtc(&self, key: Key) -> bool {
+        matches!(self.orders.lock()[&key], PlaceLimit { tif: Gtc, .. })
+    }
+
     fn command(&self, contract: u32, events: &[MatchEvent]) -> MatchCommand {
         let found = events.iter().find_map(|event| match *event {
             MatchEvent::OrderRejected {
                 order_id,
                 user_id,
-                reason: OrderNotFound | UnauthorizedCancel,
+                reason: OrderNotFound | Unauthorized,
                 ..
             }
             | MatchEvent::OrderCanceled {
@@ -118,6 +126,13 @@ impl Load {
                 reason: CancelReason::UserRequest,
                 ..
             } => Some(cancel(order_id, user_id)),
+            MatchEvent::OrderAmended {
+                order_id,
+                user_id,
+                price,
+                qty,
+                ..
+            } => Some(amend(order_id, user_id, price, qty)),
             MatchEvent::OrderCanceled {
                 reason: CancelReason::SelfTradePrevention,
                 ..
@@ -323,15 +338,21 @@ async fn random_faults_never_change_what_was_matched() {
     assert_eq!(last.hash()[..], digest.finalize()[..]);
     let replies = std::mem::take(&mut *load.replies.lock());
     for (key, cmd, reply) in &replies {
-        let done = executed.get(&(key.0, reply.last_seq));
-        assert_eq!(done, Some(&(*cmd, reply.trades_executed)), "{reply:?}");
+        let (done, trades) = executed[&(key.0, reply.last_seq)];
+        let cmd = match (done, *cmd) {
+            (CancelOrder { .. }, AmendOrder { .. }) => cancel(key.1, owner(key.1)),
+            (_, cmd) => cmd,
+        };
+        assert_eq!((done, trades), (cmd, reply.trades_executed), "{reply:?}");
     }
     let trades = |e: &&MatchEvent| matches!(e, MatchEvent::TradeExecuted { .. });
+    let amended = |e: &&MatchEvent| matches!(e, MatchEvent::OrderAmended { .. });
+    let amends = events.iter().filter(amended).count();
     let (commands, trades) = (executed.len(), events.iter().filter(trades).count());
     println!(
-        "{commands} commands, {trades} trades, {} replies",
+        "{commands} commands, {trades} trades, {amends} amends, {} replies",
         replies.len()
     );
-    assert!(trades > 0 && replies.len() > commands / 2);
+    assert!(trades > 0 && amends > 0 && replies.len() > commands / 2);
     stop(nodes).await;
 }

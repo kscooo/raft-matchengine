@@ -26,7 +26,7 @@ pub enum BatcherError {
     Busy,
     #[error("order waited in the ingress queue past the limit and was not executed")]
     QueueTimeout,
-    #[error("unconfirmed downstream events exceed the limit, new orders are paused")]
+    #[error("unconfirmed downstream events exceed the limit, new orders and amends are paused")]
     DownstreamLagging,
     #[error("batcher channel closed")]
     Closed,
@@ -217,15 +217,14 @@ impl CommandBatcher {
         let metrics = &self.observer.metrics;
         if let MatchCommand::PlaceLimit { timestamp_ns, .. }
         | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
+            && Duration::from_nanos(timestamp_ns) > unix_time() + MAX_CLOCK_SKEW
         {
-            if Duration::from_nanos(timestamp_ns) > unix_time() + MAX_CLOCK_SKEW {
-                metrics.future_timestamp_rejected.add(1);
-                return Err(BatcherError::FutureTimestamp);
-            }
-            if self.backlog.rejects_orders() {
-                metrics.downstream_lagging_rejected.add(1);
-                return Err(BatcherError::DownstreamLagging);
-            }
+            metrics.future_timestamp_rejected.add(1);
+            return Err(BatcherError::FutureTimestamp);
+        }
+        if !matches!(cmd, MatchCommand::CancelOrder { .. }) && self.backlog.rejects_orders() {
+            metrics.downstream_lagging_rejected.add(1);
+            return Err(BatcherError::DownstreamLagging);
         }
         let (reply, rx) = oneshot::channel();
         let item = PendingCmd {

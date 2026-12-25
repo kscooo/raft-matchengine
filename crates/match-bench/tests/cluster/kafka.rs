@@ -193,6 +193,7 @@ async fn bursts_are_merged_split_by_size_and_decoded_without_loss() {
         limit(max - 7, 4, Bid, 0, 1, Gtc),
         limit(max - 8, 4, Bid, 5, 0, Gtc),
         limit(max - 9, 4, Bid, 5, 6, Gtc),
+        amend(max - 9, 4, high, max),
         cancel(max - 9, 4),
     ];
     for cmd in script {

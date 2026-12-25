@@ -143,7 +143,7 @@ pub enum RejectReason {
     InvalidQty,
     DuplicateOrderId,
     OrderNotFound,
-    UnauthorizedCancel,
+    Unauthorized,
     PostOnlyWouldCross,
     FokInsufficientLiquidity,
     NoCounterpartyLiquidity,
@@ -178,6 +178,12 @@ pub enum MatchCommand {
     CancelOrder {
         order_id: OrderId,
         user_id: UserId,
+    },
+    AmendOrder {
+        order_id: OrderId,
+        user_id: UserId,
+        price: Price,
+        qty: Qty,
     },
 }
 
@@ -259,6 +265,16 @@ pub enum MatchEvent {
         canceled_qty: Qty,
         reason: CancelReason,
     },
+    OrderAmended {
+        seq: SeqId,
+        contract_id: ContractId,
+        timestamp_ns: u64,
+        order_id: OrderId,
+        user_id: UserId,
+        price: Price,
+        qty: Qty,
+        remaining: Qty,
+    },
 }
 
 impl MatchEvent {
@@ -268,7 +284,8 @@ impl MatchEvent {
             MatchEvent::OrderAccepted { seq, .. }
             | MatchEvent::OrderRejected { seq, .. }
             | MatchEvent::TradeExecuted { seq, .. }
-            | MatchEvent::OrderCanceled { seq, .. } => seq,
+            | MatchEvent::OrderCanceled { seq, .. }
+            | MatchEvent::OrderAmended { seq, .. } => seq,
         }
     }
 
@@ -278,7 +295,8 @@ impl MatchEvent {
             MatchEvent::OrderAccepted { timestamp_ns, .. }
             | MatchEvent::OrderRejected { timestamp_ns, .. }
             | MatchEvent::TradeExecuted { timestamp_ns, .. }
-            | MatchEvent::OrderCanceled { timestamp_ns, .. } => timestamp_ns,
+            | MatchEvent::OrderCanceled { timestamp_ns, .. }
+            | MatchEvent::OrderAmended { timestamp_ns, .. } => timestamp_ns,
         }
     }
 }

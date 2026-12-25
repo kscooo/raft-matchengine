@@ -143,6 +143,8 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
         let refused = g.try_on(contract, order(4, Bid)).await;
         assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
     }
+    let refused = g.try_on(1, amend(1, 1, 100, 1)).await;
+    assert!(matches!(refused, Err(BatcherError::DownstreamLagging)));
     g.send(cmds[3]).await;
     g.send(cmds[4]).await;
     assert_eq!((g.active(), g.watermark()), (1, first));
@@ -165,7 +167,7 @@ async fn mq_outage_rejects_new_orders_but_keeps_cancels_running_until_the_hard_l
     g.confirm(last).await;
     assert_eq!(delivered(&sink.downstream), expected(&cmds));
     let rejected = stats().downstream_lagging_rejected;
-    assert_eq!((rejected, stats().write_errors), (2, 0));
+    assert_eq!((rejected, stats().write_errors), (3, 0));
     finish(nodes, &sink.downstream).await;
 }
 
@@ -192,11 +194,11 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
     wait_until!(stats(&nodes[0]).batch_size.count == 6);
 
     let takers = [place(7, Bid, 100, 1, Ioc), market(8, Bid, 1, 0, None)];
-    let expired = takers.map(send);
+    let expired = [takers[0], takers[1], amend(2, 2, 100, 5)].map(send);
     let cancel = send(cancel(1, 1));
     sleep(Duration::from_millis(2_200)).await;
     let recent: Vec<_> = (100..400).map(|id| send(gtc(id, Ask, 200, 1))).collect();
-    wait_until!(stats(&nodes[0]).commands_submitted == 309);
+    wait_until!(stats(&nodes[0]).commands_submitted == 310);
     assert_eq!(g.active(), 5);
     net.heal(2);
     for reply in expired {
@@ -208,7 +210,7 @@ async fn stalled_orders_expire_unexecuted_while_cancels_and_recent_orders_run() 
     }
     assert_eq!(g.active(), 305);
     let stats = stats(&nodes[0]);
-    assert_eq!((stats.queue_timeout_rejected, stats.write_errors), (2, 0));
+    assert_eq!((stats.queue_timeout_rejected, stats.write_errors), (3, 0));
     assert!(stats.batch_size.max > 256);
 
     for cmd in takers {

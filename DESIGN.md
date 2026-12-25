@@ -22,7 +22,7 @@ flowchart TB
     S3 -.-> F
 ```
 
-- **External gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, cancels and delivery, and refuses commands with unknown fields.
+- **External gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, amends, cancels and delivery, and refuses commands with unknown fields.
 - **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. The state machine therefore never reads the local clock, uses floating point, iterates over a hash map or depends on runtime configuration.
 - **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space. If the partition of one contract is down, the watermark of the whole group stops, so use separate groups for isolation.
 - **Config digest**　Computed from the group ID and the trading rules, and carried by every log entry, every snapshot and `group.meta`. A mismatch stops the group. Any code change that alters matching results must raise `GROUP_CONFIG_VERSION`.
@@ -37,7 +37,7 @@ Each group has one bounded queue. Every round takes the queued commands, buckets
 | `queue_capacity` | 8192 | Returns `Busy` when the queue is full |
 | `max_batch_size` | 4096 | Most commands per round |
 | `max_batch_wait` | 0 | Extra wait to fill a batch |
-| `max_queue_wait` | 5 s | A new order queued for longer returns `QueueTimeout`, cancels are exempt |
+| `max_queue_wait` | 5 s | A new order or amend queued for longer returns `QueueTimeout`, cancels are exempt |
 
 ### Delivery
 
@@ -47,7 +47,7 @@ Delivery is **at least once**, and consumers deduplicate. Every replica keeps un
 - **Watermark**　It reaches a log entry only after all events up to and including it are acknowledged on every topic. One `AdvanceWatermark` is written every 16 batches or 10 ms, and the replicas then release the events.
 - **Resending**　Any failed message ends the whole session. Sending restarts from the first unconfirmed message of every contract on every topic, with a delay that doubles from 1 ms to 1 s.
 - **First message alone**　A new session sends its first message alone and opens up to 5 after the ack. Otherwise the first could be rejected after later ones were written, which leaves a gap.
-- **Backlog**　When a group reaches `order_reject_bytes` (1 GiB) of unconfirmed events, new orders return `DownstreamLagging` and cancels still work. At `apply_stall_bytes` (2 GiB) it stops applying its log.
+- **Backlog**　When a group reaches `order_reject_bytes` (1 GiB) of unconfirmed events, new orders and amends return `DownstreamLagging` and cancels still work. At `apply_stall_bytes` (2 GiB) it stops applying its log.
 
 Other systems can implement `DownstreamSink` under three rules: `send` does not block; messages of one contract and one `route` are written in call order; after a failed message, no later message of the session is written. The format is in [events.proto](./crates/match-events/proto/events.proto).
 
@@ -152,6 +152,22 @@ Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one pr
 - **Open orders per user**　`max_open_orders_per_user` is 500 by default for both sides together, and `max_open_orders_by_user` sets it for single users such as market makers. Both are trading rules and cannot change once the group exists. A user at the limit can still take but not rest, and a partly filled GTC order loses its remainder.
 - **Other rules**　See `ContractRules`. The defaults are loose, so set them per contract.
 
+### Amends
+
+`AmendOrder` carries the order ID, the new price and the new total quantity, which includes what is already filled. The ID, side and type stay the same.
+
+| Case | Result |
+|---|---|
+| Same price, total quantity not raised | Changed in place, keeps its place in the queue |
+| New price or larger quantity | Goes to the back of the queue at its price. It trades at once if the price crosses, or returns `PostOnlyWouldCross` for a `PostOnly` order |
+| New total not above the filled quantity | The rest is cancelled, reported as `OrderCanceled` |
+| Order not in the book | `OrderNotFound` |
+
+- **Rejections**　The original order stays unchanged and keeps its place. Price and quantity are checked against `ContractRules`, using the total quantity.
+- **Events**　`OrderAmended` comes first, with `remaining` as it was before any trade, followed by the trades the new price causes.
+- **Repeats**　The quantity is a total, so running the same amend twice adds no quantity, causes no extra trade and keeps the place. A late old amend does overwrite a newer one, so when the result is unknown, look it up in the event stream before sending it again.
+- **Open orders**　An amend keeps the slot of the order, so a user at the limit can still amend.
+
 ### Order time and deduplication
 
 The gateway supplies trusted Unix time in nanoseconds as `timestamp_ns` and keeps `order_id` unique within a contract. A retry must keep every parameter.
@@ -168,7 +184,7 @@ The bitmap size depends on how IDs are spread. For a million IOC orders, sequent
 
 ### Event time
 
-Every event has a `timestamp_ns`. For a trade it is the match time, which the public trade carries too, and candles are assigned by it. For an accepted, cancelled or rejected order it is the time of that result, unrelated to the creation time the gateway puts on the order.
+Every event has a `timestamp_ns`. For a trade it is the match time, which the public trade carries too, and candles are assigned by it. For an accepted, amended, cancelled or rejected order it is the time of that result, unrelated to the creation time the gateway puts on the order.
 
 It is the clock of the leader when it writes the log entry, replicated with the log, so it is the same on all replicas and in resent messages. Events from one log entry share one time, and `seq` gives their order. Within a contract the time never goes back. If the clock of a new leader is behind, the last time is kept until the clock catches up, so keep the clocks of the voters in sync.
 

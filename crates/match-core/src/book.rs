@@ -168,7 +168,10 @@ impl OrderBook {
         | MatchCommand::PlaceMarket {
             order_id, user_id, ..
         }
-        | MatchCommand::CancelOrder { order_id, user_id }) = cmd;
+        | MatchCommand::CancelOrder { order_id, user_id }
+        | MatchCommand::AmendOrder {
+            order_id, user_id, ..
+        }) = cmd;
         self.try_execute(cmd, out).unwrap_or_else(|reason| {
             self.emit(out, |seq, contract_id, timestamp_ns| {
                 MatchEvent::OrderRejected {
@@ -194,6 +197,12 @@ impl OrderBook {
             MatchCommand::CancelOrder { order_id, user_id } => {
                 return self.cancel(order_id, user_id, out);
             }
+            MatchCommand::AmendOrder {
+                order_id,
+                user_id,
+                price,
+                qty,
+            } => return self.amend(order_id, user_id, price, qty, out),
             MatchCommand::PlaceLimit {
                 order_id,
                 user_id,
@@ -311,12 +320,7 @@ impl OrderBook {
         out: &mut Vec<MatchEvent>,
     ) -> Result<u32, RejectReason> {
         match order.tif {
-            TimeInForce::PostOnly
-                if (self.best(order.side.opposite()))
-                    .is_some_and(|best| order.side.crosses(order.price, best)) =>
-            {
-                return Err(RejectReason::PostOnlyWouldCross);
-            }
+            TimeInForce::PostOnly => self.check_post_only(&order)?,
             TimeInForce::Fok => self.check_fok(&order)?,
             _ => {}
         }
@@ -352,6 +356,14 @@ impl OrderBook {
         };
         self.emit_cancel(order.order_id, order.user_id, order.remaining, reason, out);
         Ok(trades)
+    }
+
+    fn check_post_only(&self, order: &SnapshotOrder) -> Result<(), RejectReason> {
+        let best = self.best(order.side.opposite());
+        match best.is_some_and(|best| order.side.crosses(order.price, best)) {
+            true => Err(RejectReason::PostOnlyWouldCross),
+            false => Ok(()),
+        }
     }
 
     fn check_fok(&self, order: &SnapshotOrder) -> Result<(), RejectReason> {
@@ -479,11 +491,95 @@ impl OrderBook {
         user_id: UserId,
         out: &mut Vec<MatchEvent>,
     ) -> Result<u32, RejectReason> {
-        let slot = *(self.order_index.get(&order_id)).ok_or(RejectReason::OrderNotFound)?;
-        let node = self.pool.get(slot);
-        if node.user_id != user_id {
-            return Err(RejectReason::UnauthorizedCancel);
+        let slot = self.owned(order_id, user_id)?;
+        let (node, level) = self.remove(slot);
+        self.emit_cancel(
+            order_id,
+            user_id,
+            node.remaining,
+            CancelReason::UserRequest,
+            out,
+        );
+        self.publish_level(node.side, node.price, level);
+        Ok(0)
+    }
+
+    fn amend(
+        &mut self,
+        order_id: OrderId,
+        user_id: UserId,
+        price: Price,
+        qty: Qty,
+        out: &mut Vec<MatchEvent>,
+    ) -> Result<u32, RejectReason> {
+        let slot = self.owned(order_id, user_id)?;
+        let old = *self.pool.get(slot);
+        let filled = old.original_qty - old.remaining;
+        if qty <= filled {
+            return self.cancel(order_id, user_id, out);
         }
+        self.rules.check_limit(price, qty)?;
+        let remaining = qty - filled;
+        let mut order = SnapshotOrder {
+            order_id,
+            user_id,
+            side: old.side,
+            price,
+            remaining,
+            original_qty: qty,
+            tif: old.tif,
+            timestamp_ns: old.timestamp_ns,
+        };
+        if order.tif == TimeInForce::PostOnly {
+            self.check_post_only(&order)?;
+        }
+        self.emit(out, |seq, contract_id, timestamp_ns| {
+            MatchEvent::OrderAmended {
+                seq,
+                contract_id,
+                timestamp_ns,
+                order_id,
+                user_id,
+                price,
+                qty,
+                remaining,
+            }
+        });
+        if price == old.price && qty <= old.original_qty {
+            let node = self.pool.get_mut(slot);
+            (node.remaining, node.original_qty) = (remaining, qty);
+            let level = self.levels[old.side as usize].get_mut(&price);
+            let level = level.expect("resting order has a price level");
+            level.total_qty -= u128::from(old.remaining - remaining);
+            let level = *level;
+            if remaining < old.remaining {
+                self.publish_level(old.side, price, level);
+            }
+            return Ok(0);
+        }
+        let (_, level) = self.remove(slot);
+        if price != old.price {
+            self.publish_level(old.side, old.price, level);
+        }
+        let trades = self.sweep(&mut order, out);
+        if order.remaining > 0 {
+            let level = self.insert(&order);
+            let level = level.expect("the amended order freed a place");
+            self.publish_level(order.side, price, level);
+        }
+        Ok(trades)
+    }
+
+    fn owned(&self, order_id: OrderId, user_id: UserId) -> Result<SlotIdx, RejectReason> {
+        let slot = *(self.order_index.get(&order_id)).ok_or(RejectReason::OrderNotFound)?;
+        if self.pool.get(slot).user_id != user_id {
+            return Err(RejectReason::Unauthorized);
+        }
+        Ok(slot)
+    }
+
+    fn remove(&mut self, slot: SlotIdx) -> (OrderNode, PriceLevel) {
+        let node = self.pool.get(slot);
         let btree_map::Entry::Occupied(mut entry) =
             self.levels[node.side as usize].entry(node.price)
         else {
@@ -494,17 +590,9 @@ impl OrderBook {
         if level.order_count == 0 {
             entry.remove();
         }
-        self.order_index.remove(&order_id);
-        self.open_orders.remove(user_id, node.user_slot);
-        self.emit_cancel(
-            order_id,
-            user_id,
-            node.remaining,
-            CancelReason::UserRequest,
-            out,
-        );
-        self.publish_level(node.side, node.price, level);
-        Ok(0)
+        self.order_index.remove(&node.order_id);
+        self.open_orders.remove(node.user_id, node.user_slot);
+        (node, level)
     }
 
     pub(crate) fn insert(&mut self, order: &SnapshotOrder) -> Option<PriceLevel> {

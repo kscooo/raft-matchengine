@@ -26,7 +26,7 @@ use crate::state_machine::{MatchStateMachine, NodeRole};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 
-const GROUP_CONFIG_VERSION: u32 = 8;
+const GROUP_CONFIG_VERSION: u32 = 9;
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy)]

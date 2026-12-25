@@ -34,6 +34,7 @@ message Event {
     OrderRejected order_rejected = 4;
     TradeExecuted trade_executed = 5;
     OrderCanceled order_canceled = 6;
+    OrderAmended order_amended = 7;
   }
 }
 
@@ -69,6 +70,14 @@ message OrderCanceled {
   CancelReason reason = 4;
 }
 
+message OrderAmended {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  sint64 price = 3;
+  uint64 qty = 4;
+  uint64 remaining = 5;
+}
+
 enum Side {
   SIDE_UNSPECIFIED = 0;
   SIDE_BID = 1;
@@ -81,7 +90,7 @@ enum RejectReason {
   REJECT_REASON_INVALID_QTY = 2;
   REJECT_REASON_DUPLICATE_ORDER_ID = 3;
   REJECT_REASON_ORDER_NOT_FOUND = 4;
-  REJECT_REASON_UNAUTHORIZED_CANCEL = 5;
+  REJECT_REASON_UNAUTHORIZED = 5;
   REJECT_REASON_POST_ONLY_WOULD_CROSS = 6;
   REJECT_REASON_FOK_INSUFFICIENT_LIQUIDITY = 7;
   REJECT_REASON_NO_COUNTERPARTY_LIQUIDITY = 8;

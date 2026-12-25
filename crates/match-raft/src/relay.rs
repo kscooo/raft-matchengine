@@ -67,7 +67,8 @@ impl Routing {
             } => owns(maker_user_id) || owns(taker_user_id),
             MatchEvent::OrderAccepted { user_id, .. }
             | MatchEvent::OrderRejected { user_id, .. }
-            | MatchEvent::OrderCanceled { user_id, .. } => owns(user_id),
+            | MatchEvent::OrderCanceled { user_id, .. }
+            | MatchEvent::OrderAmended { user_id, .. } => owns(user_id),
         }
     }
 }

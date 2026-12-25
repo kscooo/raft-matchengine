@@ -188,7 +188,7 @@ wire_numbers!(u64, i64);
 wire_enum!(Side: Bid, Ask);
 wire_enum!(CancelReason: UserRequest, IocRemainder, SelfTradePrevention, OpenOrderLimitExceeded);
 wire_enum!(
-    RejectReason: InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, UnauthorizedCancel,
+    RejectReason: InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, Unauthorized,
     PostOnlyWouldCross, FokInsufficientLiquidity, NoCounterpartyLiquidity, InvalidSlippage,
     NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded,
 );
@@ -200,4 +200,5 @@ wire_events! {
         maker_remaining
     }
     OrderCanceled { order_id, user_id, canceled_qty, reason }
+    OrderAmended { order_id, user_id, price, qty, remaining }
 }

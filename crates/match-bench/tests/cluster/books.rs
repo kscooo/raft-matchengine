@@ -103,7 +103,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "filters include their bounds and ignore what is left of an order",
-            strict,
+            strict.clone(),
             steps![
                 gtc(1, Bid, 100, 4) => "accept 1 4, Bid 100 4/1",
                 market(2, Ask, 2, 0, None) => "reject 2 InvalidQty",
@@ -150,7 +150,7 @@ fn cases() -> Vec<Case> {
                 gtc(1, Ask, 100, 40) => "accept 1 40, Ask 100 40/1",
                 retry(777, 0) => "trade 777x1 10@100 left 30, Ask 100 30/1",
                 order(2, Ask) => "accept 2 1, Ask 100 31/2",
-                cancel(2, 7) => "reject 2 UnauthorizedCancel",
+                cancel(2, 7) => "reject 2 Unauthorized",
                 cancel(2, 2) => "cancel 2 1 UserRequest, Ask 100 30/1",
                 gtc(3, Bid, 0, 1) => "reject 3 InvalidPrice",
                 retry(777, 0) => "reject 777 DuplicateOrderId",
@@ -227,7 +227,7 @@ fn cases() -> Vec<Case> {
                 by_user(1, gtc(3, Bid, 99, 2)) => "reject 3 OpenOrderLimitExceeded",
                 by_user(1, place(4, Ask, 101, 2, PostOnly)) => "reject 4 OpenOrderLimitExceeded",
                 by_user(2, place(5, Ask, 101, 2, PostOnly)) => "accept 5 2, Ask 101 4/2",
-                cancel(2, 2) => "reject 2 UnauthorizedCancel",
+                cancel(2, 2) => "reject 2 Unauthorized",
                 by_user(1, place(6, Ask, 101, 2, PostOnly)) => "reject 6 OpenOrderLimitExceeded",
                 cancel(2, 1) => "cancel 2 2 UserRequest, Ask 101 2/1",
                 by_user(1, gtc(3, Bid, 99, 2)) => "reject 3 DuplicateOrderId",
@@ -345,6 +345,42 @@ fn cases() -> Vec<Case> {
                 cancel(6, 1) => "cancel 6 1 UserRequest, Bid 100 0/0",
             ],
         ),
+        (
+            "a refused amend leaves the order and its place alone",
+            strict,
+            steps![
+                gtc(1, Bid, 100, 10) => "accept 1 10, Bid 100 10/1",
+                gtc(2, Bid, 100, 4) => "accept 2 4, Bid 100 14/2",
+                amend(1, 2, 100, 8) => "reject 1 Unauthorized",
+                amend(1, 1, 101, 10) => "reject 1 InvalidPrice",
+                amend(1, 1, 0, 10) => "reject 1 InvalidPrice",
+                amend(1, 1, 100, 7) => "reject 1 InvalidQty",
+                amend(1, 1, 100, 2) => "reject 1 InvalidQty",
+                amend(1, 1, 100, 22) => "reject 1 InvalidQty",
+                amend(1, 1, 95, 4) => "reject 1 NotionalTooSmall",
+                market(3, Ask, 8, 0, None) => "trade 3x1 8@100 left 2, Bid 100 6/2",
+                amend(1, 1, 100, 9) => "reject 1 InvalidQty",
+                amend(1, 1, 105, 10) => "amend 1 10@105 left 2, Bid 100 4/1, Bid 105 2/1",
+                amend(1, 1, 105, 7) => "cancel 1 2 UserRequest, Bid 105 0/0",
+                amend(1, 1, 105, 10) => "reject 1 OrderNotFound",
+                amend(2, 2, 100, 0) => "cancel 2 4 UserRequest, Bid 100 0/0",
+            ],
+        ),
+        (
+            "an amend at the open-order limit keeps its slot",
+            open(1),
+            steps![
+                own(1, Bid, 2) => "accept 1 2, Bid 100 2/1",
+                amend(1, 1, 100, 5) => "amend 1 5@100 left 5, Bid 100 5/1",
+                amend(1, 1, 99, 5) => "amend 1 5@99 left 5, Bid 100 0/0, Bid 99 5/1",
+                own(2, Bid, 1) => "reject 2 OpenOrderLimitExceeded",
+                gtc(3, Ask, 101, 2) => "accept 3 2, Ask 101 2/1",
+                amend(1, 1, 101, 5) => "amend 1 5@101 left 5, Bid 99 0/0, trade 1x3 2@101 left 0, Ask 101 0/0, Bid 101 3/1",
+                own(4, Bid, 1) => "reject 4 OpenOrderLimitExceeded",
+                amend(1, 1, 101, 2) => "cancel 1 3 UserRequest, Bid 101 0/0",
+                own(5, Bid, 1) => "accept 5 1, Bid 100 1/1",
+            ],
+        ),
     ];
     for (side, step) in [(Ask, 1), (Bid, -1)] {
         let other = side.opposite();
@@ -384,6 +420,40 @@ fn cases() -> Vec<Case> {
             take(13, 11) => format!("trade 13x2 3@100 left 0, trade 13x4 3@100 left 0, trade 13x5 3@100 left 0, trade 13x7 2@100 left 1, {side:?} 100 1/1"),
         ];
         cases.push(("cancels and partial fills keep priority", any(), steps));
+        let steps = steps![
+            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
+            rest(2) => format!("accept 2 3, {side:?} 100 6/2"),
+            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
+            amend(1, 1, 100, 2) => format!("amend 1 2@100 left 2, {side:?} 100 8/3"),
+            amend(1, 1, 100, 2) => "amend 1 2@100 left 2",
+            take(11, 1) => format!("trade 11x1 1@100 left 1, {side:?} 100 7/3"),
+            amend(1, 1, 100, 3) => format!("amend 1 3@100 left 2, {side:?} 100 8/3"),
+            take(12, 4) => format!("trade 12x2 3@100 left 0, trade 12x3 1@100 left 2, {side:?} 100 4/2"),
+            amend(3, 3, p1, 3) => format!("amend 3 3@{p1} left 2, {side:?} 100 2/1, {side:?} {p1} 2/1"),
+            amend(3, 3, 100, 3) => format!("amend 3 3@100 left 2, {side:?} {p1} 0/0, {side:?} 100 4/2"),
+            amend(1, 1, 100, 1) => format!("cancel 1 2 UserRequest, {side:?} 100 2/1"),
+            rest(4) => format!("accept 4 3, {side:?} 100 5/2"),
+            amend(4, 4, 100, 1) => format!("amend 4 1@100 left 1, {side:?} 100 3/2"),
+            take(13, 3) => format!("trade 13x3 2@100 left 0, trade 13x4 1@100 left 0, {side:?} 100 0/0"),
+            amend(3, 3, 100, 9) => "reject 3 OrderNotFound",
+            rest(4) => "reject 4 DuplicateOrderId",
+        ];
+        cases.push(("only a smaller quantity keeps priority", any(), steps));
+        let steps = steps![
+            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
+            by_user(9, gtc(2, side, 100, 3)) => format!("accept 2 3, {side:?} 100 6/2"),
+            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
+            by_user(9, place(4, other, p0 - step, 9, PostOnly)) => format!("accept 4 9, {other:?} {} 9/1", p0 - step),
+            amend(4, 9, 100, 9) => "reject 4 PostOnlyWouldCross",
+            amend(4, 9, p0 - 2 * step, 9) => format!("amend 4 9@{0} left 9, {other:?} {1} 0/0, {other:?} {0} 9/1", p0 - 2 * step, p0 - step),
+            by_user(9, gtc(5, other, p0 - step, 9)) => format!("accept 5 9, {other:?} {} 9/1", p0 - step),
+            amend(5, 9, p1, 7) => format!("amend 5 7@{p1} left 7, {other:?} {} 0/0, trade 5x1 3@100 left 0, cancel 2 3 SelfTradePrevention, trade 5x3 3@100 left 0, {side:?} 100 0/0, {other:?} {p1} 1/1", p0 - step),
+            amend(5, 9, p1, 7) => format!("amend 5 7@{p1} left 1"),
+            gtc(6, side, p2, 1) => format!("accept 6 1, {side:?} {p2} 1/1"),
+            amend(5, 9, p2, 7) => format!("amend 5 7@{p2} left 1, {other:?} {p1} 0/0, trade 5x6 1@{p2} left 0, {side:?} {p2} 0/0"),
+            cancel(5, 9) => "reject 5 OrderNotFound",
+        ];
+        cases.push(("a crossing amend trades unless post-only", any(), steps));
     }
     for taker in [
         place(4, Bid, 101, 4, Gtc),

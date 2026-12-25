@@ -12,7 +12,8 @@ fn owned(event: &MatchEvent, shards: u64, shard: u64) -> bool {
     let users = match *event {
         MatchEvent::OrderAccepted { user_id, .. }
         | MatchEvent::OrderRejected { user_id, .. }
-        | MatchEvent::OrderCanceled { user_id, .. } => [user_id; 2],
+        | MatchEvent::OrderCanceled { user_id, .. }
+        | MatchEvent::OrderAmended { user_id, .. } => [user_id; 2],
         MatchEvent::TradeExecuted {
             maker_user_id,
             taker_user_id,
@@ -168,10 +169,18 @@ async fn a_trade_is_confirmed_only_after_both_shards_and_the_trades_topic_have_i
     mq.ack(5);
     mq.ack(6);
     g.confirm(same_shard).await;
+    g.send(order(10, Ask)).await;
+    let amended = g.send(amend(10, 10, 101, 2)).await;
+    assert_eq!(sent(9).await[7..], [one, one]);
+    mq.ack(7);
+    mq.ack(8);
+    g.confirm(amended).await;
     for record in mq.records() {
         consumers.read(record.route, &record.payload);
     }
-    let cmds = [(3, Ask), (4, Bid), (5, Ask), (8, Bid)].map(|(id, side)| order(id, side));
+    let orders = [(3, Ask), (4, Bid), (5, Ask), (8, Bid), (10, Ask)];
+    let mut cmds = orders.map(|(id, side)| order(id, side)).to_vec();
+    cmds.push(amend(10, 10, 101, 2));
     assert_eq!(untimed(consumers.check()), expected(&cmds));
     assert_eq!((g.pending(), consumers.duplicates), (0, 0));
     stop(nodes).await;
