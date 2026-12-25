@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt};
-use match_core::{ContractId, Depth, MatchEvent, Price, PublicMarketEvent, Side, UserId};
+use match_core::{ContractId, Depth, MatchEvent, Price, PublicMarketEvent, Side};
 use parking_lot::RwLock;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tonic::service::Routes;
@@ -18,7 +18,7 @@ pub mod proto {
 
 use proto::market_data_server::{MarketData, MarketDataServer};
 use proto::update::Kind;
-use proto::{ContractRequest, Fill, FillBatch, FillsRequest, Level, Trade, Update, UpdateBatch};
+use proto::{ContractRequest, Fill, FillBatch, Level, Trade, Update, UpdateBatch};
 
 const MAX_UPDATES: usize = 4096;
 
@@ -125,7 +125,7 @@ fn update(event: PublicMarketEvent) -> Update {
     Update { kind: Some(kind) }
 }
 
-fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
+fn fill(event: MatchEvent) -> Option<Fill> {
     let MatchEvent::TradeExecuted {
         seq,
         timestamp_ns,
@@ -142,8 +142,7 @@ fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
     else {
         return None;
     };
-    let wanted = user.is_none_or(|user| user == maker_user_id || user == taker_user_id);
-    wanted.then(|| Fill {
+    Some(Fill {
         seq,
         maker_order_id,
         maker_user_id,
@@ -157,19 +156,19 @@ fn fill(event: MatchEvent, user: Option<UserId>) -> Option<Fill> {
     })
 }
 
-fn update_batch(events: &[PublicMarketEvent]) -> Option<UpdateBatch> {
-    Some(UpdateBatch {
+fn update_batch(events: &[PublicMarketEvent]) -> UpdateBatch {
+    UpdateBatch {
         first_seq: events[0].seq(),
         timestamp_ns: events[0].timestamp_ns(),
         updates: events.iter().copied().map(update).collect(),
-    })
+    }
 }
 
-fn fill_batch(events: &[MatchEvent], user: Option<UserId>) -> Option<FillBatch> {
-    let fills = events.iter().filter_map(|&event| fill(event, user));
-    let fills: Vec<_> = fills.collect();
-    let last_seq = fills.last()?.seq;
-    Some(FillBatch { last_seq, fills })
+fn fill_batch(events: &[MatchEvent]) -> FillBatch {
+    FillBatch {
+        last_seq: events[events.len() - 1].seq(),
+        fills: events.iter().copied().filter_map(fill).collect(),
+    }
 }
 
 type Pushed<B> = BoxStream<'static, Result<B, Status>>;
@@ -177,14 +176,14 @@ type Pushed<B> = BoxStream<'static, Result<B, Status>>;
 fn push<T, B>(
     first: Option<B>,
     events: impl Stream<Item = Arc<[T]>> + Send + 'static,
-    encode: impl Fn(&[T]) -> Option<B> + Send + 'static,
+    encode: impl Fn(&[T]) -> B + Send + 'static,
 ) -> Response<Pushed<B>>
 where
     T: Send + Sync + 'static,
     B: Send + 'static,
 {
     let batches = events.flat_map(move |events| {
-        let batches: Vec<_> = events.chunks(MAX_UPDATES).filter_map(&encode).collect();
+        let batches: Vec<_> = events.chunks(MAX_UPDATES).map(&encode).collect();
         stream::iter(batches)
     });
     let end = Status::aborted("subscription ended, subscribe again");
@@ -248,22 +247,16 @@ impl MarketData for MarketDataService {
 
     async fn subscribe_fills(
         &self,
-        request: Request<FillsRequest>,
+        request: Request<ContractRequest>,
     ) -> Result<Response<Self::SubscribeFillsStream>, Status> {
-        let FillsRequest {
-            contract_id,
-            user_id,
-        } = request.into_inner();
-        let sm = self.contract(contract_id)?;
-        let opened = sm.subscribe(contract_id, |feeds, book| {
+        let id = request.into_inner().contract_id;
+        let opened = (self.contract(id)?).subscribe(id, |feeds, book| {
             (book.next_seq - 1, feeds.fills.subscribe())
         });
         let (last_seq, events) = opened.ok_or_else(on_leader)?;
         let fills = vec![];
         let start = FillBatch { last_seq, fills };
-        Ok(push(Some(start), events, move |events| {
-            fill_batch(events, user_id)
-        }))
+        Ok(push(Some(start), events, fill_batch))
     }
 }
 

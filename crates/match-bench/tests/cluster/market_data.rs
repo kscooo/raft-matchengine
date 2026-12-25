@@ -289,7 +289,7 @@ async fn lost_updates_end_the_subscription_and_another_learner_continues_it() {
     let (main, spare) = (dial(&nodes[2]).await, dial(&nodes[3]).await);
     let mut feed = Feed::open(&main, 1).await.unwrap();
     let mut backup = Feed::open(&spare, 1).await.unwrap();
-    let mut fills = Fills::open(&main, 1, None).await.unwrap();
+    let mut fills = Fills::open(&main, 1).await.unwrap();
     for id in 1..=10 {
         g.send(gtc(id, Bid, 100 + id as i64, 1)).await;
     }
@@ -352,7 +352,7 @@ async fn a_slow_subscriber_is_cut_off_without_delaying_the_others() {
     let client = dial(&nodes[1]).await;
     let mut slow = Feed::open(&client, 1).await.unwrap();
     let mut fast = Feed::open(&client, 1).await.unwrap();
-    let mut slow_fills = Fills::open(&client, 1, None).await.unwrap();
+    let mut slow_fills = Fills::open(&client, 1).await.unwrap();
     let mut cmds = vec![];
     for round in 0..8 {
         let first = round * 10_000 + 1;
@@ -400,7 +400,7 @@ async fn followers_serve_until_they_lead_and_the_mq_has_the_fills_missed_meanwhi
     assert_eq!(refusals(&clients[old], 1).await, [Code::Unavailable; 2]);
     let mut feed = Feed::open(&clients[target], 1).await.unwrap();
     let mut backup = Feed::open(&clients[other], 1).await.unwrap();
-    let mut fills = Fills::open(&clients[target], 1, None).await.unwrap();
+    let mut fills = Fills::open(&clients[target], 1).await.unwrap();
     let end = load(all[old], 1..=30).await;
     feed.until(end.seq).await;
     fills.until(10).await;
@@ -420,7 +420,7 @@ async fn followers_serve_until_they_lead_and_the_mq_has_the_fills_missed_meanwhi
     let joiners = async {
         let mut joined = vec![];
         for _ in 0..20 {
-            joined.push(Fills::open(&clients[other], 1, None).await.unwrap());
+            joined.push(Fills::open(&clients[other], 1).await.unwrap());
             sleep(Duration::from_millis(2)).await;
         }
         joined

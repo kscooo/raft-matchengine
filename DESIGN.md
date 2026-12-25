@@ -84,14 +84,14 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 |---|---|
 | `Subscribe` pushes changes | Public trades, and the current total and order count of each changed price. A count of 0 removes the price. Each message has the time of its changes |
 | `GetDepth` returns the full book | All prices, `seq`, the last market data number included, and the time of the latest command of the contract |
-| `SubscribeFills` pushes fills | Fills with the match time and the order IDs and `user_id` of both sides, numbered with the `seq` of the MQ events. With a `user_id` only the fills of that user, without one all fills |
+| `SubscribeFills` pushes fills | All fills of the contract with the match time and the order IDs and `user_id` of both sides, numbered with the `seq` of the MQ events. The receiver filters by user |
 
 - **Market data numbers**　Each contract is numbered from 1 without gaps, independent of the event `seq`. All nodes use the same numbers, so they continue after a restart or on another node.
 - **Alignment**　Subscribe first, then pull the full book and drop changes numbered up to `seq`. Pull again on a gap.
 - **Time**　`timestamp_ns` has the same source as the [event time](#event-time). With synced clocks, the local clock minus it is the delay. It does not advance without new commands, so an old time does not always mean that a node lags.
 - **Interruptions**　Changes are not resent. A subscription ends with `ABORTED` when the node installs a snapshot, becomes leader or shuts down, or when `subscriber_backlog` (65,536) changes are waiting for the client, which then aligns again. It stays open when the node loses the leader, so monitor the lag.
 - **Missed fills**　`SubscribeFills` does not wait for the MQ. It first returns the starting number `last_seq` and then pushes every later fill. Fills missed while disconnected, after the last number received and up to the new `last_seq`, come from the MQ events.
-- **Fills are private**　There is no authentication, and `user_id` is only a filter. Fills show who both sides are, so keep them internal and never forward them to retail users.
+- **Fills are private**　There is no authentication, and fills show who both sides are, so keep them internal and never forward them to retail users.
 
 The deployment configuration assigns each use to a node, the engine does not elect one. A learner runs in its own process and can share a machine with a voter, so three machines are enough.
 

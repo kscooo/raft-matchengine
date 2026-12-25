@@ -5,7 +5,7 @@ package exchange.market.v1;
 service MarketData {
   rpc GetDepth(ContractRequest) returns (Depth);
   rpc Subscribe(ContractRequest) returns (stream UpdateBatch);
-  rpc SubscribeFills(FillsRequest) returns (stream FillBatch);
+  rpc SubscribeFills(ContractRequest) returns (stream FillBatch);
 }
 
 message ContractRequest {
@@ -44,11 +44,6 @@ message Trade {
   Side taker_side = 1;
   sint64 price = 2;
   uint64 qty = 3;
-}
-
-message FillsRequest {
-  uint32 contract_id = 1;
-  optional uint64 user_id = 2;
 }
 
 message FillBatch {

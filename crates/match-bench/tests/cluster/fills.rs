@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use match_raft::market_data::proto::{self, Fill, FillBatch, FillsRequest};
+use match_raft::market_data::proto::{self, ContractRequest, Fill, FillBatch};
 use tonic::{Code, Status, Streaming};
 
 use super::market_data::{Client, dial};
@@ -14,16 +14,9 @@ pub(super) struct Fills {
 }
 
 impl Fills {
-    pub async fn open(
-        client: &Client,
-        contract_id: u32,
-        user: Option<u64>,
-    ) -> Result<Self, Status> {
+    pub async fn open(client: &Client, contract_id: u32) -> Result<Self, Status> {
         let mut client = client.clone();
-        let reply = client.subscribe_fills(FillsRequest {
-            contract_id,
-            user_id: user,
-        });
+        let reply = client.subscribe_fills(ContractRequest { contract_id });
         let mut stream = timeout(WAIT, reply).await.unwrap()?.into_inner();
         let first = timeout(WAIT, stream.message()).await.unwrap()?.unwrap();
         assert!(first.fills.is_empty());
@@ -92,7 +85,7 @@ impl Fills {
 }
 
 pub(super) async fn refusal(client: &Client, contract: u32) -> Code {
-    let opened = Fills::open(client, contract, None).await;
+    let opened = Fills::open(client, contract).await;
     opened.err().unwrap().code()
 }
 
@@ -109,7 +102,7 @@ pub(super) fn trades(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
+async fn fills_name_both_users_and_do_not_wait_for_the_mq() {
     let (net, mq) = (Net::new(), MemoryDownstream::new());
     let sink = Sink::new(mq.clone());
     let configure = |opts: &mut GroupOptions| opts.contracts = two_books();
@@ -124,12 +117,8 @@ async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
     let start = g.on(7, by_user(2, gtc(2, Bid, 100, 1))).await.last_seq;
     g.settle(&nodes).await;
     sink.block(true);
-    let mut feeds = vec![];
-    for user in [None, Some(1), Some(3), Some(77)] {
-        let feed = Fills::open(&client, 7, user).await.unwrap();
-        assert_eq!(feed.start, start);
-        feeds.push(feed);
-    }
+    let mut feed = Fills::open(&client, 7).await.unwrap();
+    assert_eq!(feed.start, start);
     for (contract, user, cmd) in [
         (7, 2, gtc(3, Bid, 100, 2)),
         (8, 1, gtc(1, Ask, 100, 1)),
@@ -145,36 +134,18 @@ async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
         let reply = g.on(contract, by_user(user, cmd)).await;
         assert_eq!(reply.rejection, None);
     }
-    let own = "trade 10x9 1@102 left 0";
-    for (feed, expected) in feeds.iter_mut().zip([
-        &[
-            "trade 3x1 2@100 left 2",
-            "trade 5x1 1@100 left 1",
-            "trade 6x1 1@100 left 0",
-            "trade 6x4 1@101 left 2",
-            "trade 7x4 1@101 left 1",
-            "trade 9x4 1@101 left 0",
-            own,
-        ][..],
-        &[
-            "trade 3x1 2@100 left 2",
-            "trade 5x1 1@100 left 1",
-            "trade 6x1 1@100 left 0",
-            "trade 7x4 1@101 left 1",
-            "trade 9x4 1@101 left 0",
-            own,
-        ],
-        &[
-            "trade 5x1 1@100 left 1",
-            "trade 6x1 1@100 left 0",
-            "trade 6x4 1@101 left 2",
-        ],
-        &[own],
-    ]) {
-        feed.until(expected.len()).await;
-        let fills = feed.events.iter().copied().map(describe);
-        assert_eq!(fills.collect::<Vec<_>>(), expected);
-    }
+    let expected = [
+        "trade 3x1 2@100 left 2",
+        "trade 5x1 1@100 left 1",
+        "trade 6x1 1@100 left 0",
+        "trade 6x4 1@101 left 2",
+        "trade 7x4 1@101 left 1",
+        "trade 9x4 1@101 left 0",
+        "trade 10x9 1@102 left 0",
+    ];
+    feed.until(expected.len()).await;
+    let fills = feed.events.iter().copied().map(describe);
+    assert_eq!(fills.collect::<Vec<_>>(), expected);
     assert!(g.pending() > 0);
     assert!(mq.snapshot_events().iter().all(|e| e.seq() <= start));
 
@@ -182,12 +153,12 @@ async fn fills_do_not_wait_for_the_mq_and_can_be_limited_to_one_user() {
     g.settle(&nodes).await;
     assert_eq!(learner.active(), 0);
     let delivered = trades(&mq.snapshot_events(), 7, start + 1..);
-    assert_eq!(feeds[0].events, delivered);
+    assert_eq!(feed.events, delivered);
     finish(nodes, &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_user_whose_only_fill_ends_a_huge_sweep_still_gets_it() {
+async fn a_sweep_too_large_for_one_message_arrives_in_two() {
     let (net, mq) = (Net::new(), MemoryDownstream::new());
     let roles = [Voter, MarketDataLearner];
     let nodes = net.start(roles, plain, |_| mq.clone()).await;
@@ -196,18 +167,14 @@ async fn a_user_whose_only_fill_ends_a_huge_sweep_still_gets_it() {
     futures::future::join_all(asks).await;
     g.settle(&nodes).await;
     let client = dial(&nodes[1]).await;
-    let mut all = Fills::open(&client, 1, None).await.unwrap();
-    let mut last = Fills::open(&client, 1, Some(4_097)).await.unwrap();
+    let mut feed = Fills::open(&client, 1).await.unwrap();
 
     let sweep = place(9_000, Bid, 100, 4_097, Ioc);
     g.check(sweep, None, 4_097).await;
-    all.next().await.unwrap();
-    assert_eq!(all.events.len(), 4_096);
-    all.until(4_097).await;
-    last.until(1).await;
-    assert_eq!(describe(last.events[0]), "trade 9000x4097 1@100 left 0");
-    assert_eq!(last.events, all.events[4_096..]);
+    feed.next().await.unwrap();
+    assert_eq!(feed.events.len(), 4_096);
+    feed.until(4_097).await;
     g.settle(&nodes).await;
-    assert_eq!(all.events, trades(&mq.snapshot_events(), 1, ..));
+    assert_eq!(feed.events, trades(&mq.snapshot_events(), 1, ..));
     finish(nodes, &mq).await;
 }
