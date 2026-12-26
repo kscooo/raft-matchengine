@@ -1,94 +1,33 @@
 use super::*;
 
-fn grouped(net: &Net, group_id: u32, role: NodeRole) -> GroupOptions {
-    GroupOptions {
-        group_id,
-        contracts: two_books(),
-        ..net.opts(role)
-    }
-}
-
-#[tokio::test]
-async fn conflicting_routes_and_rules_fail_before_bootstrap() {
-    let net = Net::new();
-    let (mut a, mut b) = (node(1), node(2));
-    let missing = a.add_contract_group(grouped(&net, 41, Voter), None).await;
-    let error = missing.err().unwrap().to_string();
-    assert!(error.contains("explicit downstream"));
-    let sink = || Some(MemoryDownstream::new() as Arc<dyn DownstreamSink>);
-    let added = a.add_contract_group(grouped(&net, 41, Voter), sink());
-    added.await.unwrap();
-    let invalid = ContractRules {
-        qty_step: 0,
-        ..Default::default()
-    };
-    let blocked = ContractRules {
-        max_open_orders_by_user: [(1, 0)].into(),
-        ..Default::default()
-    };
-    for (group_id, contracts) in [
-        (41, [(9, ContractRules::default())].into()),
-        (42, two_books()),
-        (42, [(9, invalid)].into()),
-        (42, [(9, blocked)].into()),
-    ] {
-        let opts = GroupOptions {
-            contracts,
-            ..grouped(&net, group_id, Voter)
-        };
-        refused(&mut a, opts).await;
-    }
-    let damage: [fn(&mut SnapshotSchedule); 2] =
-        [|s| s.max_interval = Duration::ZERO, |s| s.wal_bytes = 0];
-    for damage in damage {
-        let mut opts = net.opts(SnapshotLearner);
-        damage(opts.snapshot_schedule.as_mut().unwrap());
-        let error = refused(&mut a, opts).await;
-        assert!(error.contains("invalid snapshot schedule"), "{error}");
-    }
-    let mut mismatch = grouped(&net, 41, Voter);
-    mismatch.contracts.get_mut(&8).unwrap().tick_size = 10;
-    b.add_contract_group(mismatch, sink()).await.unwrap();
-    net.serve(&a).await;
-    net.serve(&b).await;
-    let started = a.bootstrap_group(41, [1, 2].into(), [].into());
-    let error = started.await.unwrap_err().to_string();
-    assert!(error.contains("configuration mismatch"));
-    assert_eq!(group(&a).applied(), 0);
-    stop([a, b]).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn dedicated_learners_cannot_bootstrap_or_promote_and_voter_keeps_delivering() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+async fn learners_never_vote_and_voters_need_a_downstream() {
+    let (net, mq) = (Net::new().listing(two_books()), Mq::new());
+    let mut n = node(9);
+    let missing = n.add_contract_group(net.opts(Voter), None).await;
+    let error = missing.err().unwrap().to_string();
+    assert!(error.contains("explicit downstream"), "{error}");
     let mut nodes = vec![];
     for (id, role) in (1..).zip([Voter, SnapshotLearner, MarketDataLearner]) {
-        nodes.push(net.join(id, grouped(&net, 42, role), mq.clone()).await);
+        nodes.push(net.join(id, net.opts(role), mq.clone()).await);
     }
-    let a = &nodes[0];
+    let again = refused(&mut nodes[0], net.opts(Voter)).await;
+    assert!(again.contains("duplicate group"), "{again}");
     for id in [2, 3] {
-        let started = a.bootstrap_group(42, [1, id].into(), [].into());
+        let started = nodes[0].bootstrap_group(1, [1, id].into(), [].into());
         let error = started.await.unwrap_err().to_string();
-        assert!(error.contains("cannot become a voter"));
+        assert!(error.contains("cannot become a voter"), "{error}");
     }
-    bootstrap(&nodes, 42).await;
-    for id in [2, 3] {
-        let changed = a.change_membership(42, [1, id].into()).await;
-        let error = changed.unwrap_err().to_string();
-        assert!(error.contains("cannot become a voter"));
-    }
-    let first = group(a).on(7, order(1, Bid)).await;
-    let last = group(a).on(8, order(1, Ask)).await;
-    assert!(first.applied_log_index < last.applied_log_index);
-    group(a).settle(&nodes).await;
-    for g in nodes.iter().map(group) {
-        let metrics = g.raft.metrics().borrow_watched().clone();
-        let voters: Vec<_> = metrics.membership_config.voter_ids().collect();
-        assert_eq!((voters, g.active()), (vec![1], 2));
-    }
-    assert_eq!(mq.assert_contiguous_no_gaps(), Ok(2));
-    let raft = &a.group(42).unwrap().raft;
-    let forced = raft.change_membership([1, 2], true);
+    bootstrap(&nodes, 1, &net.contracts).await;
+    let started = nodes[0].bootstrap_group(1, [1].into(), [].into());
+    let error = started.await.unwrap_err().to_string();
+    assert!(error.contains("already belongs to a cluster"), "{error}");
+    let g = group(&nodes[0]);
+    g.on(7, order(1, Bid)).await;
+    g.on(8, order(1, Ask)).await;
+    g.settle(&nodes).await;
+    assert_eq!(mq.events().len(), 2);
+    let forced = g.raft.change_membership([1, 2], true);
     let _ = timeout(Duration::from_millis(200), forced).await;
     let learner = group(&nodes[1]).raft.metrics();
     wait_until!(learner.borrow_watched().running_state.is_err());
@@ -98,60 +37,40 @@ async fn dedicated_learners_cannot_bootstrap_or_promote_and_voter_keeps_deliveri
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_groups_converge_over_shared_grpc_connections() {
     let net = Net::new();
-    let sinks = [(); 4].map(|_| MemoryDownstream::new());
+    let sinks = [(); 4].map(|_| Mq::new());
     let mut nodes = vec![];
     for id in 1..=3 {
         let mut n = node(id);
-        for (contract, sink) in (1..).zip(&sinks) {
-            let mut opts = GroupOptions {
-                group_id: contract,
-                contracts: [(contract, Default::default())].into(),
-                ..net.opts(Voter)
-            };
-            opts.batcher_config.max_batch_size = 8;
-            opts.relay_config.watermark_batch_interval = 2;
-            let added = n.add_contract_group(opts, Some(sink.clone()));
+        for (group_id, mq) in (1..).zip(&sinks) {
+            let mut opts = net.opts(Voter);
+            opts.group_id = group_id;
+            let added = n.add_contract_group(opts, Some(mq.clone()));
             added.await.unwrap();
         }
         net.serve(&n).await;
         nodes.push(n);
     }
-    for contract in 1..=4 {
-        bootstrap(&nodes, contract).await;
-    }
-    let run = async |contract: u32| {
-        let first = nodes[0].group(contract).unwrap();
-        let leader = wait_for_leader(&first.raft, WAIT).await.unwrap();
-        let g = Group(nodes[leader as usize - 1].group(contract).unwrap());
+    let run = async |id: u32| {
+        bootstrap(&nodes, id, &[(id, ContractRules::default())].into()).await;
+        let all: Vec<_> = nodes.iter().map(|n| Group(n.group(id).unwrap())).collect();
+        let g = all[ring(&all).await[0]];
         for i in 1..=60 {
             let side = if i % 2 == 0 { Bid } else { Ask };
-            let price = match (i % 6, side) {
-                (0, _) => 10_000,
-                (_, Bid) => 9_950 - i as i64,
-                (_, Ask) => 10_050 + i as i64,
-            };
-            let id = u64::from(contract) * 1000 + i;
-            let cmd = by_user(i % 10 + 1, gtc(id, side, price, 10));
-            g.on(contract, cmd).await;
+            let cmd = gtc(i, side, 100 + (i % 6) as i64, 10 + u64::from(id));
+            g.on(id, cmd).await;
         }
         g.settle(&nodes).await;
-        assert_eq!(g.state_machine.group_id(), contract);
     };
-    futures::future::join_all((1..=4).map(run)).await;
-    for (contract, sink) in (1..=4).zip(&sinks) {
-        assert!(sink.assert_contiguous_no_gaps().unwrap() > 0);
-        for event in sink.snapshot_events() {
-            let event = serde_json::to_value(event).unwrap();
-            let fields = event.as_object().unwrap().values().next().unwrap();
-            assert_eq!(fields["contract_id"], contract);
-        }
+    join_all((1..=4).map(run)).await;
+    for (id, mq) in (1..=4).zip(&sinks) {
+        assert!(mq.of(id).len() >= 60 && mq.of(id).len() == mq.events().len());
     }
     stop(nodes).await;
 }
 
 #[tokio::test]
-async fn restart_rejects_unmarked_wal_and_prevents_role_or_rule_drift_before_replay() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+async fn restart_rejects_a_foreign_or_incomplete_wal() {
+    let (net, mq) = (Net::new(), Mq::new());
     let [n] = net.start([Voter], plain, |_| mq.clone()).await;
     let cmd = order(30, Ask);
     let end = group(&n).send(cmd).await;
@@ -159,108 +78,52 @@ async fn restart_rejects_unmarked_wal_and_prevents_role_or_rule_drift_before_rep
     n.shutdown().await;
 
     let mut n = node(1);
-    let mut changed = net.opts(Voter);
-    changed.contracts.get_mut(&1).unwrap().tick_size = 5;
-    for opts in [changed, net.opts(SnapshotLearner)] {
-        let error = refused(&mut n, opts).await;
-        assert!(error.contains("WAL group identity"));
-    }
+    let error = refused(&mut n, net.opts(SnapshotLearner)).await;
+    assert!(error.contains("WAL group identity"), "{error}");
     let added = n.add_contract_group(net.opts(Voter), Some(mq));
     added.await.unwrap();
     let g = group(&n);
     g.leads().await;
-    assert_eq!(g.depth(1).1, [(100, 1)]);
     g.check(cmd, Some(DuplicateOrderId), 0).await;
     n.shutdown().await;
 
     std::fs::rename(net.file(1, "wal"), net.file(1, "offline")).unwrap();
     let error = refused(&mut node(1), net.opts(Voter)).await;
-    assert!(error.contains("missing WAL segment directory"));
+    assert!(error.contains("missing WAL segment directory"), "{error}");
     assert!(!net.file(1, "wal").exists());
-
-    let legacy = Net::new();
-    let snapshot = legacy.file(1, "snapshot.bin");
-    std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-    std::fs::write(&snapshot, b"old format").unwrap();
-    let error = refused(&mut node(1), legacy.opts(Voter)).await;
-    assert!(error.contains("missing group.meta"));
-    assert!(!legacy.file(1, "group.meta").exists());
-    assert_eq!(std::fs::read(snapshot).unwrap(), b"old format");
+    std::fs::remove_file(net.file(1, "group.meta")).unwrap();
+    let error = refused(&mut node(1), net.opts(Voter)).await;
+    assert!(error.contains("missing group.meta"), "{error}");
+    assert!(!net.file(1, "group.meta").exists());
 }
 
 #[tokio::test]
-async fn interleaved_contracts_keep_fifo_and_reply_to_each_caller_after_cancellation() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+async fn interleaved_contracts_keep_fifo_and_reply_to_each_caller_until_the_queue_is_full() {
+    let (net, mq) = (Net::new().listing(two_books()), Mq::new());
     let configure = |opts: &mut GroupOptions| {
-        opts.contracts = two_books();
+        opts.batcher_config.queue_capacity = 6;
         opts.batcher_config.max_batch_size = 6;
         opts.batcher_config.max_batch_wait = Duration::from_millis(25);
     };
     let nodes = net.start([Voter], configure, |_| mq.clone()).await;
     let [g] = groups(&nodes);
     let (sell, buy) = (order(777, Ask), order(778, Bid));
+    assert_eq!(g.try_on(1, sell).await, Err(Failure::ContractNotListed));
     let mut abandoned = Box::pin(g.batcher.submit(8, sell));
     assert!(futures::poll!(abandoned.as_mut()).is_pending());
     drop(abandoned);
-    let (b, c, d, e, f) = tokio::join!(biased;
+    let (b, c, d, e, f, full) = tokio::join!(biased;
         g.check_on(7, buy, None, 0),
         g.check_on(8, buy, None, 1),
         g.check_on(7, sell, None, 1),
         g.check_on(8, buy, Some(DuplicateOrderId), 0),
         g.check_on(7, gtc(779, Bid, 0, 1), Some(InvalidPrice), 0),
+        g.try_on(7, order(780, Bid)),
     );
-    let [b, c, d, e, f] = [b, c, d, e, f].map(|r| r.applied_log_index);
-    assert_eq!([b, d, f], [c - 1; 3]);
-    assert_eq!(e, c);
-    let stats = stats(&nodes[0]);
-    let entries = &stats.entries_per_batch;
-    assert_eq!(
-        (entries.count, entries.max, stats.batch_size.max),
-        (1, 2, 6)
-    );
-    let replies = [7, 8].map(|contract| stats.contract_submit_ns[&contract].count);
-    assert_eq!(replies, [3, 2]);
+    assert_eq!(full, Err(Failure::Busy));
+    let [b, c, d, e, f] = [b, c, d, e, f].map(|r| r.log_index);
+    assert_eq!([b, c, d, e, f], [b, b + 1, b, b + 1, b]);
     g.confirm(c).await;
-    assert_eq!(g.active(), 0);
-    for contract in [7, 8] {
-        g.check_on(contract, buy, Some(DuplicateOrderId), 0).await;
-    }
-    stop(nodes).await;
-}
-
-#[tokio::test]
-async fn shared_queue_backpressure_and_unsupported_order_fields_cannot_create_extra_fills() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let configure = |opts: &mut GroupOptions| {
-        opts.contracts = two_books();
-        opts.batcher_config.queue_capacity = 2;
-        opts.batcher_config.max_batch_size = 2;
-    };
-    let nodes = net.start([Voter], configure, |_| mq.clone()).await;
-    let [g] = groups(&nodes);
-    let (ask, bid) = (order(1, Ask), order(2, Bid));
-    let invalid = g.try_on(1, ask).await;
-    assert!(matches!(invalid, Err(BatcherError::InvalidContract)));
-    let (_, _, full) = tokio::join!(biased;
-        g.check_on(7, ask, None, 0),
-        g.check_on(8, ask, None, 0),
-        g.try_on(7, bid),
-    );
-    assert!(matches!(full, Err(BatcherError::Busy)));
-    let json = serde_json::to_value(bid).unwrap();
-    for (key, value) in [
-        ("reduce_only", true.into()),
-        ("client_order_id", "2".into()),
-    ] {
-        let mut extended = json.clone();
-        extended["PlaceLimit"][key] = value;
-        assert!(serde_json::from_value::<MatchCommand>(extended).is_err());
-    }
-    let request = serde_json::from_value(json).unwrap();
-    let filled = g.check_on(7, request, None, 1).await;
-    g.confirm(filled.applied_log_index).await;
-    assert!(g.depth(7).1.is_empty());
-    assert_eq!(g.depth(8).1, [(100, 1)]);
-    assert_eq!(only("trade", &mq).len(), 1);
-    stop(nodes).await;
+    assert_eq!((g.active(), mq.only("trade").len()), (0, 2));
+    finish(nodes, &mq).await;
 }

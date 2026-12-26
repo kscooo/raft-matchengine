@@ -19,50 +19,42 @@ struct Servers {
     dir: TempDir,
     ports: Vec<[u16; 3]>,
     brokers: String,
+    s3: u16,
     running: BTreeMap<usize, Child>,
 }
 
 impl Servers {
-    fn new(count: usize, brokers: String) -> Self {
-        let first = 20_000 + (std::process::id() % 10_000) as u16;
-        let mut free = (first..).filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-        Self {
-            dir: tempdir().unwrap(),
-            ports: (0..count)
-                .map(|_| [(); 3].map(|_| free.next().unwrap()))
-                .collect(),
-            brokers,
-            running: BTreeMap::new(),
-        }
-    }
-
     fn config(&self, id: usize) -> String {
         let [raft, orders, market_data] = self.ports[id - 1];
-        let nodes = (1..)
-            .zip(&self.ports)
-            .map(|(id, [raft, ..])| format!("[[nodes]]\nid = {id}\naddr = \"localhost:{raft}\"\n"));
+        let nodes = (1..).zip(&self.ports);
+        let nodes =
+            nodes.map(|(id, [raft, ..])| format!("{{ id = {id}, addr = \"localhost:{raft}\" }}"));
         format!(
             r#"
 data_dir = "{}"
 raft_addr = "127.0.0.1:{raft}"
 order_addr = "127.0.0.1:{orders}"
 market_data_addr = "127.0.0.1:{market_data}"
+nodes = [{}]
 
 [kafka]
 client = {{ "bootstrap.servers" = "{}" }}
-reports = ["{TOPIC}"]
-partitions = 2
-check_topics = false
+topic = "{TOPIC}"
+check_topic = false
+
+[s3]
+bucket = "matching-e2e"
+prefix = "test-cluster"
 
 [[groups]]
 id = 1
 voters = [1, 2, 3]
 market_data_learners = [4]
-
-{}"#,
+snapshot_learners = [5]
+"#,
             self.dir.path().display(),
+            nodes.collect::<Vec<_>>().join(", "),
             self.brokers,
-            nodes.collect::<String>()
         )
     }
 
@@ -73,13 +65,15 @@ market_data_learners = [4]
             .args(["--exact", "server::killed_servers_come_back", "--nocapture"])
             .env("MATCH_E2E_CONFIG", path)
             .env("MATCH_E2E_NODE", id.to_string())
+            .env("AWS_ENDPOINT", format!("http://127.0.0.1:{}", self.s3))
+            .envs([("AWS_ALLOW_HTTP", "true"), ("AWS_REGION", "us-east-1")])
+            .envs([
+                ("AWS_ACCESS_KEY_ID", "test"),
+                ("AWS_SECRET_ACCESS_KEY", "test"),
+            ])
             .kill_on_drop(true)
             .spawn();
         self.running.insert(id, child.unwrap());
-    }
-
-    async fn kill(&mut self, id: usize) {
-        self.running.remove(&id).unwrap().kill().await.unwrap();
     }
 
     async fn dial(&self, id: usize) -> Client {
@@ -106,31 +100,41 @@ async fn killed_servers_come_back() {
         return serve(Path::new(&path)).await;
     }
     let broker = MockCluster::new(1).unwrap();
-    broker.create_topic(TOPIC, 2, 1).unwrap();
-    let mut servers = Servers::new(4, broker.bootstrap_servers());
-    for id in [1, 4, 3, 2] {
+    broker.create_topic(TOPIC, 1, 1).unwrap();
+    let (endpoint, service) = s3::mock().await;
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    let mut free = (first..).filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
+    let mut servers = Servers {
+        dir: tempdir().unwrap(),
+        ports: vec![[0; 3]; 5],
+        brokers: broker.bootstrap_servers(),
+        s3: endpoint.port,
+        running: BTreeMap::new(),
+    };
+    for ports in &mut servers.ports {
+        *ports = ports.map(|_| free.next().unwrap());
+    }
+    for id in [1, 5, 4, 3, 2] {
         servers.start(id);
         sleep(Duration::from_millis(200)).await;
     }
     let client = servers.dial(4).await;
+    let mut desk = Desk::open(&client).await;
     for contract in [1, 2] {
         wait_until!(
             list(&client, contract, None, Default::default())
                 .await
                 .is_ok()
         );
-    }
-    let mut desk = Desk::open(&client).await;
-    for contract in [1, 2] {
         wait_until!(desk.ask(contract, cancel(1, 1)).await.is_ok());
     }
 
     let mut done = BTreeSet::new();
-    for id in [1, 2, 3] {
+    for id in [5, 1, 2, 3] {
         let until = Instant::now() + Duration::from_millis(2_500);
         let faults = async {
             sleep(Duration::from_millis(500)).await;
-            servers.kill(id).await;
+            servers.running.remove(&id).unwrap().kill().await.unwrap();
             sleep(Duration::from_millis(1_000)).await;
             servers.start(id);
         };
@@ -140,25 +144,24 @@ async fn killed_servers_come_back() {
         let mut desk = Desk::open(&servers.dial(id).await).await;
         wait_until!(desk.ask(2, cancel(1, 1)).await.is_ok());
     }
-    let resting = order(1, Ask);
-    assert!(matches!(desk.ask(2, resting).await, Ok((None, ..))));
-    let mut ends = vec![];
-    for contract in [1, 2] {
+    wait_until!(service.lock().published > 0 && service.lock().downloads >= 3);
+    assert!(matches!(desk.ask(2, order(1, Ask)).await, Ok((None, ..))));
+    let mut ends = [0; 2];
+    for (contract, end) in (1..).zip(&mut ends) {
         wait_until!(delist(&client, contract).await.is_ok());
-        ends.push(delist(&client, contract).await.unwrap().last_seq as usize);
+        *end = delist(&client, contract).await.unwrap().last_seq as usize;
     }
-    let servers_url = broker.bootstrap_servers();
-    let mut first = consume(&servers_url, TOPIC, 1, ends[0]).await.events;
-    first.retain(|e| {
-        let missing = Some(OrderNotFound);
-        !matches!(e, MatchEvent::OrderRejected { reason, .. } if Some(*reason) == missing)
+    let mut events = [vec![], vec![]];
+    wait_until!({
+        let seen = consume(&servers.brokers, TOPIC).await.mq;
+        events = [1, 2].map(|contract| seen.of(contract));
+        [0, 1].map(|i| events[i].len()) == ends
     });
+    let [first, second] = events;
     ran_once(first, &done);
-    let second = consume(&servers_url, TOPIC, 2, ends[1]).await.events;
-    let last = describe(*second.last().unwrap());
     assert_eq!(
-        (second.len(), &*last),
-        (ends[1], "cancel 1 1 ContractDelisted")
+        describe(second.last().unwrap()),
+        "cancel 1 1 ContractDelisted"
     );
 
     for (_, mut child) in std::mem::take(&mut servers.running) {

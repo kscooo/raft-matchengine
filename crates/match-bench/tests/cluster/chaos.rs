@@ -1,48 +1,36 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
 
 use match_core::CancelReason;
-use match_raft::{CommandBatcher, Routing};
+use match_raft::CommandBatcher;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom, thread_rng};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
-use super::shards::Consumers;
 use super::*;
 
 type Key = (u32, u64);
 
 struct Flaky {
-    mq: Mutex<Consumers>,
+    mq: Arc<Mq>,
     down: AtomicBool,
 }
 
-struct FlakySession(Arc<Flaky>, bool);
-
 impl DownstreamSink for Flaky {
-    fn routing(&self) -> Routing {
-        self.mq.lock().routing()
-    }
-
-    fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
-        Ok(Box::new(FlakySession(self, false)))
-    }
-}
-
-impl DownstreamSession for FlakySession {
-    fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
-        let Self(sink, failed) = self;
-        *failed = *failed || sink.down.load(SeqCst);
-        if !*failed {
-            sink.mq.lock().read(record.route, &record.payload);
-            *failed = thread_rng().gen_ratio(1, 300);
-        }
-        let (failed, delay) = (*failed, thread_rng().gen_range(0..4));
-        Box::pin(async move {
-            sleep(Duration::from_millis(delay)).await;
-            ensure!(!failed, "delivery failed");
-            Ok(())
-        })
+    fn open(self: Arc<Self>) -> Result<Session> {
+        let mut failed = false;
+        Ok(Box::new(move |payload| {
+            failed |= self.down.load(SeqCst);
+            if !failed {
+                self.mq.deliver(&payload)?;
+                failed = thread_rng().gen_ratio(1, 300);
+            }
+            let (failed, delay) = (failed, thread_rng().gen_range(0..4));
+            Ok(Box::pin(async move {
+                sleep(Duration::from_millis(delay)).await;
+                ensure!(!failed, "delivery failed");
+                Ok(())
+            }))
+        }))
     }
 }
 
@@ -50,7 +38,7 @@ struct Load {
     batchers: Mutex<Vec<CommandBatcher>>,
     leader: AtomicUsize,
     orders: Mutex<HashMap<Key, MatchCommand>>,
-    replies: Mutex<Vec<(Key, MatchCommand, RaftResponse)>>,
+    replies: Mutex<Vec<(Key, MatchCommand, Executed)>>,
     done: AtomicBool,
 }
 
@@ -100,8 +88,7 @@ impl Load {
             if let Ok(Ok(reply)) = reply {
                 self.replies.lock().push((key, cmd, reply));
             } else {
-                let next = (leader + 1) % 3;
-                let _ = (self.leader).compare_exchange(leader, next, SeqCst, SeqCst);
+                self.leader.store((leader + 1) % 3, SeqCst);
                 sleep(Duration::from_millis(20)).await;
             }
             sleep(Duration::from_micros(rng.gen_range(100..2000))).await;
@@ -113,34 +100,33 @@ impl Load {
     }
 
     fn command(&self, contract: u32, events: &[MatchEvent]) -> MatchCommand {
-        let found = events.iter().find_map(|event| match *event {
-            MatchEvent::OrderRejected {
+        let found = events.iter().find_map(|event| match event.kind {
+            OrderRejected {
                 order_id,
                 user_id,
                 reason: OrderNotFound | Unauthorized,
-                ..
             }
-            | MatchEvent::OrderCanceled {
+            | OrderCanceled {
                 order_id,
                 user_id,
                 reason: CancelReason::UserRequest,
                 ..
             } => Some(cancel(order_id, user_id)),
-            MatchEvent::OrderAmended {
+            OrderAmended {
                 order_id,
                 user_id,
                 price,
                 qty,
                 ..
             } => Some(amend(order_id, user_id, price, qty)),
-            MatchEvent::OrderCanceled {
+            OrderCanceled {
                 reason: CancelReason::SelfTradePrevention,
                 ..
             } => None,
-            MatchEvent::OrderAccepted { order_id, .. }
-            | MatchEvent::OrderRejected { order_id, .. }
-            | MatchEvent::OrderCanceled { order_id, .. }
-            | MatchEvent::TradeExecuted {
+            OrderAccepted { order_id, .. }
+            | OrderRejected { order_id, .. }
+            | OrderCanceled { order_id, .. }
+            | TradeExecuted {
                 taker_order_id: order_id,
                 ..
             } => Some(self.orders.lock()[&(contract, order_id)]),
@@ -176,11 +162,10 @@ async fn random_faults_never_change_what_was_matched() {
     let seed = env("MATCH_E2E_CHAOS_SEED").unwrap_or_else(rand::random);
     let rounds = env("MATCH_E2E_CHAOS_ROUNDS").unwrap_or(1);
     let mut rng = StdRng::seed_from_u64(seed);
-    let shards = if rng.r#gen() { 1 } else { 3 };
-    println!("seed {seed}, {shards} report topics");
-    let net = Net::with(&s3::mock().await.0);
+    println!("seed {seed}");
+    let mq = Mq::new();
     let sink = Arc::new(Flaky {
-        mq: Mutex::new(Consumers::new(shards)),
+        mq: mq.clone(),
         down: AtomicBool::new(false),
     });
     let rules = ContractRules {
@@ -189,9 +174,10 @@ async fn random_faults_never_change_what_was_matched() {
         max_open_orders_by_user: [(1, 60), (2, 5)].into(),
         ..Default::default()
     };
+    let net = Net::with(&s3::mock().await.0);
+    let net = net.listing([1, 2].map(|id| (id, rules.clone())).into());
     let configure = |opts: &mut GroupOptions| {
-        opts.contracts = [1, 2].map(|id| (id, rules.clone())).into();
-        opts.snapshot_schedule = None;
+        manual(opts);
         opts.relay_config.max_record_bytes = 1500;
     };
     let mut nodes = Vec::from(net.start(CLUSTER, configure, |_| sink.clone()).await);
@@ -315,25 +301,28 @@ async fn random_faults_never_change_what_was_matched() {
     }
     last.settle(&nodes).await;
 
-    let events = sink.mq.lock().check();
-    let second = events.iter().rposition(|e| e.seq() == 1).unwrap();
-    let mut digest = Sha256::new_with_prefix(config_id(&nodes[0]).await);
+    let mut digest = Sha256::new();
     let mut executed = HashMap::new();
-    for (contract, mut stream) in [(1, &events[..second]), (2, &events[second..])] {
-        let mut book = OrderBook::with_rules(contract, 64, rules.clone());
+    let (mut trades, mut amends) = (0, 0);
+    for contract in [1, 2] {
+        let mut book = OrderBook::new(contract, rules.clone());
+        let events = mq.of(contract);
+        let mut stream = &events[..];
         while !stream.is_empty() {
             let cmd = load.command(contract, stream);
-            let time = stream[0].timestamp_ns();
-            assert!(time >= book.timestamp_ns);
-            book.timestamp_ns = time;
-            let mut model = vec![];
-            let trades = book.execute(cmd, &mut model);
+            assert!(stream[0].timestamp_ns >= book.state.timestamp_ns);
+            book.state.timestamp_ns = stream[0].timestamp_ns;
+            let result = book.execute(cmd);
+            let model = std::mem::take(&mut book.state.events);
             let (actual, rest) = stream.split_at(model.len().min(stream.len()));
             assert_eq!(actual, model, "contract {contract}, {cmd:?}");
-            executed.insert((contract, book.next_seq - 1), (cmd, trades));
+            let last_seq = book.state.next_seq - 1;
+            executed.insert((contract, last_seq), (cmd, result.unwrap_or(0)));
+            trades += u64::from(result.unwrap_or(0));
+            amends += u64::from(matches!(model[0].kind, OrderAmended { .. }));
             stream = rest;
         }
-        digest.update(book.state_hash());
+        digest.update(bincode::serialize(&(book.snapshot(), book.depth())).unwrap());
     }
     assert_eq!(last.hash()[..], digest.finalize()[..]);
     let replies = std::mem::take(&mut *load.replies.lock());
@@ -343,16 +332,10 @@ async fn random_faults_never_change_what_was_matched() {
             (CancelOrder { .. }, AmendOrder { .. }) => cancel(key.1, owner(key.1)),
             (_, cmd) => cmd,
         };
-        assert_eq!((done, trades), (cmd, reply.trades_executed), "{reply:?}");
+        assert_eq!((done, trades), (cmd, reply.trades), "{reply:?}");
     }
-    let trades = |e: &&MatchEvent| matches!(e, MatchEvent::TradeExecuted { .. });
-    let amended = |e: &&MatchEvent| matches!(e, MatchEvent::OrderAmended { .. });
-    let amends = events.iter().filter(amended).count();
-    let (commands, trades) = (executed.len(), events.iter().filter(trades).count());
-    println!(
-        "{commands} commands, {trades} trades, {amends} amends, {} replies",
-        replies.len()
-    );
-    assert!(trades > 0 && amends > 0 && replies.len() > commands / 2);
+    let (commands, replies) = (executed.len(), replies.len());
+    println!("{commands} commands, {trades} trades, {amends} amends, {replies} replies");
+    assert!(trades > 0 && amends > 0 && replies > commands / 2);
     stop(nodes).await;
 }

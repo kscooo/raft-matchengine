@@ -25,10 +25,11 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::config::{GroupId, LogId, MatchRaft, NodeId, Snapshot, SnapshotData, TypeConfig, Vote};
-use crate::directory::Directory;
+use crate::config::{
+    Directory, GroupId, LogId, NodeId, NodeRole, ServedGroup, Snapshot, SnapshotData, TypeConfig,
+    Vote,
+};
 use crate::metrics::{GroupObserver, monotonic_ns};
-use crate::state_machine::NodeRole;
 use crate::storage::snapshot;
 
 pub mod proto {
@@ -49,8 +50,7 @@ const APPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub type PeerIdentity = (NodeId, NodeRole, [u8; 32]);
-pub type PeerInfo = (PeerIdentity, bool);
+pub type PeerInfo = ((NodeId, NodeRole), bool);
 
 type RpcResult = Result<Response<RaftReply>, Status>;
 pub type AppendReply = Result<Option<LogId>, Result<(LogId, Option<Vec<LogId>>), Vote>>;
@@ -169,9 +169,9 @@ fn flatten<T, E: std::error::Error + 'static>(
 struct RaftService(Directory);
 
 impl RaftService {
-    fn group(&self, group_id: GroupId) -> Result<MatchRaft, Status> {
-        let raft = (self.0.groups.read().get(&group_id)).map(|g| g.raft.clone());
-        raft.ok_or_else(|| Status::not_found(format!("group {group_id} not found")))
+    fn group(&self, group_id: GroupId) -> Result<ServedGroup, Status> {
+        let group = self.0.groups.read().get(&group_id).cloned();
+        group.ok_or_else(|| Status::not_found(format!("group {group_id} not found")))
     }
 }
 
@@ -179,12 +179,11 @@ impl RaftService {
 impl RaftTransport for RaftService {
     async fn call(&self, request: Request<RaftRequest>) -> RpcResult {
         let RaftRequest { group_id, payload } = request.into_inner();
-        let raft = self.group(group_id)?;
+        let ServedGroup { raft, identity, .. } = self.group(group_id)?;
         let payload = match decode(&payload)? {
             Rpc::PeerInfo => {
-                let info = raft.with_state_machine(|sm| Box::pin(async move { sm.identity() }));
                 let initialized = raft.is_initialized().await.map_err(internal)?;
-                encode(&(info.await.map_err(internal)?, initialized))
+                encode(&(identity, initialized))
             }
             Rpc::AppendEntries(rpc) => {
                 let result = raft.append_entries(rpc).await.map_err(internal)?;
@@ -207,7 +206,7 @@ impl RaftTransport for RaftService {
         let mut parts = request.into_inner();
         let first = parts.message().await?;
         let first = first.ok_or_else(|| Status::invalid_argument("empty snapshot stream"))?;
-        let raft = self.group(first.group_id)?;
+        let raft = self.group(first.group_id)?.raft;
         let vote = decode(&first.payload)?;
         let mut data = Vec::new();
         while let Some(part) = parts.message().await? {

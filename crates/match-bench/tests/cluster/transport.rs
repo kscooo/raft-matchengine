@@ -1,11 +1,12 @@
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
-use match_raft::config::{Entry, LogId, TypeConfig, Vote};
-use match_raft::network::AppendReply;
+use match_raft::TypeConfig;
 use match_raft::network::proto::RaftRequest;
 use match_raft::network::proto::raft_transport_client::RaftTransportClient;
+use match_raft::network::{AppendReply, Lane, PeerInfo, Rpc};
 use openraft::EntryPayload;
+use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
 use serde::de::DeserializeOwned;
@@ -17,6 +18,8 @@ use tokio::sync::{oneshot, watch};
 use tonic::Code::{self, DataLoss, InvalidArgument};
 
 use super::*;
+
+type Vote = VoteOf<TypeConfig>;
 
 const LIMIT: Duration = Duration::from_secs(4);
 const PAUSE: Duration = Duration::from_millis(150);
@@ -94,8 +97,8 @@ impl Link {
 }
 
 fn sealed(len: usize) -> Vec<u8> {
-    let header = (7u32, [0u8; 32], 0u64, SnapshotMeta::default());
-    let mut data = b"MATCH-SNAPSHOT-6\n".to_vec();
+    let mut data = b"MATCH-SNAPSHOT-7\n".to_vec();
+    let header = (7u32, 0u64, SnapshotMetaOf::<TypeConfig>::default());
     bincode::serialize_into(&mut data, &header).unwrap();
     data.resize(data.len() + len, FILL);
     let checksum = Sha256::digest(&data);
@@ -116,9 +119,8 @@ impl Remote {
         let dir = tempdir().unwrap();
         let mut node = node(2);
         for &id in groups {
-            let contracts = [(id, ContractRules::default())].into();
-            let opts = GroupOptions::new(id, contracts, Voter, dir.path());
-            let added = node.add_contract_group(opts, Some(MemoryDownstream::new()));
+            let opts = GroupOptions::new(id, Voter, dir.path());
+            let added = node.add_contract_group(opts, Some(Mq::new()));
             added.await.unwrap();
         }
         let served = node.serve("127.0.0.1:0".parse().unwrap()).await;
@@ -164,8 +166,10 @@ impl Remote {
     }
 
     async fn promise(&self, vote: Vote) {
-        let raft = &self.node.group(7).unwrap().raft;
-        raft.vote(VoteRequest::new(vote, None)).await.unwrap();
+        for group in self.node.groups.values() {
+            let vote = VoteRequest::new(vote, None);
+            group.raft.vote(vote).await.unwrap();
+        }
     }
 
     async fn cut_during<T>(&self, call: impl Future<Output = Result<T, String>>) {
@@ -189,13 +193,11 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
     let vote = Vote::new(10, 1);
     peer.promise(vote).await;
     let (entered, ready) = oneshot::channel();
-    let (release, proceed) = oneshot::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
     let stalled = &peer.node.group(7).unwrap().raft;
-    let blocked = stalled.external_state_machine_request(move |_| {
-        Box::pin(async move {
-            let _ = entered.send(());
-            let _ = proceed.await;
-        })
+    let blocked = stalled.external_request(move |_| {
+        let _ = entered.send(());
+        let _ = proceed.recv();
     });
     blocked.await.unwrap();
     timeout(LIMIT, ready).await.unwrap().unwrap();
@@ -210,7 +212,7 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
     let sent = peer.link.uploaded.load(SeqCst) - before;
     assert!(error.contains("group 9 not found"), "{error}");
     assert!(sent < 48 * MIB, "sent {sent} bytes to a missing group");
-    assert_eq!(peer.stale_snapshot(7, MIB + 13).await.unwrap(), vote);
+    assert_eq!(peer.stale_snapshot(8, MIB + 13).await.unwrap(), vote);
     release.send(()).unwrap();
     assert_eq!(pending.as_mut().await.0.0, 2);
     drop(pending);
@@ -282,15 +284,14 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
     let vote = Vote::new_committed(5, 1);
     let batch = RaftPayload::Batch {
         contract_id: 7,
-        config_id: [0; 32],
         timestamp_ns: 0,
         commands: vec![cancel(u64::MAX, u64::MAX); 1 << 19],
     };
-    let id = LogId::new(*vote.leader_id(), 0);
+    let id = LogIdOf::<TypeConfig>::new(*vote.leader_id(), 0);
     let rpc = AppendEntriesRequest {
         vote,
         prev_log_id: None,
-        entries: vec![Entry::new(id, EntryPayload::Normal(batch))],
+        entries: vec![EntryOf::<TypeConfig>::new(id, EntryPayload::Normal(batch))],
         leader_commit: None,
     };
     let size = rmp_serde::to_vec(&rpc).unwrap().len();
@@ -305,46 +306,33 @@ async fn an_append_larger_than_the_grpc_default_limit_is_replicated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_behind_a_slow_link_catches_up_in_bounded_steps() {
     const ENTRIES: u64 = 12;
-    let net = Net::new();
-    let sink = Sink::new(MemoryDownstream::new());
-    sink.block(true);
-    let mut nodes = vec![];
-    for id in 1..=3 {
-        let n = open(id, net.opts(Voter), sink.clone()).await;
-        let served = n.serve("127.0.0.1:0".parse().unwrap()).await;
-        let mut addr = served.unwrap().0;
-        if id == 3 {
-            let pace = Duration::from_millis(20);
-            let link = Link {
-                pace,
-                ..Default::default()
-            };
-            addr = link.open(addr).await.0;
-        }
-        net.connect(&n, addr);
-        nodes.push(n);
-    }
-    group(&nodes[2]).elect(false);
-    bootstrap(&nodes, 1).await;
-    let id = wait_for_leader(&group(&nodes[0]).raft, WAIT).await.unwrap();
-    let (leader, slow) = (group(&nodes[id as usize - 1]), group(&nodes[2]));
+    let (net, mq) = (Net::new(), Mq::new());
+    let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
+    let all = groups(&nodes);
+    let [leader, next, _] = ring(&all).await.map(|i| all[i]);
+    mq.block(true);
     let held = leader.send(order(1, Ask)).await;
-    wait_until!(slow.applied() >= held);
-    net.isolate(3);
+    wait_until!(next.applied() >= held);
+    next.elect(false);
+    net.isolate(next.node_id);
     for _ in 0..ENTRIES {
         let cancels = vec![cancel(u64::MAX, u64::MAX); 1 << 14];
-        write_batch(&nodes[id as usize - 1], 1, 0, cancels).await;
+        leader.write_batch(1, 0, cancels).await;
     }
-    let received = || {
-        let metrics = slow.raft.metrics();
-        metrics.borrow_watched().last_log_index.unwrap()
+    let link = Link {
+        pace: Duration::from_millis(20),
+        ..Default::default()
     };
+    let addr = net.peers.lock()[&next.node_id].addr;
+    let proxy = link.open(addr).await.0;
+    net.peers.lock().get_mut(&next.node_id).unwrap().addr = proxy;
+    let received = || next.raft.metrics().borrow_watched().last_log_index.unwrap();
     let before = received();
-    net.heal(3);
-    leader.reconnect(3).await;
+    net.heal(next.node_id);
+    leader.reconnect(next.node_id).await;
     wait_until!(received() > before);
     assert!(received() <= before + ENTRIES / 2, "sent in one step");
-    sink.block(false);
+    mq.block(false);
     leader.settle(&nodes).await;
     stop(nodes).await;
 }

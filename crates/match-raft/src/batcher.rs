@@ -1,43 +1,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use futures::StreamExt;
-use futures::future::FutureExt;
-use match_core::{ContractId, MatchCommand, RaftPayload, RaftResponse};
+use futures::{FutureExt, StreamExt};
+use match_api::{Executed, proto::Failure};
+use match_core::{ContractId, MatchCommand};
 use openraft::errors::ClientWriteError;
-use thiserror::Error;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use crate::config::MatchRaft;
-use crate::directory::Contracts;
-use crate::metrics::{GroupObserver, monotonic_ns};
-use crate::relay::Backlog;
+use crate::config::{Contracts, MatchRaft, RaftPayload};
+use crate::metrics::monotonic_ns;
+use crate::relay::Outbox;
+use crate::unix_ns;
 
-const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Error)]
-pub enum BatcherError {
-    #[error("unknown contract")]
-    InvalidContract,
-    #[error("order timestamp exceeds server time by more than 5 seconds")]
-    FutureTimestamp,
-    #[error("ingress queue full (backpressure)")]
-    Busy,
-    #[error("order waited in the ingress queue past the limit and was not executed")]
-    QueueTimeout,
-    #[error("unconfirmed downstream events exceed the limit, new orders and amends are paused")]
-    DownstreamLagging,
-    #[error("batcher channel closed")]
-    Closed,
-    #[error("this node is not the leader, nothing was written")]
-    NotLeader,
-    #[error("raft write failed: {0}")]
-    Raft(String),
-}
+const MAX_CLOCK_SKEW_NS: u64 = 5_000_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatcherConfig {
@@ -58,45 +37,24 @@ impl Default for BatcherConfig {
     }
 }
 
-fn unix_time() -> Duration {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.unwrap_or_default()
-}
+type Reply = oneshot::Sender<Result<Executed, Failure>>;
 
-struct Reply {
-    enqueued_ns: u64,
-    tx: oneshot::Sender<Result<RaftResponse, BatcherError>>,
-}
-
-impl Reply {
-    fn send(self, result: Result<RaftResponse, BatcherError>) {
-        let _ = self.tx.send(result);
-    }
-}
-
-struct PendingCmd {
+struct Pending {
     contract_id: ContractId,
     cmd: MatchCommand,
+    enqueued_ns: u64,
     reply: Reply,
 }
 
-impl PendingCmd {
-    fn expired(&self, now_ns: u64, limit: Duration) -> bool {
-        !matches!(self.cmd, MatchCommand::CancelOrder { .. })
-            && Duration::from_nanos(now_ns.saturating_sub(self.reply.enqueued_ns)) > limit
-    }
-}
-
-struct GroupWriter {
+struct Writer {
     raft: MatchRaft,
     contracts: Contracts,
-    config_id: [u8; 32],
     config: BatcherConfig,
-    observer: Arc<GroupObserver>,
+    outbox: Arc<Outbox>,
 }
 
-impl GroupWriter {
-    async fn run(self, mut rx: mpsc::Receiver<PendingCmd>) {
+impl Writer {
+    async fn run(self, mut rx: mpsc::Receiver<Pending>) {
         let limit = self.config.max_batch_size;
         let mut pending = Vec::new();
         while rx.recv_many(&mut pending, limit).await > 0 {
@@ -110,97 +68,77 @@ impl GroupWriter {
                     }
                 }
             }
-            self.write_batch(&mut pending).await;
+            self.write(&mut pending).await;
         }
     }
 
-    fn listed(&self, contract_id: ContractId) -> bool {
+    fn refusal(&self, item: &Pending, now_ns: u64) -> Option<Failure> {
+        let waited = Duration::from_nanos(now_ns.saturating_sub(item.enqueued_ns));
+        let cancel = matches!(item.cmd, MatchCommand::CancelOrder { .. });
+        if waited > self.config.max_queue_wait && !cancel {
+            return Some(Failure::QueueTimeout);
+        }
         let contracts = self.contracts.read();
-        let served = contracts.get(&contract_id);
-        served.is_some_and(|c| c.listed && c.group_id == self.observer.group_id)
+        let served = contracts.get(&item.contract_id);
+        let served =
+            served.is_some_and(|c| c.listed && c.sm.group_id() == self.outbox.observer.group_id);
+        (!served).then_some(Failure::ContractNotListed)
     }
 
-    async fn write_batch(&self, pending: &mut Vec<PendingCmd>) {
-        let metrics = &self.observer.metrics;
+    async fn write(&self, pending: &mut Vec<Pending>) {
+        let metrics = &self.outbox.observer.metrics;
         let start_ns = monotonic_ns();
-        metrics
-            .queue_wait_ns
-            .record(start_ns.saturating_sub(pending[0].reply.enqueued_ns));
         let mut batches = BTreeMap::<ContractId, (Vec<MatchCommand>, Vec<Reply>)>::new();
         for item in pending.drain(..) {
-            if item.expired(start_ns, self.config.max_queue_wait) {
-                metrics.queue_timeout_rejected.add(1);
-                item.reply.send(Err(BatcherError::QueueTimeout));
+            if let Some(failure) = self.refusal(&item, start_ns) {
+                let _ = item.reply.send(Err(metrics.failed(failure)));
                 continue;
             }
             let (commands, replies) = batches.entry(item.contract_id).or_default();
             commands.push(item.cmd);
             replies.push(item.reply);
         }
-        batches.retain(|&contract_id, (_, replies)| {
-            let listed = self.listed(contract_id);
-            if !listed {
-                for reply in replies.drain(..) {
-                    reply.send(Err(BatcherError::InvalidContract));
-                }
-            }
-            listed
-        });
         if batches.is_empty() {
             return;
         }
         let count: usize = batches.values().map(|(commands, _)| commands.len()).sum();
         metrics.batch_size.record(count as u64);
         metrics.entries_per_batch.record(batches.len() as u64);
-        let timestamp_ns = unix_time().as_nanos() as u64;
+        let timestamp_ns = unix_ns();
         let batches = batches
             .into_iter()
             .map(|(contract_id, (commands, replies))| {
                 let batch = RaftPayload::Batch {
                     contract_id,
-                    config_id: self.config_id,
                     timestamp_ns,
                     commands,
                 };
-                (batch, (metrics.contract(contract_id), replies))
+                (batch, replies)
             });
         let (payloads, replies): (Vec<_>, Vec<_>) = batches.unzip();
-        let written = self
-            .raft
-            .client_write_many(payloads, Default::default())
-            .await;
-        let mut results = written.map(StreamExt::fuse);
-        let failed = |reason: &dyn ToString| Err(BatcherError::Raft(reason.to_string()));
-        for (latency, replies) in replies {
+        let written = self.raft.client_write_many(payloads, Default::default());
+        let mut results = written.await.map(StreamExt::fuse);
+        for replies in replies {
             let result = match &mut results {
-                Ok(results) => match results.next().await {
-                    Some(Ok(Ok(r))) if r.response.len() == replies.len() => Ok(r.response),
-                    Some(Ok(Ok(_))) => failed(&"incomplete command results"),
-                    Some(Ok(Err(ClientWriteError::ForwardToLeader(_)))) => {
-                        Err(BatcherError::NotLeader)
-                    }
-                    Some(Ok(Err(e))) => failed(&e),
-                    Some(Err(e)) => failed(&e),
-                    None => failed(&"write result stream ended early"),
-                },
-                Err(e) => failed(e),
+                Ok(results) => results.next().await,
+                Err(error) => Some(Err(error.clone())),
             };
-            match result {
-                Ok(results) => replies
-                    .into_iter()
-                    .zip(results)
-                    .for_each(|(reply, result)| {
-                        if !reply.tx.is_closed() {
-                            latency.record_since(reply.enqueued_ns);
-                        }
-                        reply.send(Ok(result));
-                    }),
-                Err(error) => {
-                    metrics.write_errors.add(1);
-                    for reply in replies {
-                        reply.send(Err(error.clone()));
+            let failure = match result {
+                Some(Ok(Ok(written))) => {
+                    for (reply, executed) in replies.into_iter().zip(written.response) {
+                        let _ = reply.send(Ok(executed));
                     }
+                    continue;
                 }
+                Some(Ok(Err(ClientWriteError::ForwardToLeader(_)))) => Failure::NoLeader,
+                other => {
+                    let error = other.map(|result| result.map(Result::err));
+                    tracing::warn!(?error, "Raft write failed");
+                    Failure::OutcomeUnknown
+                }
+            };
+            for reply in replies {
+                let _ = reply.send(Err(metrics.failed(failure)));
             }
         }
         metrics.raft_write_ns.record_since(start_ns);
@@ -209,80 +147,63 @@ impl GroupWriter {
 
 #[derive(Clone)]
 pub struct CommandBatcher {
-    tx: mpsc::Sender<PendingCmd>,
-    observer: Arc<GroupObserver>,
-    backlog: Arc<Backlog>,
+    tx: mpsc::Sender<Pending>,
+    outbox: Arc<Outbox>,
 }
 
 impl CommandBatcher {
     pub(crate) fn spawn(
         raft: MatchRaft,
         contracts: Contracts,
-        config_id: [u8; 32],
         config: BatcherConfig,
-        observer: Arc<GroupObserver>,
-        backlog: Arc<Backlog>,
+        outbox: Arc<Outbox>,
     ) -> (Self, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
-        let batcher = Self {
-            tx,
-            observer: observer.clone(),
-            backlog,
-        };
-        let writer = GroupWriter {
+        let writer = Writer {
             raft,
             contracts,
-            config_id,
             config,
-            observer,
+            outbox: outbox.clone(),
         };
-        (batcher, tokio::spawn(writer.run(rx)))
+        (Self { tx, outbox }, tokio::spawn(writer.run(rx)))
     }
 
     pub async fn submit(
         &self,
         contract_id: ContractId,
         cmd: MatchCommand,
-    ) -> Result<RaftResponse, BatcherError> {
+    ) -> Result<Executed, Failure> {
         self.enqueue(contract_id, cmd)?.await
     }
 
-    pub fn enqueue(
+    pub(crate) fn enqueue(
         &self,
         contract_id: ContractId,
         cmd: MatchCommand,
-    ) -> Result<impl Future<Output = Result<RaftResponse, BatcherError>> + use<>, BatcherError>
-    {
-        let enqueued_ns = monotonic_ns();
-        let metrics = &self.observer.metrics;
+    ) -> Result<impl Future<Output = Result<Executed, Failure>> + use<>, Failure> {
+        let metrics = &self.outbox.observer.metrics;
+        let failed = |failure| Err(metrics.failed(failure));
         if let MatchCommand::PlaceLimit { timestamp_ns, .. }
         | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
-            && Duration::from_nanos(timestamp_ns) > unix_time() + MAX_CLOCK_SKEW
+            && timestamp_ns > unix_ns() + MAX_CLOCK_SKEW_NS
         {
-            metrics.future_timestamp_rejected.add(1);
-            return Err(BatcherError::FutureTimestamp);
+            return failed(Failure::FutureTimestamp);
         }
-        if !matches!(cmd, MatchCommand::CancelOrder { .. }) && self.backlog.rejects_orders() {
-            metrics.downstream_lagging_rejected.add(1);
-            return Err(BatcherError::DownstreamLagging);
+        if !matches!(cmd, MatchCommand::CancelOrder { .. }) && self.outbox.rejects_orders() {
+            return failed(Failure::DownstreamLagging);
         }
-        let (tx, rx) = oneshot::channel();
-        let item = PendingCmd {
+        let (reply, result) = oneshot::channel();
+        let item = Pending {
             contract_id,
             cmd,
-            reply: Reply { enqueued_ns, tx },
+            enqueued_ns: monotonic_ns(),
+            reply,
         };
         metrics.commands_submitted.add(1);
-        self.tx.try_send(item).map_err(|e| match e {
-            TrySendError::Full(_) => {
-                metrics.busy_rejected.add(1);
-                BatcherError::Busy
-            }
-            TrySendError::Closed(_) => BatcherError::Closed,
-        })?;
-        Ok(rx.map(|reply| {
-            let dropped = |_| BatcherError::Raft("the writer stopped before replying".to_owned());
-            reply.map_err(dropped)?
-        }))
+        match self.tx.try_send(item) {
+            Ok(()) => Ok(result.map(|r| r.unwrap_or(Err(Failure::OutcomeUnknown)))),
+            Err(TrySendError::Full(_)) => failed(Failure::Busy),
+            Err(TrySendError::Closed(_)) => failed(Failure::NoLeader),
+        }
     }
 }

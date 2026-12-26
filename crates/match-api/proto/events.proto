@@ -1,40 +1,24 @@
 syntax = "proto3";
 
-package exchange.events.v1;
+package exchange.v1;
 
 message EventBatch {
-  uint32 contract_id = 1;
-  repeated Event events = 2;
-  uint64 leader_term = 3;
-  uint64 first_log_index = 4;
-  uint64 last_log_index = 5;
-}
-
-message TradeBatch {
-  uint32 contract_id = 1;
-  repeated Trade trades = 2;
-  uint64 leader_term = 3;
-  uint64 first_log_index = 4;
-  uint64 last_log_index = 5;
-}
-
-message Trade {
-  uint64 seq = 1;
-  uint64 timestamp_ns = 2;
-  Side taker_side = 3;
-  sint64 price = 4;
-  uint64 qty = 5;
+  uint64 leader_term = 1;
+  uint64 first_log_index = 2;
+  uint64 last_log_index = 3;
+  repeated Event events = 4;
 }
 
 message Event {
-  uint64 seq = 1;
-  uint64 timestamp_ns = 2;
+  uint32 contract_id = 1;
+  uint64 seq = 2;
+  uint64 timestamp_ns = 3;
   oneof kind {
-    OrderAccepted order_accepted = 3;
-    OrderRejected order_rejected = 4;
-    TradeExecuted trade_executed = 5;
-    OrderCanceled order_canceled = 6;
-    OrderAmended order_amended = 7;
+    OrderAccepted order_accepted = 4;
+    OrderRejected order_rejected = 5;
+    TradeExecuted trade_executed = 6;
+    OrderCanceled order_canceled = 7;
+    OrderAmended order_amended = 8;
   }
 }
 

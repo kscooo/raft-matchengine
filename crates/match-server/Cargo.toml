@@ -10,9 +10,9 @@ tikv-jemallocator.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
-match-kafka.workspace = true
 match-raft.workspace = true
 rdkafka.workspace = true
 serde.workspace = true

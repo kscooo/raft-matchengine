@@ -1,218 +1,165 @@
-mod demo;
-mod entry;
 mod load;
-mod report;
-mod workload;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser, ValueEnum};
-use match_core::ContractId;
+use anyhow::{Result, ensure};
+use clap::{Parser, ValueEnum};
+use futures::FutureExt;
+use futures::future::ready;
+use match_api::Wire;
+use match_api::proto::ListContractRequest;
+use match_api::proto::order_entry_client::OrderEntryClient;
+use match_core::ContractRules;
 use match_raft::{
-    BatcherConfig, GroupOptions, GrpcRouter, MultiRaftNode, NodeRole, NoopDownstream, RelayConfig,
-    wait_for_leader,
+    DownstreamSink, GroupOptions, GrpcRouter, MultiRaftNode, NodeRole, Session, wait_for_leader,
 };
-use tracing_subscriber::EnvFilter;
+use serde_json::json;
+use tokio::time::sleep;
 
-use entry::{Desk, Target};
-use report::{GroupReport, Report, cpu_and_rss};
+use load::{Desk, Target};
 
 #[cfg(not(target_os = "macos"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[derive(Parser)]
-#[command(
-    name = "match-bench",
-    about = "Rust + OpenRaft matching engine demo and benchmark"
-)]
-enum Cli {
-    #[command(about = "Run 3 Voters, 1 SnapshotLearner and 1 MarketDataLearner on loopback")]
-    Demo {
-        #[arg(long)]
-        s3_bucket: Option<String>,
-    },
-    #[command(about = "Measure throughput and latency of 3 Voters with gRPC and a real WAL")]
-    Bench(BenchArgs),
-}
-
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Entry {
+    Queue,
     Leader,
     Follower,
 }
 
-#[derive(Args, Clone)]
-struct BenchArgs {
-    #[arg(long, default_value = "baseline")]
-    tag: String,
+#[derive(Parser)]
+#[command(about = "Measure 3 Voters on one machine with gRPC replication and a real WAL")]
+struct Args {
     #[arg(long, default_value_t = 1)]
-    contracts: usize,
+    contracts: u32,
     #[arg(long, default_value_t = 1)]
-    contracts_per_group: usize,
-    #[arg(long, default_value_t = 0)]
-    #[arg(help = "Give the first N contracts one group each")]
-    dedicated_contracts: usize,
-    #[arg(long, value_delimiter = ',')]
-    #[arg(help = "Target command rates per contract, in contract ID order")]
-    rates: Vec<u32>,
-    #[arg(long, default_value_t = 5)]
-    duration_secs: u64,
-    #[arg(long, default_value_t = 64)]
-    concurrency: usize,
+    #[arg(help = "Raft groups, the contracts are spread evenly over them")]
+    groups: u32,
+    #[arg(long, default_value_t = 256)]
+    concurrency: u32,
     #[arg(long, default_value_t = 128)]
     batch_size: usize,
-    #[arg(long, default_value_t = 0)]
-    batch_wait_us: u64,
-    #[arg(long, default_value_t = 0)]
-    wal_flush_wait_us: u64,
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 3)]
+    duration_secs: u64,
+    #[arg(long, default_value_t = 8)]
+    #[arg(help = "Resting orders per worker and side before it starts to cancel")]
     depth: usize,
     #[arg(long, default_value_t = 5)]
+    #[arg(help = "Percentage of new orders that take liquidity")]
     cross_pct: u32,
     #[arg(long)]
-    #[arg(help = "Send each contract over one gRPC order entry stream to this kind of node")]
-    entry: Option<Entry>,
-    #[arg(long)]
-    out: Option<PathBuf>,
+    #[arg(help = "Total commands per second, as fast as possible by default")]
+    rate: Option<u32>,
+    #[arg(long, value_enum, default_value_t = Entry::Queue)]
+    #[arg(help = "Submit in process, or over gRPC to the leader or to a follower")]
+    entry: Entry,
+}
+
+struct Discard;
+
+impl DownstreamSink for Discard {
+    fn open(self: Arc<Self>) -> Result<Session> {
+        Ok(Box::new(|_| Ok(ready(Ok(())).boxed())))
+    }
+}
+
+fn cpu_ms_and_rss_mib() -> (f64, f64) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let millis = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    let rss = (usage.ru_maxrss * unit) as f64 / f64::from(1 << 20);
+    (millis(usage.ru_utime) + millis(usage.ru_stime), rss)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-    match Cli::parse() {
-        Cli::Demo { s3_bucket } => demo::run(s3_bucket).await,
-        Cli::Bench(args) => run_bench(args).await,
-    }
-}
-
-async fn serve(node: &MultiRaftNode) -> Result<()> {
-    let (addr, _) = node.serve("127.0.0.1:0".parse()?).await?;
-    node.router.add_peer(node.node_id, addr);
-    Ok(())
-}
-
-async fn run_bench(args: BenchArgs) -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let args = Args::parse();
     ensure!(
-        args.contracts > 0
-            && args.contracts <= u32::MAX as usize
-            && args.dedicated_contracts <= args.contracts
-            && args.contracts_per_group > 0
-            && args.concurrency >= args.contracts
-            && args.batch_size > 0
-            && args.duration_secs > 0,
-        "invalid benchmark dimensions, need at least one worker per contract"
+        args.groups > 0 && args.groups <= args.contracts && args.contracts <= args.concurrency,
+        "need at least one contract per group and one worker per contract"
     );
     ensure!(
-        args.rates.is_empty()
-            || args.rates.len() == args.contracts && args.rates.iter().all(|&r| r > 0),
-        "provide one positive rate per contract"
+        args.batch_size > 0 && args.duration_secs > 0 && args.rate != Some(0),
+        "batch size, duration and rate must be positive"
     );
-    let contracts: Vec<ContractId> = (1..=args.contracts as u32).collect();
-    let (dedicated, pooled) = contracts.split_at(args.dedicated_contracts);
-    let pooled = pooled.chunks(args.contracts_per_group);
-    let groups: Vec<_> = dedicated.chunks(1).chain(pooled).collect();
     let dir = tempfile::tempdir()?;
     let router = GrpcRouter::default();
     let mut nodes = Vec::new();
     for id in 1..=3 {
         let mut node = MultiRaftNode::new(id, router.clone());
-        for ids in &groups {
-            let contracts = ids.iter().map(|&id| (id, Default::default())).collect();
-            let mut opts = GroupOptions::new(ids[0], contracts, NodeRole::Voter, dir.path());
-            opts.wal_flush_wait = Duration::from_micros(args.wal_flush_wait_us);
-            opts.batcher_config = BatcherConfig {
-                queue_capacity: (args.concurrency * 4).max(4096),
-                max_batch_size: args.batch_size,
-                max_batch_wait: Duration::from_micros(args.batch_wait_us),
-                ..Default::default()
-            };
-            opts.relay_config = RelayConfig {
-                watermark_batch_interval: 32,
-                watermark_time_interval: Duration::from_millis(20),
-                ..Default::default()
-            };
-            let sink = Arc::new(NoopDownstream);
+        for group in 1..=args.groups {
+            let mut opts = GroupOptions::new(group, NodeRole::Voter, dir.path());
+            opts.batcher_config.queue_capacity = args.concurrency as usize;
+            opts.batcher_config.max_batch_size = args.batch_size;
+            let sink = Arc::new(Discard);
             node.add_contract_group(opts, Some(sink)).await?;
         }
-        serve(&node).await?;
+        let (addr, _) = node.serve("127.0.0.1:0".parse()?).await?;
+        router.add_peer(id, addr);
         nodes.push(node);
     }
 
     let mut leaders = BTreeMap::new();
-    for ids in &groups {
-        let id = ids[0];
-        let bootstrap = nodes[0].bootstrap_group(id, (1..=3).collect(), [].into());
-        bootstrap.await?;
-        let raft = &nodes[0].groups[&id].raft;
-        let leader = wait_for_leader(raft, Duration::from_secs(5)).await?;
-        leaders.insert(id, &nodes[leader as usize - 1]);
-    }
     let mut targets = Vec::new();
-    for (&group, leader) in &leaders {
-        let node = match args.entry {
-            Some(Entry::Follower) => &nodes[leader.node_id as usize % 3],
-            _ => leader,
-        };
+    for group in 1..=args.groups {
+        let bootstrap = nodes[0].bootstrap_group(group, (1..=3).collect(), [].into());
+        bootstrap.await?;
+        let leader = wait_for_leader(&nodes[0].groups[&group].raft, Duration::from_secs(5));
+        let leader = leader.await? as usize - 1;
+        let node = &nodes[(leader + usize::from(args.entry == Entry::Follower)) % 3];
         let (addr, _) = node.serve_orders("127.0.0.1:0".parse()?).await?;
-        let ids = groups.iter().find(|ids| ids[0] == group);
-        for &contract in ids.context("missing group")?.iter() {
-            let target = match args.entry {
-                Some(_) => Target::Stream(Arc::new(Desk::open(addr).await?)),
-                None => Target::Queue(leader.groups[&group].batcher.clone()),
+        let mut client = OrderEntryClient::connect(format!("http://{addr}")).await?;
+        let leader = &nodes[leader].groups[&group];
+        for contract_id in (group..=args.contracts).step_by(args.groups as usize) {
+            let request = ListContractRequest {
+                contract_id,
+                group_id: Some(group),
+                rules: Some(ContractRules::default().encode()),
             };
-            targets.push((contract, target));
+            client.list_contract(request).await?;
+            let replica = &node.groups[&group].state_machine;
+            while replica.rules(contract_id).is_none() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let target = match args.entry {
+                Entry::Queue => Target::Queue(leader.batcher.clone()),
+                _ => Target::Stream(Desk::open(&mut client).await?),
+            };
+            targets.push((contract_id, target));
         }
+        leaders.insert(group, leader);
     }
-    let before = cpu_and_rss();
-    let (counts, elapsed) = if args.rates.is_empty() {
-        load::run_closed(targets, &args).await?
-    } else {
-        load::run_paced(targets, &args).await?
-    };
-    let after = cpu_and_rss();
 
-    let mut telemetry = BTreeMap::new();
-    for (&id, leader) in &leaders {
-        let group = leader.group(id).context("missing group")?;
-        let wal = group.wal_metrics().await;
-        let report = GroupReport {
-            metrics: group.metrics.snapshot(),
-            wal_syncs: wal.sync_batch_count,
-            wal_bytes: wal.write_bytes,
-        };
-        telemetry.insert(id, report);
+    let before = cpu_ms_and_rss_mib();
+    let (counts, elapsed) = load::run(targets, &args).await;
+    let after = cpu_ms_and_rss_mib();
+    let mut groups = BTreeMap::new();
+    for (id, leader) in leaders {
+        let mut group = serde_json::to_value(leader.metrics.snapshot())?;
+        let wal = leader.wal_metrics().await;
+        group["wal_syncs"] = wal.sync_batch_count.into();
+        group["wal_bytes"] = wal.write_bytes.into();
+        groups.insert(id, group);
     }
-    let reasons = counts.rejected.iter();
-    let scheduled = counts.scheduled.iter();
-    let report = Report {
-        tag: args.tag,
-        contracts: args.contracts,
-        concurrency: args.concurrency,
-        duration_secs: elapsed,
-        total_commands: counts.accepted,
-        throughput_ops_sec: counts.accepted as f64 / elapsed.max(1e-6),
-        executed_trades: counts.trades,
-        rejections: reasons.map(|(r, &n)| (format!("{r:?}"), n)).collect(),
-        submission_errors: counts.failed,
-        load_shed: counts.load_shed,
-        submit_ok_ns: counts.submit_ok_ns.snapshot(),
-        place_ok_ns: counts.place_ok_ns.snapshot(),
-        scheduled_reply_ns: scheduled.map(|(&id, h)| (id, h.snapshot())).collect(),
-        cpu_ms: after.0 - before.0,
-        max_rss_mb: after.1,
-        groups: telemetry,
-    };
-    println!("{report}");
-    if let Some(path) = args.out {
-        std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
-        println!("Saved {}", path.display());
-    }
+    let report = json!({
+        "tps": (counts.accepted as f64 / elapsed).round(),
+        "accepted": counts.accepted,
+        "trades": counts.trades,
+        "rejected": counts.rejected,
+        "failed": counts.failed,
+        "latency_ns": counts.latency_ns.snapshot(),
+        "duration_secs": elapsed,
+        "cpu_ms": after.0 - before.0,
+        "max_rss_mib": after.1,
+        "groups": groups,
+    });
+    println!("{report:#}");
     for node in nodes {
         node.shutdown().await;
     }
