@@ -242,6 +242,27 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_stay_equal_when_their_contract_ranges_differ() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let mut nodes = vec![];
+    for id in 1..=3 {
+        let mut opts = net.opts(Voter);
+        opts.contract_range = id * 10..=id * 10 + 9;
+        nodes.push(net.join(id.into(), opts, mq.clone()).await);
+    }
+    bootstrap(&nodes, 1, &Rules::new()).await;
+    let all: Vec<_> = nodes.iter().map(group).collect();
+    let [leader, ..] = ring(&all).await;
+    let contract = leader as u32 * 10 + 10;
+    let client = dial(&nodes[leader]).await;
+    list(&client, contract, strict()).await.unwrap();
+    all[leader].on(contract, gtc(1, Ask, 1_000, BIG)).await;
+    all[leader].settle(&nodes).await;
+    assert!(all.iter().all(|g| g.active() == 1));
+    finish(nodes, &mq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listings_survive_a_wal_replay_and_a_snapshot() {
     let (net, mq) = (Net::with(&s3::mock().await.0), Mq::new());
     let nodes = net.start(CLUSTER, plain, |_| mq.clone()).await;

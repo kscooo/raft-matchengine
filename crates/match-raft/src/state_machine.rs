@@ -235,6 +235,9 @@ impl MatchStateMachine {
             events: events.as_slice().into(),
         });
         events.clear();
+        if book.state.delisted {
+            events.shrink_to_fit();
+        }
         Ok((responses, batch))
     }
 
