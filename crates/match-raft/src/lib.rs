@@ -18,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use batcher::{BatcherConfig, CommandBatcher};
 pub use config::{GroupId, MatchRaft, NodeId, NodeRole, RaftPayload, TypeConfig};
 pub use multi_raft::{
-    ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, wait_for_leader,
+    ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, check_groups,
+    wait_for_leader,
 };
 pub use network::GrpcRouter;
 pub use relay::{DeliveryFuture, DownstreamSink, RelayConfig, Session};

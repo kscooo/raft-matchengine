@@ -88,6 +88,8 @@ async fn main() -> Result<()> {
         args.batch_size > 0 && args.duration_secs > 0 && args.rate != Some(0),
         "batch size, duration and rate must be positive"
     );
+    let end = |group| group * args.contracts / args.groups;
+    let contracts = |group| end(group - 1) + 1..=end(group);
     let dir = tempfile::tempdir()?;
     let router = GrpcRouter::default();
     let mut nodes = Vec::new();
@@ -95,6 +97,7 @@ async fn main() -> Result<()> {
         let mut node = MultiRaftNode::new(id, router.clone());
         for group in 1..=args.groups {
             let mut opts = GroupOptions::new(group, NodeRole::Voter, dir.path());
+            opts.contract_range = contracts(group);
             opts.batcher_config.queue_capacity = args.concurrency as usize;
             opts.batcher_config.max_batch_size = args.batch_size;
             let sink = Arc::new(Discard);
@@ -116,10 +119,9 @@ async fn main() -> Result<()> {
         let (addr, _) = node.serve_orders("127.0.0.1:0".parse()?).await?;
         let mut client = OrderEntryClient::connect(format!("http://{addr}")).await?;
         let leader = &nodes[leader].groups[&group];
-        for contract_id in (group..=args.contracts).step_by(args.groups as usize) {
+        for contract_id in contracts(group) {
             let request = ListContractRequest {
                 contract_id,
-                group_id: Some(group),
                 rules: Some(ContractRules::default().encode()),
             };
             client.list_contract(request).await?;

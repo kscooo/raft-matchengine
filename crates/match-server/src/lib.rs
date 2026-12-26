@@ -2,6 +2,7 @@ mod kafka;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use futures::future::{join_all, pending};
 use match_raft::{
     DownstreamSink, GroupId, GroupOptions, GrpcRouter, MultiRaftNode, NodeId, NodeRole,
-    RelayConfig, S3Snapshots,
+    RelayConfig, S3Snapshots, check_groups,
 };
 use serde::Deserialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -51,6 +52,7 @@ pub struct S3 {
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub id: GroupId,
+    pub contract_range: [u32; 2],
     pub voters: BTreeSet<NodeId>,
     #[serde(default)]
     pub snapshot_learners: BTreeSet<NodeId>,
@@ -59,6 +61,11 @@ pub struct Group {
 }
 
 impl Group {
+    fn range(&self) -> RangeInclusive<u32> {
+        let [first, last] = self.contract_range;
+        first..=last
+    }
+
     fn role(&self, node_id: NodeId) -> Option<NodeRole> {
         let roles = [
             (&self.voters, NodeRole::Voter),
@@ -101,6 +108,7 @@ async fn terminated() -> Result<()> {
 }
 
 pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
+    check_groups(config.groups.iter().map(|group| (group.id, group.range())))?;
     let known = config.nodes.iter().any(|node| node.id == node_id);
     ensure!(known, "node {node_id} is not in the config");
     let router = GrpcRouter::default();
@@ -124,6 +132,7 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     for group in &hosted {
         let role = group.role(node_id).expect("hosted group");
         let mut opts = GroupOptions::new(group.id, role, &config.data_dir);
+        opts.contract_range = group.range();
         opts.s3_snapshots = s3.clone();
         node.add_contract_group(opts, kafka.clone()).await?;
     }

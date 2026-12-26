@@ -287,10 +287,7 @@ impl MatchStateMachine {
             EntryPayload::Normal(RaftPayload::List { contract_id, rules }) if rules.valid() => {
                 let book = inner.books.entry(contract_id);
                 let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
-                if book.state.delisted {
-                    (book.state.rules, book.state.delisted) = (rules.clone(), false);
-                }
-                if book.state.rules == rules {
+                if !book.state.delisted && book.state.rules == rules {
                     responses.push(respond(book, index, Ok(0)));
                 }
                 self.publish_contracts(inner);

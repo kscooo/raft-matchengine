@@ -37,6 +37,7 @@ prefix = "cluster-a"
 
 [[groups]]
 id = 1
+contract_range = [1, 999999]
 voters = [1, 2, 3]
 snapshot_learners = [4]
 ```
@@ -48,7 +49,7 @@ snapshot_learners = [4]
 ```rust
 let mut client = OrderEntryClient::connect("http://match-1:7001").await?;
 let rules = Some(ContractRules::default().encode());
-client.list_contract(ListContractRequest { contract_id: 7, group_id: None, rules }).await?;
+client.list_contract(ListContractRequest { contract_id: 7, rules }).await?;
 
 let request = OrderRequest { request_id: 1, contract_id: 7, command: command.encode() };
 let mut replies = client.submit(futures::stream::iter([request])).await?.into_inner();

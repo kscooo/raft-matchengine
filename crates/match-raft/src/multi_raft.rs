@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use match_api::proto::order_entry_server::OrderEntryServer;
+use match_core::ContractId;
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, SnapshotPolicy};
 use raft_log::FlushMetrics;
@@ -73,10 +75,34 @@ impl SnapshotSchedule {
     }
 }
 
+pub fn check_groups(
+    groups: impl IntoIterator<Item = (GroupId, RangeInclusive<ContractId>)>,
+) -> Result<()> {
+    let mut groups = Vec::from_iter(groups);
+    groups.sort_by_key(|(_, range)| *range.start());
+    let mut ids = BTreeSet::new();
+    for (id, range) in &groups {
+        ensure!(ids.insert(id), "duplicate group {id}");
+        ensure!(
+            !range.is_empty(),
+            "the contract range of group {id} is empty"
+        );
+    }
+    for pair in groups.windows(2) {
+        let ((a, first), (b, second)) = (&pair[0], &pair[1]);
+        ensure!(
+            first.end() < second.start(),
+            "groups {a} and {b} share contracts"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupOptions {
     pub group_id: GroupId,
     pub role: NodeRole,
+    pub contract_range: RangeInclusive<ContractId>,
     pub root_dir: PathBuf,
     pub s3_snapshots: Option<S3Snapshots>,
     pub install_snapshot_timeout_ms: u64,
@@ -92,6 +118,7 @@ impl GroupOptions {
         Self {
             group_id,
             role,
+            contract_range: 0..=ContractId::MAX,
             root_dir: root_dir.into(),
             s3_snapshots: None,
             install_snapshot_timeout_ms: 5_000,
@@ -201,10 +228,12 @@ impl MultiRaftNode {
         downstream: Option<Arc<dyn DownstreamSink>>,
     ) -> Result<&ContractGroupHandle> {
         let (node_id, group_id, role) = (self.node_id, opts.group_id, opts.role);
-        ensure!(
-            !self.groups.contains_key(&group_id),
-            "duplicate group {group_id}"
-        );
+        {
+            let groups = self.directory.groups.read();
+            let range = |(&id, group): (&GroupId, &ServedGroup)| (id, group.contract_range.clone());
+            let added = (group_id, opts.contract_range.clone());
+            check_groups(groups.iter().map(range).chain([added]))?;
+        }
         let downstream = downstream.filter(|_| role == NodeRole::Voter);
         ensure!(
             role != NodeRole::Voter || downstream.is_some(),
@@ -219,7 +248,13 @@ impl MultiRaftNode {
         let metrics = observer.metrics.clone();
         let name = format!("node-{node_id}-market-{group_id}");
         let dir = opts.root_dir.join(name);
-        let identity = (b"MATCH-WAL-3", node_id, group_id, role);
+        let identity = (
+            b"MATCH-WAL-4",
+            node_id,
+            group_id,
+            role,
+            &opts.contract_range,
+        );
         let mut log = LogStore::open(&dir, &identity, metrics.clone())?;
         let (outbox, relay_rx) = Outbox::new(opts.relay_config, observer.clone());
         let sm = MatchStateMachine::new(
@@ -265,6 +300,7 @@ impl MultiRaftNode {
             raft: raft.clone(),
             batcher: batcher.clone(),
             identity: (node_id, role),
+            contract_range: opts.contract_range,
         };
         self.directory.groups.write().insert(group_id, served);
         let handle = ContractGroupHandle {
