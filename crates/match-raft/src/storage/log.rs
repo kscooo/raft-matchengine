@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
@@ -7,11 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use match_core::RaftPayload;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader};
-use parking_lot::Mutex;
 use raft_log::api::raft_log_writer::RaftLogWriter;
 use raft_log::codeq::{Decode, Encode, OffsetWriter};
 use raft_log::{Config, FlushMetrics, RaftLog};
@@ -20,7 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{RwLock, oneshot, watch};
 
-use crate::config::{Entry, LogId, TypeConfig, Vote, cluster_id};
+use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
 use crate::invalid;
 use crate::metrics::{GroupMetrics, monotonic_ns};
 use crate::storage::snapshot::persist;
@@ -74,13 +71,10 @@ impl raft_log::Types for WalTypes {
     }
 }
 
-pub(crate) type CommitTimes = Arc<Mutex<VecDeque<(u64, u64)>>>;
-
 #[derive(Clone)]
 pub(crate) struct LogStore {
     log: Arc<RwLock<RaftLog<WalTypes>>>,
     metrics: Arc<GroupMetrics>,
-    pub commits: CommitTimes,
     lifetime: watch::Sender<()>,
 }
 
@@ -88,17 +82,15 @@ impl LogStore {
     pub fn open(
         dir: &Path,
         identity: &impl Serialize,
-        flush_batch_wait: Duration,
         metrics: Arc<GroupMetrics>,
     ) -> io::Result<Self> {
         let identity = bincode::serialize(identity).map_err(io::Error::other)?;
         check_identity(dir, &identity)?;
         let mut config = Config::new(dir.join("wal").to_string_lossy());
-        config.wal.flush_batch_wait = Some(flush_batch_wait);
+        config.wal.flush_batch_wait = Some(Duration::ZERO);
         Ok(Self {
             log: Arc::new(RwLock::new(RaftLog::open(Arc::new(config))?)),
             metrics,
-            commits: Default::default(),
             lifetime: watch::channel(()).0,
         })
     }
@@ -152,7 +144,7 @@ fn check_identity(dir: &Path, identity: &[u8]) -> io::Result<()> {
     let (marker, wal) = (dir.join("group.meta"), dir.join("wal"));
     match fs::read(&marker) {
         Ok(stored) if stored != identity => {
-            return Err(invalid("WAL group identity or contract rules mismatch"));
+            return Err(invalid("WAL group identity mismatch"));
         }
         Ok(_) if !wal.is_dir() => return Err(invalid("missing WAL segment directory")),
         Ok(_) => return Ok(()),
@@ -222,9 +214,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
         if let Some(id) = committed {
-            let start_ns = monotonic_ns();
             self.log.write().await.commit(MsgPack(id))?;
-            self.commits.lock().push_back((id.index, start_ns));
         }
         Ok(())
     }

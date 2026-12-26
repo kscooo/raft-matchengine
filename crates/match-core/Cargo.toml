@@ -9,18 +9,4 @@ license.workspace = true
 roaring.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-sha2.workspace = true
-
-[dev-dependencies]
-criterion.workspace = true
-
-[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
-tikv-jemallocator.workspace = true
-
-[[bench]]
-name = "orderbook_bench"
-harness = false
-
-[[bench]]
-name = "allocations"
-harness = false
+slab.workspace = true

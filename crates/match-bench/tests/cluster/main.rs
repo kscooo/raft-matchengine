@@ -3,27 +3,27 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use bytes::Bytes;
+use futures::{FutureExt, future::join_all, future::ready};
+use match_api::proto::Failure;
+use match_api::{EventBatch, Executed};
+use match_core::EventKind::{self, *};
 use match_core::MatchCommand::{self, AmendOrder, CancelOrder, PlaceLimit, PlaceMarket};
 use match_core::RejectReason::{self, *};
 use match_core::Side::{self, *};
 use match_core::TimeInForce::{self, *};
-use match_core::{
-    ContractRules, Depth, MatchEvent, OrderBook, PublicMarketEvent, RaftPayload, RaftResponse,
-};
+use match_core::{ContractRules, Depth, Level, MatchEvent, OrderBook};
 use match_raft::NodeRole::{self, *};
-use match_raft::config::{SnapshotData, SnapshotMeta};
 use match_raft::metrics::GroupSnapshot;
-use match_raft::network::{Lane, PeerInfo, Rpc};
 use match_raft::{
-    BatcherError, ContractGroupHandle, DeliveryFuture, DownstreamRecord, DownstreamSession,
-    DownstreamSink, GroupOptions, GrpcRouter, MemoryDownstream, MultiRaftNode, RelayConfig,
-    SnapshotSchedule, wait_for_leader,
+    ContractGroupHandle, DownstreamSink, GroupOptions, GrpcRouter, MultiRaftNode, RaftPayload,
+    Session, unix_ns, wait_for_leader,
 };
-use openraft::{BasicNode, async_runtime::WatchReceiver};
+use openraft::async_runtime::WatchReceiver;
 use parking_lot::Mutex;
 use tempfile::{TempDir, tempdir};
 use tokio::time::{sleep, timeout};
@@ -32,6 +32,8 @@ const WAIT: Duration = Duration::from_secs(8);
 const VOTERS: [NodeRole; 3] = [Voter; 3];
 const CLUSTER: [NodeRole; 4] = [Voter, Voter, Voter, SnapshotLearner];
 const PAIR: [NodeRole; 2] = [Voter, SnapshotLearner];
+
+type Rules = BTreeMap<u32, ContractRules>;
 
 macro_rules! wait_until {
     ($condition:expr) => {
@@ -51,22 +53,16 @@ macro_rules! wait_until {
 mod books;
 mod chaos;
 mod election;
-mod event_time;
-mod fills;
 mod groups;
-mod invariants;
 mod kafka;
 mod large_snapshot;
 mod listing;
 mod market_data;
 mod orders;
 mod partial_commit;
-mod process;
 mod relay;
-mod retries;
 mod s3;
 mod server;
-mod shards;
 mod snapshot;
 mod transport;
 
@@ -125,6 +121,20 @@ fn by_user(user: u64, mut cmd: MatchCommand) -> MatchCommand {
     cmd
 }
 
+fn ids(cmd: MatchCommand) -> (u64, u64) {
+    let (PlaceLimit {
+        order_id, user_id, ..
+    }
+    | PlaceMarket {
+        order_id, user_id, ..
+    }
+    | AmendOrder {
+        order_id, user_id, ..
+    }
+    | CancelOrder { order_id, user_id }) = cmd;
+    (order_id, user_id)
+}
+
 fn at(time: u64, mut cmd: MatchCommand) -> MatchCommand {
     match &mut cmd {
         PlaceLimit { timestamp_ns, .. } | PlaceMarket { timestamp_ns, .. } => *timestamp_ns = time,
@@ -133,64 +143,45 @@ fn at(time: u64, mut cmd: MatchCommand) -> MatchCommand {
     cmd
 }
 
-fn unix_ns() -> u64 {
-    std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64
+fn two_books() -> Rules {
+    let coarse = ContractRules {
+        tick_size: 5,
+        ..Default::default()
+    };
+    [(7, ContractRules::default()), (8, coarse)].into()
+}
+
+fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
+    let rules = two_books().remove(&contract).unwrap_or_default();
+    let mut book = OrderBook::new(contract, rules);
+    for &cmd in commands {
+        let _ = book.execute(cmd);
+    }
+    book.state.events
 }
 
 fn expected(commands: &[MatchCommand]) -> Vec<MatchEvent> {
     replay(1, commands)
 }
 
-fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
-    let rules = two_books().remove(&contract).unwrap_or_default();
-    let mut book = OrderBook::with_rules(contract, 64, rules);
-    let mut events = vec![];
-    for &cmd in commands {
-        book.execute(cmd, &mut events);
-    }
-    events
-}
-
 fn untimed(mut events: Vec<MatchEvent>) -> Vec<MatchEvent> {
     for event in &mut events {
-        let (MatchEvent::OrderAccepted { timestamp_ns, .. }
-        | MatchEvent::OrderRejected { timestamp_ns, .. }
-        | MatchEvent::TradeExecuted { timestamp_ns, .. }
-        | MatchEvent::OrderCanceled { timestamp_ns, .. }
-        | MatchEvent::OrderAmended { timestamp_ns, .. }) = event;
-        assert!(std::mem::take(timestamp_ns) > 0);
+        assert!(std::mem::take(&mut event.timestamp_ns) > 0);
     }
     events
 }
 
-fn delivered(mq: &MemoryDownstream) -> Vec<MatchEvent> {
-    untimed(mq.snapshot_events())
-}
-
-fn reported(mq: &MemoryDownstream, contract: u32) -> Vec<MatchEvent> {
-    let mut events = mq.snapshot_events();
-    events.retain(|event| {
-        let (MatchEvent::OrderAccepted { contract_id, .. }
-        | MatchEvent::OrderRejected { contract_id, .. }
-        | MatchEvent::TradeExecuted { contract_id, .. }
-        | MatchEvent::OrderCanceled { contract_id, .. }
-        | MatchEvent::OrderAmended { contract_id, .. }) = event;
-        *contract_id == contract
-    });
-    events
-}
-
-fn describe(event: MatchEvent) -> String {
-    match event {
-        MatchEvent::OrderAccepted {
+fn describe(event: &MatchEvent) -> String {
+    match event.kind {
+        OrderAccepted {
             order_id,
             resting_qty,
             ..
         } => format!("accept {order_id} {resting_qty}"),
-        MatchEvent::OrderRejected {
+        OrderRejected {
             order_id, reason, ..
         } => format!("reject {order_id} {reason:?}"),
-        MatchEvent::TradeExecuted {
+        TradeExecuted {
             maker_order_id,
             taker_order_id,
             price,
@@ -200,13 +191,13 @@ fn describe(event: MatchEvent) -> String {
         } => {
             format!("trade {taker_order_id}x{maker_order_id} {qty}@{price} left {maker_remaining}")
         }
-        MatchEvent::OrderCanceled {
+        OrderCanceled {
             order_id,
             canceled_qty,
             reason,
             ..
         } => format!("cancel {order_id} {canceled_qty} {reason:?}"),
-        MatchEvent::OrderAmended {
+        OrderAmended {
             order_id,
             price,
             qty,
@@ -217,87 +208,29 @@ fn describe(event: MatchEvent) -> String {
 }
 
 #[derive(Default)]
-struct Placed(BTreeMap<u64, (u64, Side, i64)>);
-
-impl Placed {
-    fn check(&mut self, cmd: MatchCommand, events: &[MatchEvent]) {
-        let (sender, placed) = match cmd {
-            PlaceLimit {
-                order_id,
-                user_id,
-                side,
-                price,
-                ..
-            } => (user_id, Some((order_id, side, price))),
-            PlaceMarket {
-                order_id,
-                user_id,
-                side,
-                ..
-            } => (user_id, Some((order_id, side, 0))),
-            CancelOrder { user_id, .. } | AmendOrder { user_id, .. } => (user_id, None),
-        };
-        if let Some((id, side, price)) = placed
-            && !matches!(events, [MatchEvent::OrderRejected { .. }])
-        {
-            self.0.insert(id, (sender, side, price));
-        }
-        for event in events {
-            let matches = match *event {
-                MatchEvent::OrderAccepted {
-                    order_id,
-                    user_id,
-                    side,
-                    price,
-                    ..
-                } => self.0[&order_id] == (user_id, side, price),
-                MatchEvent::OrderRejected { user_id, .. } => user_id == sender,
-                MatchEvent::OrderCanceled {
-                    order_id, user_id, ..
-                }
-                | MatchEvent::OrderAmended {
-                    order_id, user_id, ..
-                } => self.0[&order_id].0 == user_id,
-                MatchEvent::TradeExecuted {
-                    maker_order_id,
-                    maker_user_id,
-                    taker_order_id,
-                    taker_user_id,
-                    taker_side,
-                    ..
-                } => {
-                    let [maker, taker] = [maker_order_id, taker_order_id].map(|id| self.0[&id]);
-                    (maker.0, maker.1) == (maker_user_id, taker_side.opposite())
-                        && (taker.0, taker.1) == (taker_user_id, taker_side)
-                }
-            };
-            assert!(matches, "{cmd:?} {event:?}");
-        }
-    }
+struct Store {
+    events: BTreeMap<(u32, u64), MatchEvent>,
+    duplicates: usize,
 }
 
-fn trail(mq: &MemoryDownstream) -> Vec<String> {
-    mq.snapshot_events().into_iter().map(describe).collect()
-}
-
-fn only(kind: &str, mq: &MemoryDownstream) -> Vec<String> {
-    let mut events = trail(mq);
-    events.retain(|event| event.starts_with(kind));
-    events
-}
-
-struct Sink {
-    downstream: Arc<MemoryDownstream>,
+#[derive(Default)]
+struct Mq {
+    store: Arc<Mutex<Store>>,
     blocked: AtomicBool,
     attempts: Mutex<Vec<u64>>,
 }
 
-impl Sink {
-    fn new(downstream: Arc<MemoryDownstream>) -> Arc<Self> {
-        Arc::new(Self {
-            downstream,
-            blocked: AtomicBool::new(false),
-            attempts: Mutex::new(vec![]),
+impl Mq {
+    fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn split<const N: usize>(&self) -> [Arc<Self>; N] {
+        [(); N].map(|_| {
+            Arc::new(Self {
+                store: self.store.clone(),
+                ..Self::default()
+            })
         })
     }
 
@@ -308,37 +241,53 @@ impl Sink {
     async fn stuck_on(&self, index: u64) {
         wait_until!(self.attempts.lock().ends_with(&[index; 2]));
     }
-}
 
-impl DownstreamSink for Sink {
-    fn open(self: Arc<Self>, _: u32) -> Result<Box<dyn DownstreamSession>> {
-        Session::boxed(move |record| {
-            self.attempts.lock().push(record.first_log_index);
-            !self.blocked.load(SeqCst) && self.downstream.deliver(record).is_ok()
-        })
+    fn deliver(&self, payload: &[u8]) -> Result<()> {
+        let batch = EventBatch::decode(payload)?;
+        self.attempts.lock().push(batch.first_log_index);
+        ensure!(!self.blocked.load(SeqCst), "delivery failed");
+        let store = &mut *self.store.lock();
+        for event in batch.events {
+            let (contract, seq) = (event.contract_id, event.seq);
+            let delivered = store.events.insert((contract, seq), event);
+            store.duplicates += usize::from(delivered.is_some());
+            assert!(delivered.is_none_or(|e| e == event), "resent event changed");
+            let follows = seq == 1 || store.events.contains_key(&(contract, seq - 1));
+            assert!(follows, "events of {contract} skipped before {seq}");
+        }
+        Ok(())
+    }
+
+    fn events(&self) -> Vec<MatchEvent> {
+        self.store.lock().events.values().copied().collect()
+    }
+
+    fn of(&self, contract: u32) -> Vec<MatchEvent> {
+        let mut events = self.events();
+        events.retain(|event| event.contract_id == contract);
+        events
+    }
+
+    fn untimed(&self) -> Vec<MatchEvent> {
+        untimed(self.events())
+    }
+
+    fn trail(&self) -> Vec<String> {
+        self.events().iter().map(describe).collect()
+    }
+
+    fn only(&self, kind: &str) -> Vec<String> {
+        let mut events = self.trail();
+        events.retain(|event| event.starts_with(kind));
+        events
     }
 }
 
-struct Session<F> {
-    deliver: F,
-    failed: bool,
-}
-
-impl<F: FnMut(&DownstreamRecord) -> bool + Send + 'static> Session<F> {
-    fn boxed(deliver: F) -> Result<Box<dyn DownstreamSession>> {
-        let failed = false;
-        Ok(Box::new(Self { deliver, failed }))
-    }
-}
-
-impl<F: FnMut(&DownstreamRecord) -> bool + Send> DownstreamSession for Session<F> {
-    fn send(&mut self, record: DownstreamRecord) -> DeliveryFuture {
-        self.failed = self.failed || !(self.deliver)(&record);
-        let failed = self.failed;
-        Box::pin(async move {
-            ensure!(!failed, "delivery failed");
-            Ok(())
-        })
+impl DownstreamSink for Mq {
+    fn open(self: Arc<Self>) -> Result<Session> {
+        Ok(Box::new(move |payload| {
+            Ok(ready(self.deliver(&payload)).boxed())
+        }))
     }
 }
 
@@ -356,12 +305,12 @@ impl Deref for Group<'_> {
 }
 
 impl Group<'_> {
-    async fn try_on(self, contract: u32, cmd: MatchCommand) -> Result<RaftResponse, BatcherError> {
+    async fn try_on(self, contract: u32, cmd: MatchCommand) -> Result<Executed, Failure> {
         let reply = timeout(WAIT, self.batcher.submit(contract, cmd)).await;
         reply.expect("no reply")
     }
 
-    async fn on(self, contract: u32, cmd: MatchCommand) -> RaftResponse {
+    async fn on(self, contract: u32, cmd: MatchCommand) -> Executed {
         self.try_on(contract, cmd).await.unwrap()
     }
 
@@ -371,20 +320,38 @@ impl Group<'_> {
         cmd: MatchCommand,
         rejection: Option<RejectReason>,
         trades: u32,
-    ) -> RaftResponse {
+    ) -> Executed {
         let r = self.on(contract, cmd).await;
-        let actual = (r.rejection, r.trades_executed);
+        let actual = (r.reject_reason, r.trades);
         assert_eq!(actual, (rejection, trades), "{contract} {cmd:?}");
         r
     }
 
     async fn send(self, cmd: MatchCommand) -> u64 {
-        self.on(1, cmd).await.applied_log_index
+        self.on(1, cmd).await.log_index
     }
 
     async fn check(self, cmd: MatchCommand, rejection: Option<RejectReason>, trades: u32) -> u64 {
-        let r = self.check_on(1, cmd, rejection, trades).await;
-        r.applied_log_index
+        self.check_on(1, cmd, rejection, trades).await.log_index
+    }
+
+    async fn write(self, payload: RaftPayload) -> Vec<Executed> {
+        let written = self.raft.client_write(payload).await.unwrap();
+        written.response().clone()
+    }
+
+    async fn write_batch(
+        self,
+        contract_id: u32,
+        timestamp_ns: u64,
+        commands: Vec<MatchCommand>,
+    ) -> Vec<Executed> {
+        let batch = RaftPayload::Batch {
+            contract_id,
+            timestamp_ns,
+            commands,
+        };
+        self.write(batch).await
     }
 
     fn hash(self) -> [u8; 32] {
@@ -393,8 +360,8 @@ impl Group<'_> {
 
     fn depth(self, contract: u32) -> (Levels, Levels) {
         let Depth { bids, asks, .. } = self.state_machine.depth(contract).unwrap();
-        let total = |side: Vec<_>| side.into_iter().map(|(price, qty, _)| (price, qty));
-        (total(bids).collect(), total(asks).collect())
+        let total = |side: Vec<Level>| side.iter().map(|l| (l.price, l.qty)).collect();
+        (total(bids), total(asks))
     }
 
     fn active(self) -> usize {
@@ -441,9 +408,9 @@ impl Group<'_> {
         self.raft.trigger().snapshot().await.unwrap();
     }
 
-    async fn stored(self) -> Option<(SnapshotMeta, SnapshotData)> {
+    async fn stored(self) -> Option<Bytes> {
         let snapshot = self.raft.get_snapshot().await.unwrap();
-        snapshot.map(|s| (s.meta, s.snapshot))
+        snapshot.map(|s| s.snapshot)
     }
 
     async fn publish_to(self, voter: Group<'_>, index: u64) {
@@ -488,37 +455,13 @@ fn stats(n: &MultiRaftNode) -> GroupSnapshot {
     group(n).metrics.snapshot()
 }
 
+fn failed(n: &MultiRaftNode, failure: Failure) -> u64 {
+    let failures = stats(n).failures;
+    failures.get(failure.as_str_name()).copied().unwrap_or(0)
+}
+
 fn builds(n: &MultiRaftNode) -> u64 {
     stats(n).snapshot_build_ns.count
-}
-
-fn two_books() -> BTreeMap<u32, ContractRules> {
-    let mut contracts = BTreeMap::from([(7, ContractRules::default()), (8, Default::default())]);
-    contracts.get_mut(&8).unwrap().tick_size = 5;
-    contracts
-}
-
-async fn config_id(n: &MultiRaftNode) -> [u8; 32] {
-    let (id, group_id) = (n.node_id, group(n).group_id);
-    let info = (n.router).call(id, Lane::Replication, group_id, Rpc::PeerInfo, WAIT);
-    let ((_, _, config_id), _): PeerInfo = info.await.unwrap();
-    config_id
-}
-
-async fn write_batch(
-    n: &MultiRaftNode,
-    contract_id: u32,
-    timestamp_ns: u64,
-    commands: Vec<MatchCommand>,
-) -> Vec<RaftResponse> {
-    let batch = RaftPayload::Batch {
-        contract_id,
-        config_id: config_id(n).await,
-        timestamp_ns,
-        commands,
-    };
-    let committed = group(n).raft.client_write(batch).await.unwrap();
-    committed.response().clone()
 }
 
 struct Peer {
@@ -531,6 +474,7 @@ struct Peer {
 struct Net {
     dir: TempDir,
     s3: Option<match_raft::S3Snapshots>,
+    contracts: Rules,
     peers: Mutex<BTreeMap<u64, Peer>>,
 }
 
@@ -539,6 +483,7 @@ impl Net {
         Self {
             dir: tempdir().unwrap(),
             s3: None,
+            contracts: [(1, ContractRules::default())].into(),
             peers: Default::default(),
         }
     }
@@ -550,9 +495,12 @@ impl Net {
         }
     }
 
+    fn listing(self, contracts: Rules) -> Self {
+        Self { contracts, ..self }
+    }
+
     fn opts(&self, role: NodeRole) -> GroupOptions {
-        let contracts = [(1, ContractRules::default())].into();
-        let mut opts = GroupOptions::new(1, contracts, role, self.dir.path());
+        let mut opts = GroupOptions::new(1, role, self.dir.path());
         opts.s3_snapshots = self.s3.clone();
         opts.max_in_snapshot_log_to_keep = 1;
         opts.relay_config.watermark_batch_interval = 1;
@@ -561,17 +509,6 @@ impl Net {
 
     fn file(&self, id: u64, name: &str) -> PathBuf {
         self.dir.path().join(format!("node-{id}-market-1/{name}"))
-    }
-
-    fn connect(&self, n: &MultiRaftNode, addr: SocketAddr) {
-        let peer = Peer {
-            addr,
-            router: n.router.clone(),
-            routes: BTreeMap::new(),
-            cut: false,
-        };
-        self.peers.lock().insert(n.node_id, peer);
-        self.reroute();
     }
 
     fn reroute(&self) {
@@ -588,19 +525,28 @@ impl Net {
         }
     }
 
-    fn isolate(&self, id: u64) {
-        self.peers.lock().get_mut(&id).unwrap().cut = true;
+    fn cut(&self, id: u64, cut: bool) {
+        self.peers.lock().get_mut(&id).unwrap().cut = cut;
         self.reroute();
+    }
+
+    fn isolate(&self, id: u64) {
+        self.cut(id, true);
     }
 
     fn heal(&self, id: u64) {
-        self.peers.lock().get_mut(&id).unwrap().cut = false;
-        self.reroute();
+        self.cut(id, false);
     }
 
     async fn serve(&self, n: &MultiRaftNode) {
-        let (addr, _) = n.serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        self.connect(n, addr);
+        let peer = Peer {
+            addr: n.serve("127.0.0.1:0".parse().unwrap()).await.unwrap().0,
+            router: n.router.clone(),
+            routes: BTreeMap::new(),
+            cut: false,
+        };
+        self.peers.lock().insert(n.node_id, peer);
+        self.reroute();
     }
 
     async fn join(
@@ -626,20 +572,24 @@ impl Net {
             configure(&mut opts);
             nodes.push(self.join(i as u64 + 1, opts, sink(i)).await);
         }
-        bootstrap(&nodes, 1).await;
+        bootstrap(&nodes, 1, &self.contracts).await;
         nodes.try_into().ok().unwrap()
     }
 }
 
 fn plain(_: &mut GroupOptions) {}
 
+fn manual(opts: &mut GroupOptions) {
+    opts.snapshot_schedule = None;
+}
+
 fn node(id: u64) -> MultiRaftNode {
     MultiRaftNode::new(id, GrpcRouter::default())
 }
 
 async fn refused(n: &mut MultiRaftNode, opts: GroupOptions) -> String {
-    let added = n.add_contract_group(opts, Some(MemoryDownstream::new()));
-    format!("{:#}", added.await.err().expect("group accepted"))
+    let added = n.add_contract_group(opts, Some(Mq::new())).await;
+    format!("{:#}", added.err().expect("group accepted"))
 }
 
 async fn open(id: u64, opts: GroupOptions, sink: Arc<dyn DownstreamSink>) -> MultiRaftNode {
@@ -648,13 +598,31 @@ async fn open(id: u64, opts: GroupOptions, sink: Arc<dyn DownstreamSink>) -> Mul
     n
 }
 
-async fn bootstrap(nodes: &[MultiRaftNode], group_id: u32) {
+async fn bootstrap(nodes: &[MultiRaftNode], group_id: u32, contracts: &Rules) {
+    let all: Vec<_> = nodes
+        .iter()
+        .map(|n| Group(n.group(group_id).unwrap()))
+        .collect();
     let peers = |voter: bool| {
-        let chosen = nodes.iter().filter(|n| (group(n).role == Voter) == voter);
-        chosen.map(|n| n.node_id).collect()
+        let chosen = all.iter().filter(|g| (g.role == Voter) == voter);
+        chosen.map(|g| g.node_id).collect()
     };
     let started = nodes[0].bootstrap_group(group_id, peers(true), peers(false));
     started.await.unwrap();
+    let leader = wait_for_leader(&all[0].raft, WAIT).await.unwrap();
+    let leader = all[leader as usize - 1];
+    for (&contract_id, rules) in contracts {
+        let rules = rules.clone();
+        let listed = leader.write(RaftPayload::List { contract_id, rules });
+        assert_eq!(listed.await.len(), 1);
+    }
+    for g in all {
+        wait_until!(
+            contracts
+                .keys()
+                .all(|&id| g.state_machine.rules(id).is_some())
+        );
+    }
 }
 
 async fn stop(nodes: impl IntoIterator<Item = MultiRaftNode>) {
@@ -663,8 +631,7 @@ async fn stop(nodes: impl IntoIterator<Item = MultiRaftNode>) {
     }
 }
 
-async fn finish(nodes: impl IntoIterator<Item = MultiRaftNode>, mq: &MemoryDownstream) {
-    mq.assert_contiguous_no_gaps().unwrap();
-    assert_eq!(mq.duplicate_event_count(), 0);
+async fn finish(nodes: impl IntoIterator<Item = MultiRaftNode>, mq: &Mq) {
+    assert_eq!(mq.store.lock().duplicates, 0);
     stop(nodes).await;
 }

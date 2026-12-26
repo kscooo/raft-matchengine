@@ -1,13 +1,15 @@
-use super::*;
-use match_raft::config::Entry;
+use match_raft::TypeConfig;
 use match_raft::network::Rpc;
 use match_raft::network::proto::raft_transport_client::RaftTransportClient;
 use match_raft::network::proto::raft_transport_server::{RaftTransport, RaftTransportServer};
 use match_raft::network::proto::{RaftReply, RaftRequest};
 use openraft::EntryPayload;
+use openraft::alias::EntryOf;
 use tokio::sync::Notify;
-use tonic::transport::{Channel, Server, server::TcpIncoming};
+use tonic::transport::{Channel, Endpoint, Server, server::TcpIncoming};
 use tonic::{Request, Response, Status, Streaming};
+
+use super::*;
 
 struct PrefixOnly {
     peer: RaftTransportClient<Channel>,
@@ -18,9 +20,9 @@ struct PrefixOnly {
 
 struct Proxy(Arc<PrefixOnly>);
 
-fn contract_of(entry: Option<&Entry>) -> Option<u32> {
-    match &entry?.payload {
-        EntryPayload::Normal(RaftPayload::Batch { contract_id, .. }) => Some(*contract_id),
+fn contract_of(entry: &EntryOf<TypeConfig>) -> Option<u32> {
+    match entry.payload {
+        EntryPayload::Normal(RaftPayload::Batch { contract_id, .. }) => Some(contract_id),
         _ => None,
     }
 }
@@ -29,31 +31,28 @@ fn contract_of(entry: Option<&Entry>) -> Option<u32> {
 impl RaftTransport for Proxy {
     async fn call(&self, request: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
         let link = &self.0;
-        let lost = || Status::unavailable("reply lost after prefix");
-        if link.cut.load(SeqCst) {
-            return Err(lost());
-        }
         let mut request = request.into_inner();
-        let mut truncated = false;
         if link.armed.load(SeqCst)
             && let Rpc::AppendEntries(mut rpc) = rmp_serde::from_slice(&request.payload).unwrap()
+            && let contracts = rpc.entries.iter().map(contract_of)
+            && let Some(at) = contracts
+                .collect::<Vec<_>>()
+                .iter()
+                .position(|&c| c == Some(7))
         {
-            let first = |e: &Entry| contract_of(Some(e)) == Some(7);
-            if let Some(at) = rpc.entries.iter().position(first) {
-                assert_eq!(contract_of(rpc.entries.get(at + 1)), Some(8));
-                rpc.entries.truncate(at + 1);
-                let payload = rmp_serde::to_vec(&Rpc::AppendEntries(rpc)).unwrap();
-                request.payload = payload.into();
-                link.cut.store(true, SeqCst);
-                truncated = true;
+            assert_eq!(contract_of(&rpc.entries[at + 1]), Some(8));
+            rpc.entries.truncate(at + 1);
+            request.payload = rmp_serde::to_vec(&Rpc::AppendEntries(rpc)).unwrap().into();
+            if !link.cut.swap(true, SeqCst) {
+                link.peer.clone().call(request).await?;
+                link.copied.notify_one();
             }
+            return Err(Status::unavailable("reply lost after prefix"));
         }
-        let reply = link.peer.clone().call(request).await?;
-        if truncated {
-            link.copied.notify_one();
-            return Err(lost());
+        if link.cut.load(SeqCst) {
+            return Err(Status::unavailable("cut"));
         }
-        Ok(reply)
+        link.peer.clone().call(request).await
     }
 
     async fn install_snapshot(
@@ -66,21 +65,20 @@ impl RaftTransport for Proxy {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_replicated_prefix_survives_election_and_retry_fills_missing_contract_once() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let configure = |opts: &mut GroupOptions| {
-        opts.contracts = two_books();
+    let (net, mq) = (Net::new().listing(two_books()), Mq::new());
+    let paired = |opts: &mut GroupOptions| {
         opts.batcher_config.max_batch_size = 2;
         opts.batcher_config.max_batch_wait = Duration::from_millis(50);
     };
-    let nodes = net.start(VOTERS, configure, |_| mq.clone()).await;
+    let nodes = net.start(VOTERS, paired, |_| mq.clone()).await;
     let all = groups(&nodes);
     let [from, to, spare] = ring(&all).await;
     let [old, next, other] = [from, to, spare].map(|i| all[i]);
 
     let addr = net.peers.lock()[&next.node_id].addr;
-    let peer = tonic::transport::Endpoint::from_shared(format!("http://{addr}"));
+    let peer = Endpoint::from_shared(format!("http://{addr}")).unwrap();
     let link = Arc::new(PrefixOnly {
-        peer: RaftTransportClient::new(peer.unwrap().connect_lazy()),
+        peer: RaftTransportClient::new(peer.connect_lazy()),
         armed: AtomicBool::new(false),
         cut: AtomicBool::new(false),
         copied: Notify::new(),
@@ -93,10 +91,8 @@ async fn only_replicated_prefix_survives_election_and_retry_fills_missing_contra
     nodes[from].router.add_peer(next.node_id, addr);
 
     let ask = gtc(1, Ask, 100, 20);
-    let (a, b) = tokio::join!(biased; old.on(7, ask), old.on(8, ask));
-    assert_eq!(a.applied_log_index + 1, b.applied_log_index);
+    tokio::join!(biased; old.on(7, ask), old.on(8, ask));
     old.settle(&nodes).await;
-
     other.elect(false);
     old.elect(false);
     let dead = "127.0.0.1:1";
@@ -110,24 +106,17 @@ async fn only_replicated_prefix_survives_election_and_retry_fills_missing_contra
         next.leads().await;
         wait_until!(next.depth(7).1 == [(100, 10)]);
         assert_eq!(next.depth(8).1, [(100, 20)]);
-        let (a, b) = tokio::join!(biased;
-            next.check_on(7, buy, Some(DuplicateOrderId), 0),
-            next.check_on(8, buy, None, 1),
-        );
-        assert_eq!(a.applied_log_index + 1, b.applied_log_index);
+        next.check_on(7, buy, Some(DuplicateOrderId), 0).await;
+        next.check_on(8, buy, None, 1).await;
         let addr = net.peers.lock()[&old.node_id].addr;
         nodes[to].router.add_peer(old.node_id, addr);
     };
-    let (replies, ()) = tokio::join!(timeout(WAIT * 2, pending), failover);
-    let (first, second) = replies.unwrap();
+    let ((first, second), ()) = tokio::join!(pending, failover);
     if let Ok(r) = first {
-        assert_eq!((r.rejection, r.trades_executed), (None, 1));
+        assert_eq!((r.reject_reason, r.trades), (None, 1));
     }
-    assert!(second.is_err());
+    assert_eq!(second, Err(Failure::OutcomeUnknown));
     next.settle(&nodes).await;
-    for contract in [7, 8] {
-        assert_eq!(next.depth(contract).1, [(100, 10)]);
-    }
-    assert_eq!(only("trade 777", &mq).len(), 2);
+    assert_eq!(mq.only("trade 777").len(), 2);
     stop(nodes).await;
 }

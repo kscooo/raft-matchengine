@@ -1,172 +1,218 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
-use anyhow::Result;
-use match_core::{ContractId, MatchCommand, RaftResponse, RejectReason};
+use anyhow::{Result, bail};
+use futures::stream::poll_fn;
+use match_api::proto::order_entry_client::OrderEntryClient;
+use match_api::proto::order_reply::Result as Outcome;
+use match_api::proto::{Failure, OrderReply, OrderRequest};
+use match_api::{Executed, Wire};
+use match_core::{ContractId, MatchCommand, OrderId, Side, TimeInForce, UserId};
 use match_raft::metrics::LatencyHist;
-use tokio::sync::watch;
-use tokio::task::{JoinSet, spawn_blocking};
+use match_raft::{CommandBatcher, unix_ns};
+use parking_lot::Mutex;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, interval_at, timeout_at};
+use tonic::transport::Channel;
 
-use crate::BenchArgs;
-use crate::entry::Target;
-use crate::workload::ContractWorkload;
+use crate::Args;
 
-pub type Targets = Vec<(ContractId, Target)>;
+const MID_PRICE: i64 = 100_000;
+const USERS: u64 = 10_000;
 
-#[derive(Default)]
-pub struct LoadCounts {
-    pub accepted: u64,
-    pub submit_ok_ns: LatencyHist,
-    pub place_ok_ns: LatencyHist,
-    pub rejected: BTreeMap<RejectReason, u64>,
-    pub failed: u64,
-    pub trades: u64,
-    pub load_shed: u64,
-    pub scheduled: BTreeMap<ContractId, LatencyHist>,
+type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<OrderReply>>>>;
+
+pub struct Desk {
+    requests: UnboundedSender<OrderRequest>,
+    waiting: Waiting,
+    sent: AtomicU64,
 }
 
-impl LoadCounts {
-    fn record(&mut self, cmd: MatchCommand, result: Result<RaftResponse>, latency: Duration) {
-        match result.map(|r| (r.rejection, r.trades_executed)) {
-            Err(_) => self.failed += 1,
-            Ok((Some(reason), _)) => *self.rejected.entry(reason).or_default() += 1,
-            Ok((None, trades)) => {
-                self.accepted += 1;
-                self.trades += u64::from(trades);
-                self.submit_ok_ns.record(latency.as_nanos() as u64);
-                if !matches!(cmd, MatchCommand::CancelOrder { .. }) {
-                    self.place_ok_ns.record(latency.as_nanos() as u64);
+impl Desk {
+    pub async fn open(client: &mut OrderEntryClient<Channel>) -> Result<Arc<Self>> {
+        let (requests, mut queue) = unbounded_channel();
+        let opened = client.submit(poll_fn(move |cx| queue.poll_recv(cx)));
+        let mut replies = opened.await?.into_inner();
+        let waiting = Waiting::default();
+        let answered = waiting.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(reply)) = replies.message().await {
+                if let Some(caller) = answered.lock().remove(&reply.request_id) {
+                    let _ = caller.send(reply);
                 }
+            }
+            answered.lock().clear();
+        });
+        let sent = AtomicU64::new(0);
+        Ok(Arc::new(Self {
+            requests,
+            waiting,
+            sent,
+        }))
+    }
+
+    async fn submit(&self, contract_id: ContractId, cmd: MatchCommand) -> Result<Executed> {
+        let request_id = self.sent.fetch_add(1, Relaxed);
+        let (caller, reply) = oneshot::channel();
+        self.waiting.lock().insert(request_id, caller);
+        self.requests.send(OrderRequest {
+            request_id,
+            contract_id,
+            command: cmd.encode(),
+        })?;
+        match reply.await?.result {
+            Some(Outcome::Executed(executed)) => {
+                Ok(Wire::decode(executed).expect("known reject reason"))
+            }
+            failed => bail!("{failed:?}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Target {
+    Queue(CommandBatcher),
+    Stream(Arc<Desk>),
+}
+
+impl Target {
+    async fn submit(&self, contract: ContractId, cmd: MatchCommand) -> Result<Executed> {
+        match self {
+            Self::Queue(batcher) => {
+                let executed = batcher.submit(contract, cmd).await;
+                executed.map_err(|failure: Failure| anyhow::anyhow!("{failure:?}"))
+            }
+            Self::Stream(desk) => desk.submit(contract, cmd).await,
+        }
+    }
+}
+
+struct Worker {
+    rng: StdRng,
+    next_order_id: Arc<AtomicU64>,
+    depth: usize,
+    cross_pct: u32,
+    resting: [VecDeque<(OrderId, UserId)>; 2],
+}
+
+impl Worker {
+    fn next_command(&mut self) -> MatchCommand {
+        let rng = &mut self.rng;
+        let (side, sign) = match rng.gen_bool(0.5) {
+            true => (Side::Bid, 1),
+            false => (Side::Ask, -1),
+        };
+        let resting = &mut self.resting[side as usize];
+        if resting.len() >= self.depth
+            && rng.gen_bool(0.5)
+            && let Some((order_id, user_id)) = resting.pop_front()
+        {
+            return MatchCommand::CancelOrder { order_id, user_id };
+        }
+        let order_id = self.next_order_id.fetch_add(1, Relaxed);
+        let user_id = order_id % USERS + 1;
+        let (tif, offset) = if rng.gen_range(0..100) < self.cross_pct {
+            (TimeInForce::Ioc, rng.gen_range(5..=25))
+        } else {
+            resting.push_back((order_id, user_id));
+            (TimeInForce::Gtc, -rng.gen_range(1..=200))
+        };
+        MatchCommand::PlaceLimit {
+            order_id,
+            user_id,
+            side,
+            price: MID_PRICE + sign * offset,
+            qty: rng.gen_range(1..=20),
+            tif,
+            timestamp_ns: unix_ns(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub accepted: u64,
+    pub trades: u64,
+    pub rejected: BTreeMap<String, u64>,
+    pub failed: u64,
+    pub latency_ns: LatencyHist,
+}
+
+impl Counts {
+    fn record(&mut self, result: Result<Executed>, latency: Duration) {
+        match result {
+            Err(_) => self.failed += 1,
+            Ok(Executed {
+                reject_reason: Some(reason),
+                ..
+            }) => *self.rejected.entry(format!("{reason:?}")).or_default() += 1,
+            Ok(executed) => {
+                self.accepted += 1;
+                self.trades += u64::from(executed.trades);
+                self.latency_ns.record(latency.as_nanos() as u64);
             }
         }
     }
 
     fn merge(&mut self, other: Self) {
         self.accepted += other.accepted;
-        self.failed += other.failed;
         self.trades += other.trades;
-        self.submit_ok_ns.merge(other.submit_ok_ns);
-        self.place_ok_ns.merge(other.place_ok_ns);
+        self.failed += other.failed;
+        self.latency_ns.merge(other.latency_ns);
         for (reason, n) in other.rejected {
             *self.rejected.entry(reason).or_default() += n;
         }
     }
 }
 
-pub async fn run_closed(targets: Targets, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
-    let (start_tx, _) = watch::channel(Instant::now());
-    let duration = Duration::from_secs(args.duration_secs);
+pub async fn run(targets: Vec<(ContractId, Target)>, args: &Args) -> (Counts, f64) {
+    let ids: Vec<_> = targets
+        .iter()
+        .map(|_| Arc::new(AtomicU64::new(1)))
+        .collect();
+    let pace = args
+        .rate
+        .map(|rate| Duration::from_secs(1) * args.concurrency / rate);
+    let start = Instant::now() + Duration::from_millis(100);
+    let end = start + Duration::from_secs(args.duration_secs);
     let mut tasks = JoinSet::new();
-    let contracts = targets.len();
-    for (idx, (contract_id, target)) in targets.into_iter().enumerate() {
-        let next_id = Arc::new(AtomicU64::new(1));
-        let extra = usize::from(idx < args.concurrency % contracts);
-        for w in 0..args.concurrency / contracts + extra {
-            let target = target.clone();
-            let seed = (u64::from(contract_id) << 32) ^ ((idx as u64) << 16) ^ (w as u64 + 1);
-            let mut workload =
-                ContractWorkload::new(seed, args.depth, args.cross_pct, next_id.clone());
-            let mut ready = start_tx.subscribe();
-            let mut done = LoadCounts::default();
-            tasks.spawn(async move {
-                ready.changed().await.expect("benchmark start");
-                let deadline = *ready.borrow_and_update() + duration;
-                while Instant::now() < deadline {
-                    let cmd = workload.next_command();
-                    let submitted = Instant::now();
-                    let result = target.submit(contract_id, cmd).await;
-                    done.record(cmd, result, submitted.elapsed());
-                }
-                done
-            });
-        }
-    }
-    let start = Instant::now();
-    start_tx.send_replace(start);
-    let results = tasks.join_all().await;
-    let elapsed = start.elapsed().as_secs_f64();
-    let mut counts = LoadCounts::default();
-    results.into_iter().for_each(|done| counts.merge(done));
-    Ok((counts, elapsed))
-}
-
-struct Sample {
-    id: ContractId,
-    command: MatchCommand,
-    result: Result<RaftResponse>,
-    latency: Duration,
-    scheduled: Duration,
-}
-
-impl Sample {
-    fn record(self, counts: &mut LoadCounts) {
-        if self.result.is_ok() {
-            let scheduled = counts.scheduled.entry(self.id).or_default();
-            scheduled.record(self.scheduled.as_nanos() as u64);
-        }
-        counts.record(self.command, self.result, self.latency);
-    }
-}
-
-pub async fn run_paced(targets: Targets, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
-    let args = args.clone();
-    let duration = Duration::from_secs(args.duration_secs);
-    let (mut jobs, mut counts, start) = spawn_blocking(move || -> Result<_> {
-        let mut counts = LoadCounts::default();
-        let mut jobs = JoinSet::<Sample>::new();
-        let mut schedule = BinaryHeap::new();
-        let mut workloads = Vec::new();
-        let offset = |i: usize, n: u64| {
-            let k = args.rates.len() as u128;
-            let rate = u128::from(args.rates[i]);
-            let ns = (u128::from(n) * k + i as u128) * 1_000_000_000 / (rate * k);
-            Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64)
+    for i in 0..args.concurrency {
+        let target = i as usize % targets.len();
+        let mut worker = Worker {
+            rng: StdRng::seed_from_u64(i.into()),
+            next_order_id: ids[target].clone(),
+            depth: args.depth,
+            cross_pct: args.cross_pct,
+            resting: Default::default(),
         };
-        for (i, &(id, _)) in targets.iter().enumerate() {
-            let ids = Arc::new(AtomicU64::new(1));
-            let workload = ContractWorkload::new(id.into(), args.depth, args.cross_pct, ids);
-            workloads.push(workload);
-            schedule.push(Reverse((offset(i, 0), i, 0u64)));
-        }
-        let start = Instant::now();
-        while let Some(Reverse((delay, i, n))) = schedule.pop() {
-            if delay >= duration {
-                break;
+        let (contract, target) = targets[target].clone();
+        let first = start + pace.unwrap_or_default() * i / args.concurrency;
+        let mut ticks = pace.map(|period| interval_at(first, period));
+        tasks.spawn(async move {
+            let mut counts = Counts::default();
+            tokio::time::sleep_until(start).await;
+            loop {
+                if let Some(ticks) = &mut ticks {
+                    let _ = timeout_at(end, ticks.tick()).await;
+                }
+                let submitted = Instant::now();
+                if submitted >= end {
+                    return counts;
+                }
+                let result = target.submit(contract, worker.next_command()).await;
+                counts.record(result, submitted.elapsed());
             }
-            let planned = start + delay;
-            std::thread::sleep(planned.saturating_duration_since(Instant::now()));
-            while let Some(sample) = jobs.try_join_next() {
-                sample?.record(&mut counts);
-            }
-            if jobs.len() == args.concurrency {
-                counts.load_shed += 1;
-            } else {
-                let command = workloads[i].next_command();
-                let (id, target) = targets[i].clone();
-                jobs.spawn(async move {
-                    let submitted = Instant::now();
-                    let result = target.submit(id, command).await;
-                    let end = Instant::now();
-                    Sample {
-                        id,
-                        command,
-                        result,
-                        latency: end - submitted,
-                        scheduled: end - planned,
-                    }
-                });
-            }
-            schedule.push(Reverse((offset(i, n + 1), i, n + 1)));
-        }
-        Ok((jobs, counts, start))
-    })
-    .await??;
-    while let Some(sample) = jobs.join_next().await {
-        sample?.record(&mut counts);
+        });
     }
-    let elapsed = start.elapsed().max(duration);
-    Ok((counts, elapsed.as_secs_f64()))
+    let mut counts = Counts::default();
+    while let Some(done) = tasks.join_next().await {
+        counts.merge(done.expect("load worker"));
+    }
+    (counts, start.elapsed().as_secs_f64())
 }

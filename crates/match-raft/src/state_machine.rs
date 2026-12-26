@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use futures::{Stream, TryStreamExt};
+use match_api::Executed;
 use match_core::{
-    ContractId, ContractRules, Depth, MatchEvent, OrderBook, OrderBookSnapshot, RaftPayload,
-    RaftResponse, RejectReason,
+    BookSnapshot, ContractId, ContractRules, Depth, EventKind, OrderBook, RejectReason,
 };
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -16,62 +17,28 @@ use openraft::storage::{EntryResponder, RaftLogStorage, RaftStateMachine};
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::{EntryPayload, OptionalSend, RaftMetrics, RaftSnapshotBuilder};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
-use tokio::time::{Duration, sleep};
+use tokio::time::sleep;
 
-use crate::GroupOptions;
 use crate::config::{
-    Entry, GroupId, LogId, MatchRaft, Snapshot, SnapshotData, SnapshotMeta, StoredMembership,
-    TypeConfig, cluster_id,
+    Contracts, Entry, GroupId, LogId, MatchRaft, NodeRole, RaftPayload, ServedContract, Snapshot,
+    SnapshotData, SnapshotMeta, StoredMembership, TypeConfig, cluster_id,
 };
-use crate::directory::{Contracts, ServedContract};
 use crate::invalid;
 use crate::market_data::Feeds;
 use crate::metrics::{GroupObserver, monotonic_ns};
-use crate::network::PeerIdentity;
-use crate::relay::RelaySender;
-use crate::storage::log::{CommitTimes, LogStore};
+use crate::relay::{DownstreamBatch, Outbox};
+use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
-use crate::storage::snapshot::{self, Header, index_of};
+use crate::storage::snapshot::{self, Header, State, index_of};
 
-mod codec;
-
-const SNAPSHOT_FILE: &str = "snapshot.bin";
 const RETRY: Duration = Duration::from_millis(100);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NodeRole {
-    Voter,
-    SnapshotLearner,
-    MarketDataLearner,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DownstreamBatch {
-    #[serde(skip)]
-    pub leader_term: u64,
-    pub log_index: u64,
-    pub contract_id: ContractId,
-    pub events: Arc<[MatchEvent]>,
-}
-
-impl DownstreamBatch {
-    pub fn bytes(&self) -> u64 {
-        size_of_val(&*self.events) as u64
-    }
-}
 
 type Metrics = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
-#[derive(Debug, PartialEq, Eq)]
-struct State {
-    books: BTreeMap<ContractId, OrderBookSnapshot>,
-    pending: Vec<DownstreamBatch>,
-}
-
+#[derive(Default)]
 struct Inner {
     last_applied: Option<LogId>,
     membership: StoredMembership,
@@ -79,114 +46,86 @@ struct Inner {
     books: BTreeMap<ContractId, OrderBook>,
     confirmed_watermark: u64,
     pending: VecDeque<DownstreamBatch>,
-    event_buf: Vec<MatchEvent>,
     feeds: BTreeMap<ContractId, Feeds>,
-    served: Option<Contracts>,
     metrics_rx: Option<Metrics>,
 }
 
-fn respond(
-    book: &OrderBook,
-    index: u64,
-    trades_executed: u32,
-    rejection: Option<RejectReason>,
-) -> RaftResponse {
-    RaftResponse {
-        applied_log_index: index,
-        last_seq: book.next_seq - 1,
-        trades_executed,
-        rejection,
+fn respond(book: &OrderBook, index: u64, result: Result<u32, RejectReason>) -> Executed {
+    Executed {
+        log_index: index,
+        last_seq: book.state.next_seq - 1,
+        trades: result.unwrap_or(0),
+        reject_reason: result.err(),
     }
 }
 
 #[derive(Clone)]
 pub struct MatchStateMachine {
     observer: Arc<GroupObserver>,
-    config_id: [u8; 32],
     role: NodeRole,
-    pool_capacity: usize,
     snapshot_path: Arc<PathBuf>,
+    contracts: Contracts,
+    outbox: Option<Arc<Outbox>>,
+    subscriber_backlog: usize,
     snapshot_lock: Arc<tokio::sync::Mutex<()>>,
     current: watch::Sender<Option<Snapshot>>,
-    commits: CommitTimes,
     inner: Arc<Mutex<Inner>>,
-    relay_tx: Option<RelaySender>,
-    subscriber_backlog: usize,
 }
 
 impl MatchStateMachine {
-    pub(crate) async fn open(
-        options: &GroupOptions,
-        dir: &Path,
+    pub(crate) fn new(
         observer: Arc<GroupObserver>,
-        log: &mut LogStore,
-        relay_tx: Option<RelaySender>,
-    ) -> anyhow::Result<Self> {
-        let capacity = options.initial_pool_capacity;
-        let books = options.contracts.iter();
-        let books =
-            books.map(|(&id, rules)| (id, OrderBook::with_rules(id, capacity, rules.clone())));
-        let sm = Self {
+        role: NodeRole,
+        snapshot_path: PathBuf,
+        contracts: Contracts,
+        outbox: Option<Arc<Outbox>>,
+        subscriber_backlog: usize,
+    ) -> Self {
+        Self {
             observer,
-            config_id: options.config_id(),
-            role: options.role,
-            pool_capacity: capacity,
-            snapshot_path: Arc::new(dir.join(SNAPSHOT_FILE)),
+            role,
+            snapshot_path: Arc::new(snapshot_path),
+            contracts,
+            outbox,
+            subscriber_backlog,
             snapshot_lock: Default::default(),
             current: watch::channel(None).0,
-            commits: log.commits.clone(),
-            inner: Arc::new(Mutex::new(Inner {
-                last_applied: None,
-                membership: Default::default(),
-                leader_term: None,
-                books: books.collect(),
-                confirmed_watermark: 0,
-                pending: VecDeque::new(),
-                event_buf: Vec::new(),
-                feeds: BTreeMap::new(),
-                served: None,
-                metrics_rx: None,
-            })),
-            relay_tx,
-            subscriber_backlog: options.subscriber_backlog,
-        };
-        let path = sm.snapshot_path.clone();
+            inner: Default::default(),
+        }
+    }
+
+    pub(crate) async fn load(
+        &self,
+        log: &mut LogStore,
+        s3: Option<&S3Snapshots>,
+    ) -> anyhow::Result<()> {
+        let path = self.snapshot_path.clone();
         let local = spawn_blocking(move || snapshot::load(&path)).await?;
         let purged = log.get_log_state().await?.last_purged_log_id;
-        let current = match (local, purged, &options.s3_snapshots) {
+        let current = match (local, purged, s3) {
             (Ok(Some(local)), Some(id), _) if index_of(&local) >= id.index => Some(local),
             (Err(e), ..) if e.kind() != io::ErrorKind::InvalidData => return Err(e.into()),
-            (_, Some(id), Some(s3)) => Some(sm.recover(log, s3, id).await?),
+            (_, Some(id), Some(s3)) => Some(self.recover(log, s3, id).await?),
             (local, ..) => local?,
         };
-        sm.current.send_replace(current);
-        Ok(sm)
+        self.current.send_replace(current);
+        Ok(())
     }
 
     pub(crate) fn attach_metrics(&self, rx: Metrics) {
         self.inner.lock().metrics_rx = Some(rx);
     }
 
-    pub(crate) fn serve(&self, contracts: Contracts) {
-        let mut inner = self.inner.lock();
-        inner.served = Some(contracts);
-        self.publish_contracts(&inner);
-    }
-
     fn publish_contracts(&self, inner: &Inner) {
-        let Some(contracts) = &inner.served else {
-            return;
-        };
         let group_id = self.group_id();
-        let mut contracts = contracts.write();
+        let mut contracts = self.contracts.write();
         for (&id, book) in &inner.books {
-            if (contracts.get(&id)).is_some_and(|served| served.group_id != group_id) {
+            if (contracts.get(&id)).is_some_and(|served| served.sm.group_id() != group_id) {
                 tracing::error!(group_id, id, "contract is already served by another group");
                 continue;
             }
             let served = ServedContract {
-                group_id,
-                listed: !book.delisted(),
+                listed: !book.state.delisted,
                 sm: self.clone(),
             };
             contracts.insert(id, served);
@@ -197,14 +136,11 @@ impl MatchStateMachine {
         self.observer.group_id
     }
 
-    pub(crate) fn identity(&self) -> PeerIdentity {
-        (self.observer.node_id, self.role, self.config_id)
-    }
-
     pub fn state_hash(&self) -> [u8; 32] {
-        let mut digest = Sha256::new_with_prefix(self.config_id);
+        let mut digest = Sha256::new();
         for book in self.inner.lock().books.values() {
-            digest.update(book.state_hash());
+            let state = bincode::serialize(&(book.snapshot(), book.depth()));
+            digest.update(state.expect("serializable book"));
         }
         digest.finalize().into()
     }
@@ -237,14 +173,10 @@ impl MatchStateMachine {
 
     pub fn rules(&self, contract_id: ContractId) -> Option<ContractRules> {
         let inner = self.inner.lock();
-        Some(inner.books.get(&contract_id)?.rules().clone())
+        Some(inner.books.get(&contract_id)?.state.rules.clone())
     }
 
-    pub(crate) fn leads(&self) -> bool {
-        self.inner.lock().leader_term.is_some()
-    }
-
-    pub(crate) fn subscribe<S>(
+    pub(crate) fn follow<S>(
         &self,
         contract_id: ContractId,
         open: impl FnOnce(&mut Feeds, &OrderBook) -> S,
@@ -273,86 +205,53 @@ impl MatchStateMachine {
     fn execute(
         &self,
         inner: &mut Inner,
-        index: u64,
+        log_index: u64,
         contract_id: ContractId,
         timestamp_ns: u64,
-        run: impl FnOnce(&mut OrderBook, &mut Vec<MatchEvent>) -> Vec<RaftResponse>,
-    ) -> io::Result<(Vec<RaftResponse>, Option<DownstreamBatch>)> {
+        run: impl FnOnce(&mut OrderBook) -> Vec<Executed>,
+    ) -> io::Result<(Vec<Executed>, Option<DownstreamBatch>)> {
         let start_ns = monotonic_ns();
         let book = inner.books.get_mut(&contract_id);
         let book = book.ok_or_else(|| invalid("unknown contract in the log"))?;
-        book.timestamp_ns = book.timestamp_ns.max(timestamp_ns);
-        let events = &mut inner.event_buf;
-        events.clear();
         let feeds = inner.feeds.entry(contract_id).or_default();
-        book.public.events = (!feeds.updates.is_empty()).then(Vec::new);
-        let responses = run(book, events);
-
+        book.state.timestamp_ns = book.state.timestamp_ns.max(timestamp_ns);
+        book.state.updates = (!feeds.updates.is_empty()).then(Vec::new);
+        let responses = run(book);
         let metrics = &self.observer.metrics;
         metrics.match_batch_ns.record_since(start_ns);
-        let updates = book.public.events.take().unwrap_or_default();
-        feeds.updates.publish(updates, self.subscriber_backlog);
+
+        let limit = self.subscriber_backlog;
+        let updates = book.state.updates.take().unwrap_or_default();
+        feeds.updates.publish(updates, limit);
+        let events = &mut book.state.events;
         if !feeds.fills.is_empty() {
-            let fills = events.iter().copied();
-            let fills = fills.filter(|e| matches!(e, MatchEvent::TradeExecuted { .. }));
-            (feeds.fills).publish(fills.collect(), self.subscriber_backlog);
+            let fills = events.iter();
+            let fills = fills.filter(|e| matches!(e.kind, EventKind::TradeExecuted { .. }));
+            feeds.fills.publish(fills.copied().collect(), limit);
         }
-        let batch = (!events.is_empty() && self.role != NodeRole::MarketDataLearner).then(|| {
-            DownstreamBatch {
-                leader_term: inner.leader_term.unwrap_or(0),
-                log_index: index,
-                contract_id,
-                events: events.as_slice().into(),
-            }
+        let reports = !events.is_empty() && self.role != NodeRole::MarketDataLearner;
+        let batch = reports.then(|| DownstreamBatch {
+            log_index,
+            events: events.as_slice().into(),
         });
+        events.clear();
         Ok((responses, batch))
     }
 
-    fn list(
-        &self,
-        inner: &mut Inner,
-        index: u64,
-        contract_id: ContractId,
-        rules: ContractRules,
-    ) -> Vec<RaftResponse> {
-        let capacity = self.pool_capacity;
-        let created = || OrderBook::with_rules(contract_id, capacity, rules.clone());
-        let book = inner.books.entry(contract_id).or_insert_with(created);
-        if book.delisted() {
-            book.relist(rules);
-        } else if *book.rules() != rules {
-            return vec![];
-        }
-        let response = respond(book, index, 0, None);
-        self.publish_contracts(inner);
-        vec![response]
-    }
-
-    fn apply_entry(&self, entry: Entry) -> io::Result<(Vec<RaftResponse>, Vec<DownstreamBatch>)> {
+    fn apply_entry(&self, entry: Entry) -> io::Result<(Vec<Executed>, Vec<DownstreamBatch>, u64)> {
         let log_id = entry.log_id();
         let index = log_id.index;
-        let committed_ns = {
-            let mut commits = self.commits.lock();
-            while commits.front().is_some_and(|&(last, _)| last < index) {
-                commits.pop_front();
-            }
-            commits.front().map(|&(_, time)| time)
-        };
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         inner.last_applied = Some(log_id);
         let term = self.leader_term(inner, &log_id);
         let mut downstream = Vec::new();
-        if std::mem::replace(&mut inner.leader_term, term) != term
-            && let Some(term) = term
-        {
+        if std::mem::replace(&mut inner.leader_term, term) != term && term.is_some() {
             inner.feeds.clear();
-            inner.pending.iter_mut().for_each(|b| b.leader_term = term);
             downstream.extend(inner.pending.iter().cloned());
         }
         let (mut responses, mut batch) = (Vec::new(), None);
         match entry.payload {
-            EntryPayload::Blank => {}
             EntryPayload::Membership(membership) => {
                 let node_id = self.observer.node_id;
                 if self.role != NodeRole::Voter && membership.voter_ids().any(|id| id == node_id) {
@@ -371,71 +270,47 @@ impl MatchStateMachine {
             }
             EntryPayload::Normal(RaftPayload::Batch {
                 contract_id,
-                config_id,
                 timestamp_ns,
                 commands,
             }) => {
-                self.check_config(config_id)?;
-                if let Some(start_ns) = committed_ns.filter(|_| term.is_some()) {
-                    let metrics = &self.observer.metrics;
-                    metrics.commit_to_apply_ns.record_since(start_ns);
-                }
-                self.observer
-                    .metrics
-                    .commands_executed
-                    .add(commands.len() as u64);
-                (responses, batch) =
-                    self.execute(inner, index, contract_id, timestamp_ns, |book, events| {
-                        let mut responses = Vec::new();
-                        for cmd in commands {
-                            let first = events.len();
-                            let filled = book.execute(cmd, events);
-                            if term.is_some() {
-                                let rejection = match events.get(first) {
-                                    Some(MatchEvent::OrderRejected { reason, .. }) => Some(*reason),
-                                    _ => None,
-                                };
-                                responses.push(respond(book, index, filled, rejection));
-                            }
-                        }
-                        responses
-                    })?;
+                let count = commands.len() as u64;
+                self.observer.metrics.commands_executed.add(count);
+                let run = |book: &mut OrderBook| {
+                    let run = |cmd| {
+                        let result = book.execute(cmd);
+                        respond(book, index, result)
+                    };
+                    commands.into_iter().map(run).collect()
+                };
+                (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
             }
-            EntryPayload::Normal(RaftPayload::List {
-                contract_id,
-                config_id,
-                rules,
-            }) => {
-                self.check_config(config_id)?;
-                if !rules.valid() {
-                    return Err(invalid("invalid contract rules in the log"));
+            EntryPayload::Normal(RaftPayload::List { contract_id, rules }) if rules.valid() => {
+                let book = inner.books.entry(contract_id);
+                let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
+                if book.state.delisted {
+                    (book.state.rules, book.state.delisted) = (rules.clone(), false);
                 }
-                responses = self.list(inner, index, contract_id, rules);
+                if book.state.rules == rules {
+                    responses.push(respond(book, index, Ok(0)));
+                }
+                self.publish_contracts(inner);
             }
             EntryPayload::Normal(RaftPayload::Delist {
                 contract_id,
-                config_id,
                 timestamp_ns,
             }) => {
-                self.check_config(config_id)?;
-                (responses, batch) =
-                    self.execute(inner, index, contract_id, timestamp_ns, |book, events| {
-                        book.delist(events);
-                        vec![respond(book, index, 0, None)]
-                    })?;
+                let run = |book: &mut OrderBook| {
+                    book.delist();
+                    vec![respond(book, index, Ok(0))]
+                };
+                (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
                 self.publish_contracts(inner);
             }
+            EntryPayload::Blank | EntryPayload::Normal(RaftPayload::List { .. }) => {}
         }
         inner.pending.extend(batch.clone());
         downstream.extend(batch.filter(|_| term.is_some()));
-        Ok((responses, downstream))
-    }
-
-    fn check_config(&self, config_id: [u8; 32]) -> io::Result<()> {
-        if config_id != self.config_id {
-            return Err(invalid("group config mismatch"));
-        }
-        Ok(())
+        Ok((responses, downstream, term.unwrap_or(0)))
     }
 
     fn freeze(&self) -> (Header, State) {
@@ -443,16 +318,14 @@ impl MatchStateMachine {
         let inner = self.inner.lock();
         let header = Header {
             group_id: self.group_id(),
-            config_id: self.config_id,
             confirmed_watermark: inner.confirmed_watermark,
             meta: SnapshotMeta {
                 last_log_id: inner.last_applied,
                 last_membership: inner.membership.clone(),
             },
         };
-        let books = inner.books.iter().map(|(&id, b)| (id, b.to_snapshot()));
         let state = State {
-            books: books.collect(),
+            books: inner.books.values().map(OrderBook::snapshot).collect(),
             pending: inner.pending.iter().cloned().collect(),
         };
         drop(inner);
@@ -462,26 +335,28 @@ impl MatchStateMachine {
     }
 
     fn decode(&self, data: &[u8]) -> io::Result<(Header, State)> {
-        let (header, body) = snapshot::open(data)?;
-        if (header.group_id, header.config_id) != (self.group_id(), self.config_id) {
-            return Err(invalid("wrong snapshot group or configuration"));
+        let (header, state) = snapshot::open(data)?;
+        if header.group_id != self.group_id() {
+            return Err(invalid("wrong snapshot group"));
         }
-        let state = codec::decode(body)?;
+        let state = snapshot::decode(state)?;
         let voter = (header.meta.last_membership.voter_ids()).any(|id| id == self.observer.node_id);
         let last = header.meta.last_log_id.map_or(0, |id| id.index);
-        let books = state.books.iter();
-        let mut next: BTreeMap<_, _> = books.map(|(&id, b)| (id, b.next_seq)).collect();
+        let next = |b: &BookSnapshot| (b.state.contract_id, b.state.next_seq);
+        let mut next: BTreeMap<_, _> = state.books.iter().map(next).collect();
         let mut end = last + 1;
         let valid = (self.role == NodeRole::Voter || !voter)
+            && next.len() == state.books.len()
+            && state.books.iter().all(|b| b.state.valid())
             && header.confirmed_watermark <= last
             && state.pending.iter().rev().all(|batch| {
                 let ordered = batch.log_index > header.confirmed_watermark && batch.log_index < end;
                 end = batch.log_index;
-                let contiguous = next.get_mut(&batch.contract_id).is_some_and(|next| {
-                    let mut events = batch.events.iter().rev();
-                    events.all(|event| {
+                let contiguous = batch.events.iter().rev().all(|event| {
+                    let next = next.get_mut(&event.contract_id);
+                    next.is_some_and(|next| {
                         *next = next.saturating_sub(1);
-                        event.seq() == *next
+                        event.seq == *next
                     })
                 });
                 ordered && contiguous && !batch.events.is_empty()
@@ -493,17 +368,13 @@ impl MatchStateMachine {
     }
 
     fn build(&self) -> io::Result<Snapshot> {
-        let (header, state) = self.freeze();
-        let data = snapshot::seal(&header, |out| codec::encode(out, &state))?;
-        let restored = self.decode(&data)?;
-        if !restored.1.books.values().all(OrderBookSnapshot::is_valid) {
-            return Err(invalid("invalid recovery snapshot"));
-        }
-        if restored != (header, state) {
+        let frozen = self.freeze();
+        let snapshot = snapshot::seal(&frozen.0, &frozen.1)?;
+        if self.decode(&snapshot)? != frozen {
             return Err(invalid("snapshot round-trip mismatch"));
         }
-        snapshot::persist(&self.snapshot_path, &data)?;
-        let (meta, snapshot) = (restored.0.meta, data);
+        snapshot::persist(&self.snapshot_path, &snapshot)?;
+        let meta = frozen.0.meta;
         Ok(Snapshot { meta, snapshot })
     }
 
@@ -524,24 +395,19 @@ impl MatchStateMachine {
         let found = found.filter(|found| range.contains(&found.index));
         let found =
             found.context("no S3 snapshot matches the local log, resync from a healthy replica")?;
-        let data = s3.download(self.group_id(), &found).await?;
-        let sm = self.clone();
-        let decoded = spawn_blocking(move || {
-            sm.decode(&data)?;
-            snapshot::parse(data)
-        });
-        let (_, snapshot) = decoded.await??;
-        let id = snapshot.meta.last_log_id;
-        let id = id.context("missing snapshot log id")?;
+        let snapshot = s3.download(self.group_id(), &found).await?;
+        let (sm, data) = (self.clone(), snapshot.clone());
+        let (header, _) = spawn_blocking(move || sm.decode(&data)).await??;
+        let meta = header.meta;
+        let id = meta.last_log_id.context("missing snapshot log id")?;
         let known = id == purged || range.contains(&id.index) && log.contains(id).await?;
         ensure!(known, "S3 snapshot conflicts with local WAL");
-        let cluster = cluster_id(snapshot.meta.last_membership.membership());
         ensure!(
-            log.cluster().await == cluster,
+            log.cluster().await == cluster_id(meta.last_membership.membership()),
             "S3 snapshot belongs to another cluster"
         );
-        self.persist(snapshot.snapshot.clone()).await?;
-        Ok(snapshot)
+        self.persist(snapshot.clone()).await?;
+        Ok(Snapshot { meta, snapshot })
     }
 
     pub(crate) async fn upload_snapshots(self, s3: S3Snapshots) {
@@ -602,7 +468,7 @@ impl MatchStateMachine {
         let _guard = self.snapshot_lock.lock().await;
         let consistent = {
             let inner = self.inner.lock();
-            (header.group_id, header.config_id) == (self.group_id(), self.config_id)
+            header.group_id == self.group_id()
                 && header.meta.last_membership == inner.membership
                 && header.confirmed_watermark <= inner.confirmed_watermark
         };
@@ -656,10 +522,10 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         Strm: Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let (responses, downstream) = self.apply_entry(entry)?;
-            if let Some(tx) = &self.relay_tx {
+            let (responses, downstream, term) = self.apply_entry(entry)?;
+            if let Some(outbox) = &self.outbox {
                 for batch in downstream {
-                    tx.send(batch).await?;
+                    outbox.send(term, batch).await?;
                 }
             }
             if let Some(responder) = responder {
@@ -672,18 +538,19 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta,
-        data: SnapshotData,
+        snapshot: SnapshotData,
     ) -> io::Result<()> {
         let _guard = self.snapshot_lock.lock().await;
-        let (sm, source) = (self.clone(), data.clone());
+        let (sm, data) = (self.clone(), snapshot.clone());
         let (header, books, pending) = spawn_blocking(move || {
-            let (header, state) = sm.decode(&source)?;
-            let mut books = BTreeMap::new();
-            for (id, book) in state.books {
-                let book = OrderBook::try_from_snapshot(&book, sm.pool_capacity);
+            let (header, state) = sm.decode(&data)?;
+            let restored = state.books.into_iter().map(|book| {
+                let id = book.state.contract_id;
+                let book = OrderBook::restore(book);
                 let book = book.ok_or_else(|| invalid("snapshot violates contract order limits"));
-                books.insert(id, book?);
-            }
+                Ok::<_, io::Error>((id, book?))
+            });
+            let books: BTreeMap<_, _> = restored.collect::<Result<_, _>>()?;
             Ok::<_, io::Error>((header, books, state.pending))
         })
         .await??;
@@ -698,9 +565,8 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         }
         let known = |s: &Snapshot| s.meta.last_log_id == meta.last_log_id;
         if !self.current.borrow().as_ref().is_some_and(known) {
-            self.persist(data.clone()).await?;
+            self.persist(snapshot.clone()).await?;
             let meta = meta.clone();
-            let snapshot = data;
             self.current.send_replace(Some(Snapshot { meta, snapshot }));
         }
         let mut inner = self.inner.lock();
@@ -708,13 +574,13 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         inner.membership = header.meta.last_membership;
         inner.leader_term = None;
         inner.books = books;
-        self.publish_contracts(&inner);
         inner.feeds.clear();
         inner.confirmed_watermark = header.confirmed_watermark;
         inner.pending = match self.role {
             NodeRole::MarketDataLearner => VecDeque::new(),
             _ => pending.into(),
         };
+        self.publish_contracts(&inner);
         Ok(())
     }
 

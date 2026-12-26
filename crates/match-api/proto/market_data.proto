@@ -1,6 +1,8 @@
 syntax = "proto3";
 
-package exchange.market.v1;
+package exchange.v1;
+
+import "events.proto";
 
 service MarketData {
   rpc GetDepth(ContractRequest) returns (Depth);
@@ -19,6 +21,12 @@ message Depth {
   repeated Level asks = 4;
 }
 
+message Level {
+  sint64 price = 1;
+  Uint128 qty = 2;
+  uint32 order_count = 3;
+}
+
 message UpdateBatch {
   uint64 first_seq = 1;
   uint64 timestamp_ns = 2;
@@ -28,16 +36,8 @@ message UpdateBatch {
 message Update {
   oneof kind {
     Trade trade = 1;
-    Level bid = 2;
-    Level ask = 3;
+    LevelChange level_change = 2;
   }
-}
-
-message Level {
-  sint64 price = 1;
-  uint64 qty_low = 2;
-  uint64 qty_high = 3;
-  uint32 order_count = 4;
 }
 
 message Trade {
@@ -46,26 +46,19 @@ message Trade {
   uint64 qty = 3;
 }
 
+message LevelChange {
+  Side side = 1;
+  sint64 price = 2;
+  Uint128 qty = 3;
+  uint32 order_count = 4;
+}
+
 message FillBatch {
   uint64 last_seq = 1;
-  repeated Fill fills = 2;
+  repeated Event fills = 2;
 }
 
-message Fill {
-  uint64 seq = 1;
-  uint64 maker_order_id = 2;
-  uint64 maker_user_id = 3;
-  uint64 taker_order_id = 4;
-  uint64 taker_user_id = 5;
-  Side taker_side = 6;
-  sint64 price = 7;
-  uint64 qty = 8;
-  uint64 maker_remaining = 9;
-  uint64 timestamp_ns = 10;
-}
-
-enum Side {
-  SIDE_UNSPECIFIED = 0;
-  SIDE_BID = 1;
-  SIDE_ASK = 2;
+message Uint128 {
+  uint64 low = 1;
+  uint64 high = 2;
 }

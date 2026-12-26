@@ -1,13 +1,14 @@
 syntax = "proto3";
 
-package exchange.order.v1;
+package exchange.v1;
 
 import "events.proto";
+import "market_data.proto";
 
 service OrderEntry {
   rpc Submit(stream OrderRequest) returns (stream OrderReply);
   rpc ListContract(ListContractRequest) returns (ContractReply);
-  rpc DelistContract(DelistContractRequest) returns (ContractReply);
+  rpc DelistContract(ContractRequest) returns (ContractReply);
 }
 
 message OrderRequest {
@@ -16,37 +17,37 @@ message OrderRequest {
   oneof command {
     PlaceLimit place_limit = 3;
     PlaceMarket place_market = 4;
-    Cancel cancel = 5;
-    Amend amend = 6;
+    CancelOrder cancel_order = 5;
+    AmendOrder amend_order = 6;
   }
 }
 
 message PlaceLimit {
   uint64 order_id = 1;
   uint64 user_id = 2;
-  exchange.events.v1.Side side = 3;
+  Side side = 3;
   sint64 price = 4;
   uint64 qty = 5;
-  TimeInForce time_in_force = 6;
+  TimeInForce tif = 6;
   uint64 timestamp_ns = 7;
 }
 
 message PlaceMarket {
   uint64 order_id = 1;
   uint64 user_id = 2;
-  exchange.events.v1.Side side = 3;
+  Side side = 3;
   uint64 qty = 4;
   uint32 slippage_bps = 5;
   optional sint64 price_limit = 6;
   uint64 timestamp_ns = 7;
 }
 
-message Cancel {
+message CancelOrder {
   uint64 order_id = 1;
   uint64 user_id = 2;
 }
 
-message Amend {
+message AmendOrder {
   uint64 order_id = 1;
   uint64 user_id = 2;
   sint64 price = 3;
@@ -65,17 +66,13 @@ message Executed {
   uint64 log_index = 1;
   uint64 last_seq = 2;
   uint32 trades = 3;
-  exchange.events.v1.RejectReason reject_reason = 4;
+  RejectReason reject_reason = 4;
 }
 
 message ListContractRequest {
   uint32 contract_id = 1;
   optional uint32 group_id = 2;
   ContractRules rules = 3;
-}
-
-message DelistContractRequest {
-  uint32 contract_id = 1;
 }
 
 message ContractReply {
@@ -90,12 +87,11 @@ message ContractRules {
   uint64 min_qty = 3;
   uint64 max_limit_qty = 4;
   uint64 max_market_qty = 5;
-  uint64 min_notional_low = 6;
-  uint64 min_notional_high = 7;
-  uint32 max_slippage_bps = 8;
-  uint32 max_fok_makers = 9;
-  uint32 max_open_orders_per_user = 10;
-  map<uint64, uint32> max_open_orders_by_user = 11;
+  Uint128 min_notional = 6;
+  uint32 max_slippage_bps = 7;
+  uint32 max_fok_makers = 8;
+  uint32 max_open_orders_per_user = 9;
+  map<uint64, uint32> max_open_orders_by_user = 10;
 }
 
 enum TimeInForce {

@@ -1,4 +1,0 @@
-base_orders,tail_orders,tail_log_entries,tail_wal_bytes,resume_ms,reopen_ms
-0,1000000,608,51881945,7.6,381.8
-1000000,640000,394,33205893,6.5,588.5
-1000000,2560000,1565,132823011,7.7,1328.3

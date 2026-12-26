@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod kafka;
+
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,14 +8,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures::future::{join_all, pending};
-use match_kafka::{KafkaDownstream, Topics};
 use match_raft::{
-    DownstreamSink, GroupId, GroupOptions, GrpcRouter, MultiRaftNode, NodeId, NodeRole, S3Snapshots,
+    DownstreamSink, GroupId, GroupOptions, GrpcRouter, MultiRaftNode, NodeId, NodeRole,
+    RelayConfig, S3Snapshots,
 };
-use rdkafka::ClientConfig;
 use serde::Deserialize;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::sleep;
+
+pub use kafka::{Kafka, KafkaDownstream};
 
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -39,17 +42,6 @@ pub struct Node {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Kafka {
-    pub client: BTreeMap<String, String>,
-    pub reports: Vec<String>,
-    pub trades: Option<String>,
-    pub partitions: u32,
-    #[serde(default = "enabled")]
-    pub check_topics: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct S3 {
     pub bucket: String,
     pub prefix: String,
@@ -64,10 +56,6 @@ pub struct Group {
     pub snapshot_learners: BTreeSet<NodeId>,
     #[serde(default)]
     pub market_data_learners: BTreeSet<NodeId>,
-}
-
-fn enabled() -> bool {
-    true
 }
 
 impl Group {
@@ -104,24 +92,6 @@ impl Group {
     }
 }
 
-impl Kafka {
-    async fn connect(self, max_record_bytes: usize) -> Result<Arc<dyn DownstreamSink>> {
-        let mut client = ClientConfig::new();
-        for (key, value) in self.client {
-            client.set(key, value);
-        }
-        let topics = Topics {
-            reports: self.reports,
-            trades: self.trades,
-        };
-        let kafka = KafkaDownstream::new(client, topics, self.partitions)?;
-        if self.check_topics {
-            kafka.check_topics(max_record_bytes).await?;
-        }
-        Ok(kafka)
-    }
-}
-
 async fn terminated() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     tokio::select! {
@@ -146,18 +116,15 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     ensure!(!hosted.is_empty(), "node {node_id} hosts no group");
 
     let mut node = MultiRaftNode::new(node_id, router);
-    let mut settings = Some(config.kafka);
-    let mut kafka = None;
+    let mut kafka: Option<Arc<dyn DownstreamSink>> = None;
+    if hosted.iter().any(|group| group.voters.contains(&node_id)) {
+        let limit = RelayConfig::default().max_record_bytes;
+        kafka = Some(KafkaDownstream::connect(config.kafka, limit).await?);
+    }
     for group in &hosted {
         let role = group.role(node_id).expect("hosted group");
-        let mut opts = GroupOptions::new(group.id, BTreeMap::new(), role, &config.data_dir);
+        let mut opts = GroupOptions::new(group.id, role, &config.data_dir);
         opts.s3_snapshots = s3.clone();
-        if role == NodeRole::Voter
-            && let Some(settings) = settings.take()
-        {
-            let connected = settings.connect(opts.relay_config.max_record_bytes);
-            kafka = Some(connected.await?);
-        }
         node.add_contract_group(opts, kafka.clone()).await?;
     }
     let (raft, _) = node.serve(config.raft_addr).await?;

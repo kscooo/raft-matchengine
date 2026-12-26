@@ -1,31 +1,34 @@
-pub mod batcher;
-pub mod config;
-mod directory;
-pub mod market_data;
+mod batcher;
+mod config;
+mod market_data;
 pub mod metrics;
-pub mod multi_raft;
+mod multi_raft;
 pub mod network;
-pub mod order_entry;
-pub mod relay;
-pub mod state_machine;
+mod order_entry;
+mod relay;
+mod state_machine;
 mod storage {
     pub(crate) mod log;
     pub(crate) mod s3;
     pub(crate) mod snapshot;
 }
 
-pub use batcher::{BatcherConfig, BatcherError, CommandBatcher};
-pub use config::{GroupId, MatchRaft, NodeId, TypeConfig};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use batcher::{BatcherConfig, CommandBatcher};
+pub use config::{GroupId, MatchRaft, NodeId, NodeRole, RaftPayload, TypeConfig};
 pub use multi_raft::{
     ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, wait_for_leader,
 };
 pub use network::GrpcRouter;
-pub use relay::{
-    DeliveryFuture, DownstreamRecord, DownstreamSession, DownstreamSink, MemoryDownstream,
-    NoopDownstream, RelayConfig, Route, Routing,
-};
-pub use state_machine::{MatchStateMachine, NodeRole};
+pub use relay::{DeliveryFuture, DownstreamSink, RelayConfig, Session};
+pub use state_machine::MatchStateMachine;
 pub use storage::s3::S3Snapshots;
+
+pub fn unix_ns() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_nanos() as u64
+}
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error)

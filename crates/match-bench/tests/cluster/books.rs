@@ -1,792 +1,619 @@
+use std::collections::BTreeSet;
+
+use match_core::CancelReason::{self, IocRemainder, SelfTradePrevention, UserRequest};
+use match_core::UpdateKind::{self, LevelChange, Trade};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+
+use super::market_data::{Client, dial, pull, updates};
 use super::*;
 
+const MARKETS: u32 = 24;
 const MINUTE: u64 = 60_000_000_000;
 
-type Case = (&'static str, ContractRules, Vec<(MatchCommand, String)>);
-
-macro_rules! steps {
-    ($($cmd:expr => $events:expr),* $(,)?) => {
-        vec![$(($cmd, String::from($events))),*]
-    };
+#[derive(Clone, Copy)]
+struct Open {
+    id: u64,
+    user: u64,
+    side: Side,
+    price: i64,
+    qty: u64,
+    left: u64,
+    tif: TimeInForce,
 }
 
-fn rules(change: impl FnOnce(&mut ContractRules)) -> ContractRules {
-    let mut rules = ContractRules::default();
-    change(&mut rules);
-    rules
+fn deny(when: bool, reason: RejectReason) -> Result<(), RejectReason> {
+    if when { Err(reason) } else { Ok(()) }
 }
 
-fn cases() -> Vec<Case> {
-    let any = ContractRules::default;
-    let tick = rules(|r| r.tick_size = 5);
-    let strict = ContractRules {
-        tick_size: 5,
-        qty_step: 2,
-        min_qty: 4,
-        max_limit_qty: 20,
-        max_market_qty: 8,
-        min_notional: 400,
-        max_slippage_bps: 500,
-        ..any()
-    };
-    let fok = |n| rules(|r| r.max_fok_makers = n);
-    let open = |n| rules(|r| r.max_open_orders_per_user = n);
-    let (top, big) = (i64::MAX, u64::MAX);
-    let own = |id, side, qty| by_user(1, gtc(id, side, 100, qty));
-    let buy = |id, qty, tif| by_user(1, place(id, Bid, 100, qty, tif));
-    let retry = |id, minute| at(minute * MINUTE, by_user(99, place(id, Bid, 100, 10, Ioc)));
-    let ask_at = |id, time| at(time, by_user(9, gtc(id, Ask, 99 + id as i64, 1)));
-    let mut cases = vec![
-        (
-            "price-time priority and every order type",
-            any(),
-            steps![
-                gtc(1, Ask, 1100, 10) => "accept 1 10, Ask 1100 10/1",
-                gtc(2, Ask, 1000, 5) => "accept 2 5, Ask 1000 5/1",
-                gtc(3, Ask, 1000, 7) => "accept 3 7, Ask 1000 12/2",
-                place(4, Bid, 1000, 5, PostOnly) => "reject 4 PostOnlyWouldCross",
-                place(5, Bid, 1050, 15, Fok) => "reject 5 FokInsufficientLiquidity",
-                gtc(6, Bid, 1100, 8) => "trade 6x2 5@1000 left 0, trade 6x3 3@1000 left 4, Ask 1000 4/1",
-                cancel(3, 3) => "cancel 3 4 UserRequest, Ask 1000 0/0",
-                place(7, Bid, 1050, 1, Ioc) => "cancel 7 1 IocRemainder",
-                gtc(8, Ask, 1000, 10) => "accept 8 10, Ask 1000 10/1",
-                market(9, Bid, 15, 500, None) => "trade 9x8 10@1000 left 0, Ask 1000 0/0, cancel 9 5 IocRemainder",
-            ],
-        ),
-        (
-            "market sell rounds its protection price up",
-            any(),
-            steps![
-                gtc(1, Bid, 3, 1) => "accept 1 1, Bid 3 1/1",
-                gtc(2, Bid, 2, 100) => "accept 2 100, Bid 2 100/1",
-                market(3, Ask, 50, 500, None) => "trade 3x1 1@3 left 0, Bid 3 0/0, cancel 3 49 IocRemainder",
-            ],
-        ),
-        (
-            "market protection on the tick and tighter absolute bounds",
-            tick,
-            steps![
-                gtc(1, Ask, 100, 1) => "accept 1 1, Ask 100 1/1",
-                gtc(2, Ask, 105, 1) => "accept 2 1, Ask 105 1/1",
-                gtc(3, Ask, 110, 1) => "accept 3 1, Ask 110 1/1",
-                gtc(4, Bid, 90, 1) => "accept 4 1, Bid 90 1/1",
-                gtc(5, Bid, 85, 1) => "accept 5 1, Bid 85 1/1",
-                gtc(6, Bid, 80, 1) => "accept 6 1, Bid 80 1/1",
-                market(10, Bid, 4, 499, None) => "trade 10x1 1@100 left 0, Ask 100 0/0, cancel 10 3 IocRemainder",
-                market(11, Ask, 4, 0, None) => "trade 11x4 1@90 left 0, Bid 90 0/0, cancel 11 3 IocRemainder",
-                market(12, Bid, 4, 1000, Some(105)) => "trade 12x2 1@105 left 0, Ask 105 0/0, cancel 12 3 IocRemainder",
-                market(13, Ask, 4, 1000, Some(85)) => "trade 13x5 1@85 left 0, Bid 85 0/0, cancel 13 3 IocRemainder",
-                market(14, Bid, 4, 0, Some(105)) => "cancel 14 4 IocRemainder",
-            ],
-        ),
-        (
-            "a market sell reaches the next tick only at the exact slippage",
-            rules(|r| r.tick_size = 5),
-            steps![
-                gtc(1, Bid, 100, 1) => "accept 1 1, Bid 100 1/1",
-                gtc(2, Bid, 95, 2) => "accept 2 2, Bid 95 2/1",
-                gtc(3, Bid, 90, 1) => "accept 3 1, Bid 90 1/1",
-                market(4, Ask, 2, 499, Some(90)) => "trade 4x1 1@100 left 0, Bid 100 0/0, cancel 4 1 IocRemainder",
-                gtc(5, Bid, 100, 1) => "accept 5 1, Bid 100 1/1",
-                market(6, Ask, 4, 500, Some(90)) => "trade 6x5 1@100 left 0, Bid 100 0/0, trade 6x2 2@95 left 0, Bid 95 0/0, cancel 6 1 IocRemainder",
-            ],
-        ),
-        (
-            "one price level can exceed the FOK limit while its total is short",
-            fok(2),
-            steps![
-                order(1, Ask) => "accept 1 1, Ask 100 1/1",
-                order(2, Ask) => "accept 2 1, Ask 100 2/2",
-                place(4, Bid, 100, 4, Fok) => "reject 4 FokInsufficientLiquidity",
-                order(3, Ask) => "accept 3 1, Ask 100 3/3",
-                place(5, Bid, 100, 4, Fok) => "reject 5 MakerLimitExceeded",
-                by_user(2, place(6, Bid, 100, 2, Fok)) => "reject 6 MakerLimitExceeded",
-                place(7, Bid, 100, 2, Fok) => "trade 7x1 1@100 left 0, trade 7x2 1@100 left 0, Ask 100 1/1",
-                order(8, Bid) => "trade 8x3 1@100 left 0, Ask 100 0/0",
-            ],
-        ),
-        (
-            "returning to a price does not restore the earlier place",
-            any(),
-            steps![
-                gtc(1, Ask, 100, 6) => "accept 1 6, Ask 100 6/1",
-                gtc(2, Ask, 100, 2) => "accept 2 2, Ask 100 8/2",
-                order(3, Bid) => "trade 3x1 1@100 left 5, Ask 100 7/2",
-                amend(1, 1, 101, 5) => "amend 1 5@101 left 4, Ask 100 2/1, Ask 101 4/1",
-                amend(1, 1, 100, 4) => "amend 1 4@100 left 3, Ask 101 0/0, Ask 100 5/2",
-                order(4, Ask) => "accept 4 1, Ask 100 6/3",
-                amend(1, 1, 100, 3) => "amend 1 3@100 left 2, Ask 100 5/3",
-                gtc(5, Bid, 100, 5) => "trade 5x2 2@100 left 0, trade 5x1 2@100 left 0, trade 5x4 1@100 left 0, Ask 100 0/0",
-            ],
-        ),
-        (
-            "a post-only amend onto an own quote is refused and changes neither order",
-            any(),
-            steps![
-                place(1, Bid, 99, 5, PostOnly) => "accept 1 5, Bid 99 5/1",
-                gtc(2, Bid, 99, 2) => "accept 2 2, Bid 99 7/2",
-                gtc(3, Ask, 99, 1) => "trade 3x1 1@99 left 4, Bid 99 6/2",
-                own(4, Ask, 3) => "accept 4 3, Ask 100 3/1",
-                amend(1, 1, 100, 4) => "reject 1 PostOnlyWouldCross",
-                gtc(5, Ask, 99, 5) => "trade 5x1 4@99 left 0, trade 5x2 1@99 left 1, Bid 99 1/1",
-                gtc(6, Bid, 100, 3) => "trade 6x4 3@100 left 0, Ask 100 0/0",
-            ],
-        ),
-        (
-            "contract filters",
-            strict.clone(),
-            steps![
-                market(1, Bid, 4, 500, None) => "reject 1 NoCounterpartyLiquidity",
-                gtc(2, Bid, 0, 4) => "reject 2 InvalidPrice",
-                gtc(3, Bid, -5, 4) => "reject 3 InvalidPrice",
-                gtc(4, Bid, 101, 4) => "reject 4 InvalidPrice",
-                gtc(5, Bid, 100, 0) => "reject 5 InvalidQty",
-                gtc(6, Bid, 100, 2) => "reject 6 InvalidQty",
-                gtc(7, Bid, 100, 5) => "reject 7 InvalidQty",
-                gtc(8, Bid, 100, 22) => "reject 8 InvalidQty",
-                gtc(9, Bid, 95, 4) => "reject 9 NotionalTooSmall",
-                market(10, Ask, 10, 500, None) => "reject 10 InvalidQty",
-                market(11, Ask, 4, 501, None) => "reject 11 InvalidSlippage",
-                market(12, Ask, 4, u32::MAX, None) => "reject 12 InvalidSlippage",
-                market(13, Ask, 4, 500, Some(99)) => "reject 13 InvalidPrice",
-                market(14, Bid, 4, 0, Some(-5)) => "reject 14 InvalidPrice",
-                gtc(15, Bid, 100, 20) => "accept 15 20, Bid 100 20/1",
-                market(16, Ask, 8, 500, None) => "trade 16x15 8@100 left 12, Bid 100 12/1",
-            ],
-        ),
-        (
-            "filters include their bounds and ignore what is left of an order",
-            strict.clone(),
-            steps![
-                gtc(1, Bid, 100, 4) => "accept 1 4, Bid 100 4/1",
-                market(2, Ask, 2, 0, None) => "reject 2 InvalidQty",
-                market(3, Ask, 5, 0, None) => "reject 3 InvalidQty",
-                market(4, Ask, 4, 0, None) => "trade 4x1 4@100 left 0, Bid 100 0/0",
-                gtc(5, Bid, 100, 6) => "accept 5 6, Bid 100 6/1",
-                market(6, Ask, 4, 0, None) => "trade 6x5 4@100 left 2, Bid 100 2/1",
-                gtc(7, Ask, 100, 4) => "trade 7x5 2@100 left 0, Bid 100 0/0, accept 7 2, Ask 100 2/1",
-                cancel(7, 7) => "cancel 7 2 UserRequest, Ask 100 0/0",
-                gtc(8, Bid, 90, 6) => "accept 8 6, Bid 90 6/1",
-                market(9, Ask, 4, 0, None) => "reject 9 NotionalTooSmall",
-            ],
-        ),
-        (
-            "level quantity above u64::MAX",
-            any(),
-            steps![
-                gtc(1, Ask, top, big) => "accept 1 18446744073709551615, Ask 9223372036854775807 18446744073709551615/1",
-                gtc(2, Ask, top, 10) => "accept 2 10, Ask 9223372036854775807 18446744073709551625/2",
-                place(3, Bid, top, 50, Fok) => "trade 3x1 50@9223372036854775807 left 18446744073709551565, Ask 9223372036854775807 18446744073709551575/2",
-                cancel(1, 1) => "cancel 1 18446744073709551565 UserRequest, Ask 9223372036854775807 10/1",
-                market(4, Bid, 10, 9999, None) => "trade 4x2 10@9223372036854775807 left 0, Ask 9223372036854775807 0/0",
-            ],
-        ),
-        (
-            "cancel and fill in both orders",
-            any(),
-            steps![
-                gtc(1, Ask, 100, 10) => "accept 1 10, Ask 100 10/1",
-                cancel(1, 1) => "cancel 1 10 UserRequest, Ask 100 0/0",
-                place(11, Bid, 100, 10, Ioc) => "cancel 11 10 IocRemainder",
-                gtc(2, Ask, 100, 10) => "accept 2 10, Ask 100 10/1",
-                place(12, Bid, 100, 10, Ioc) => "trade 12x2 10@100 left 0, Ask 100 0/0",
-                cancel(2, 2) => "reject 2 OrderNotFound",
-                gtc(3, Ask, 100, 10) => "accept 3 10, Ask 100 10/1",
-                place(13, Bid, 100, 4, Ioc) => "trade 13x3 4@100 left 6, Ask 100 6/1",
-                cancel(3, 3) => "cancel 3 6 UserRequest, Ask 100 0/0",
-            ],
-        ),
-        (
-            "retries are rejected until the replicated clock forgets them",
-            any(),
-            steps![
-                gtc(1, Ask, 100, 40) => "accept 1 40, Ask 100 40/1",
-                retry(777, 0) => "trade 777x1 10@100 left 30, Ask 100 30/1",
-                order(2, Ask) => "accept 2 1, Ask 100 31/2",
-                cancel(2, 7) => "reject 2 Unauthorized",
-                cancel(2, 2) => "cancel 2 1 UserRequest, Ask 100 30/1",
-                gtc(3, Bid, 0, 1) => "reject 3 InvalidPrice",
-                retry(777, 0) => "reject 777 DuplicateOrderId",
-                order(2, Ask) => "reject 2 DuplicateOrderId",
-                order(3, Bid) => "reject 3 DuplicateOrderId",
-                market(777, Bid, 10, 0, None) => "reject 777 DuplicateOrderId",
-                retry(777, 10) => "reject 777 DuplicateOrderId",
-                retry(1 << 40, 11) => "trade 1099511627776x1 10@100 left 20, Ask 100 20/1",
-                retry(777, 0) => "reject 777 StaleOrder",
-                retry(1, 11) => "reject 1 DuplicateOrderId",
-                retry(777, 11) => "trade 777x1 10@100 left 10, Ask 100 10/1",
-            ],
-        ),
-        (
-            "old orders are accepted until the clock moves two hours",
-            any(),
-            steps![
-                retry(7, 0) => "cancel 7 10 IocRemainder",
-                ask_at(1, 0) => "accept 1 1, Ask 100 1/1",
-                ask_at(1, 0) => "reject 1 DuplicateOrderId",
-                ask_at(2, 0) => "accept 2 1, Ask 101 1/1",
-                ask_at(3, 120 * MINUTE) => "accept 3 1, Ask 102 1/1",
-                ask_at(1, 0) => "reject 1 StaleOrder",
-                ask_at(2, 0) => "reject 2 StaleOrder",
-                ask_at(4, 0) => "reject 4 StaleOrder",
-                retry(7, 0) => "reject 7 StaleOrder",
-                retry(5, 120) => "trade 5x1 1@100 left 0, Ask 100 0/0, cancel 5 9 IocRemainder",
-            ],
-        ),
-        (
-            "out-of-order timestamps expire at the eleventh minute",
-            any(),
-            steps![
-                ask_at(1, 0) => "accept 1 1, Ask 100 1/1",
-                ask_at(2, 11 * MINUTE - 1) => "accept 2 1, Ask 101 1/1",
-                ask_at(1, 0) => "reject 1 DuplicateOrderId",
-                ask_at(3, 1) => "accept 3 1, Ask 102 1/1",
-                ask_at(4, 11 * MINUTE) => "accept 4 1, Ask 103 1/1",
-                ask_at(1, 0) => "reject 1 StaleOrder",
-                ask_at(5, 1) => "reject 5 StaleOrder",
-            ],
-        ),
-        (
-            "sweeps stop at the limit price and may pass the FOK limit",
-            fok(2),
-            steps![
-                gtc(1, Bid, 100, 1) => "accept 1 1, Bid 100 1/1",
-                gtc(2, Bid, 100, 1) => "accept 2 1, Bid 100 2/2",
-                gtc(3, Bid, 99, 1) => "accept 3 1, Bid 99 1/1",
-                place(4, Ask, 100, 4, Ioc) => "trade 4x1 1@100 left 0, trade 4x2 1@100 left 0, Bid 100 0/0, cancel 4 2 IocRemainder",
-                gtc(5, Bid, 100, 1) => "accept 5 1, Bid 100 1/1",
-                gtc(6, Bid, 100, 1) => "accept 6 1, Bid 100 2/2",
-                gtc(7, Bid, 100, 1) => "accept 7 1, Bid 100 3/3",
-                gtc(8, Ask, 100, 5) => "trade 8x5 1@100 left 0, trade 8x6 1@100 left 0, trade 8x7 1@100 left 0, Bid 100 0/0, accept 8 2, Ask 100 2/1",
-            ],
-        ),
-        (
-            "self-trade prevention ignores the FOK limit",
-            fok(2),
-            steps![
-                own(1, Bid, 1) => "accept 1 1, Bid 100 1/1",
-                own(2, Bid, 1) => "accept 2 1, Bid 100 2/2",
-                own(3, Bid, 1) => "accept 3 1, Bid 100 3/3",
-                own(4, Ask, 1) => "cancel 1 1 SelfTradePrevention, cancel 2 1 SelfTradePrevention, cancel 3 1 SelfTradePrevention, Bid 100 0/0, accept 4 1, Ask 100 1/1",
-                order(5, Bid) => "trade 5x4 1@100 left 0, Ask 100 0/0",
-            ],
-        ),
-        (
-            "open orders of one user across sides and prices",
-            open(2),
-            steps![
-                by_user(1, gtc(1, Bid, 99, 2)) => "accept 1 2, Bid 99 2/1",
-                by_user(1, place(2, Ask, 101, 2, PostOnly)) => "accept 2 2, Ask 101 2/1",
-                by_user(1, gtc(3, Bid, 99, 2)) => "reject 3 OpenOrderLimitExceeded",
-                by_user(1, place(4, Ask, 101, 2, PostOnly)) => "reject 4 OpenOrderLimitExceeded",
-                by_user(2, place(5, Ask, 101, 2, PostOnly)) => "accept 5 2, Ask 101 4/2",
-                cancel(2, 2) => "reject 2 Unauthorized",
-                by_user(1, place(6, Ask, 101, 2, PostOnly)) => "reject 6 OpenOrderLimitExceeded",
-                cancel(2, 1) => "cancel 2 2 UserRequest, Ask 101 2/1",
-                by_user(1, gtc(3, Bid, 99, 2)) => "reject 3 DuplicateOrderId",
-                by_user(1, place(7, Ask, 101, 2, PostOnly)) => "accept 7 2, Ask 101 4/2",
-            ],
-        ),
-        (
-            "one user with a higher limit and one with a lower limit",
-            rules(|r| {
-                r.max_open_orders_per_user = 2;
-                r.max_open_orders_by_user = [(1, 3), (2, 1)].into();
-            }),
-            steps![
-                by_user(1, gtc(1, Bid, 99, 1)) => "accept 1 1, Bid 99 1/1",
-                by_user(1, gtc(2, Bid, 98, 1)) => "accept 2 1, Bid 98 1/1",
-                by_user(1, gtc(3, Ask, 101, 1)) => "accept 3 1, Ask 101 1/1",
-                by_user(1, gtc(4, Ask, 101, 1)) => "reject 4 OpenOrderLimitExceeded",
-                by_user(2, gtc(5, Bid, 99, 1)) => "accept 5 1, Bid 99 2/2",
-                by_user(2, gtc(6, Ask, 101, 1)) => "reject 6 OpenOrderLimitExceeded",
-                by_user(1, gtc(7, Ask, 101, 1)) => "reject 7 OpenOrderLimitExceeded",
-                cancel(2, 1) => "cancel 2 1 UserRequest, Bid 98 0/0",
-                by_user(1, gtc(8, Ask, 101, 1)) => "accept 8 1, Ask 101 2/2",
-                by_user(2, gtc(9, Ask, 101, 1)) => "reject 9 OpenOrderLimitExceeded",
-                by_user(3, gtc(10, Bid, 99, 1)) => "accept 10 1, Bid 99 3/3",
-                by_user(3, gtc(11, Bid, 99, 1)) => "accept 11 1, Bid 99 4/4",
-                by_user(3, gtc(12, Bid, 99, 1)) => "reject 12 OpenOrderLimitExceeded",
-            ],
-        ),
-        (
-            "a user at the limit may still take",
-            open(1),
-            steps![
-                gtc(1, Bid, 90, 1) => "accept 1 1, Bid 90 1/1",
-                gtc(2, Ask, 100, 5) => "accept 2 5, Ask 100 5/1",
-                buy(3, 1, PostOnly) => "reject 3 PostOnlyWouldCross",
-                buy(4, 6, Fok) => "reject 4 FokInsufficientLiquidity",
-                buy(5, 1, Fok) => "trade 5x2 1@100 left 4, Ask 100 4/1",
-                buy(6, 1, Ioc) => "trade 6x2 1@100 left 3, Ask 100 3/1",
-                by_user(1, market(7, Bid, 1, 0, Some(100))) => "trade 7x2 1@100 left 2, Ask 100 2/1",
-                buy(8, 1, Gtc) => "trade 8x2 1@100 left 1, Ask 100 1/1",
-                buy(9, 3, Gtc) => "trade 9x2 1@100 left 0, Ask 100 0/0, cancel 9 2 OpenOrderLimitExceeded",
-                buy(10, 1, Gtc) => "reject 10 OpenOrderLimitExceeded",
-            ],
-        ),
-        (
-            "fills and self-trade prevention release the limit",
-            open(1),
-            steps![
-                own(1, Ask, 2) => "accept 1 2, Ask 100 2/1",
-                order(2, Bid) => "trade 2x1 1@100 left 1, Ask 100 1/1",
-                own(3, Ask, 2) => "reject 3 OpenOrderLimitExceeded",
-                order(4, Bid) => "trade 4x1 1@100 left 0, Ask 100 0/0",
-                own(5, Ask, 2) => "accept 5 2, Ask 100 2/1",
-                own(6, Bid, 2) => "cancel 5 2 SelfTradePrevention, Ask 100 0/0, accept 6 2, Bid 100 2/1",
-                own(7, Bid, 2) => "reject 7 OpenOrderLimitExceeded",
-            ],
-        ),
-        (
-            "post-only keeps the own maker and market orders do not reprice",
-            any(),
-            steps![
-                gtc(1, Ask, 100, 5) => "accept 1 5, Ask 100 5/1",
-                gtc(2, Ask, 101, 4) => "accept 2 4, Ask 101 4/1",
-                gtc(3, Bid, 100, 2) => "trade 3x1 2@100 left 3, Ask 100 3/1",
-                by_user(1, place(4, Bid, 100, 1, PostOnly)) => "reject 4 PostOnlyWouldCross",
-                by_user(1, market(5, Bid, 1, 0, None)) => "cancel 1 3 SelfTradePrevention, Ask 100 0/0, cancel 5 1 IocRemainder",
-                market(6, Bid, 1, 0, None) => "trade 6x2 1@101 left 3, Ask 101 3/1",
-            ],
-        ),
-        (
-            "self-trade prevention keeps the FIFO order of other users",
-            any(),
-            steps![
-                own(1, Ask, 1) => "accept 1 1, Ask 100 1/1",
-                own(2, Ask, 1) => "accept 2 1, Ask 100 2/2",
-                by_user(3, order(3, Ask)) => "accept 3 1, Ask 100 3/3",
-                own(4, Ask, 1) => "accept 4 1, Ask 100 4/4",
-                own(5, Bid, 1) => "cancel 1 1 SelfTradePrevention, cancel 2 1 SelfTradePrevention, trade 5x3 1@100 left 0, Ask 100 1/1",
-                order(1, Ask) => "reject 1 DuplicateOrderId",
-                own(5, Bid, 1) => "reject 5 DuplicateOrderId",
-                own(6, Bid, 1) => "cancel 4 1 SelfTradePrevention, Ask 100 0/0, accept 6 1, Bid 100 1/1",
-                cancel(6, 1) => "cancel 6 1 UserRequest, Bid 100 0/0",
-            ],
-        ),
-        (
-            "own quotes at every price expire before the order rests",
-            any(),
-            steps![
-                by_user(1, gtc(1, Bid, 12, 12)) => "accept 1 12, Bid 12 12/1",
-                by_user(1, gtc(2, Bid, 11, 13)) => "accept 2 13, Bid 11 13/1",
-                by_user(1, gtc(3, Bid, 10, 81)) => "accept 3 81, Bid 10 81/1",
-                by_user(1, gtc(4, Ask, 10, 30)) => "cancel 1 12 SelfTradePrevention, Bid 12 0/0, cancel 2 13 SelfTradePrevention, Bid 11 0/0, cancel 3 81 SelfTradePrevention, Bid 10 0/0, accept 4 30, Ask 10 30/1",
-                by_user(1, market(5, Bid, 10, 0, None)) => "cancel 4 30 SelfTradePrevention, Ask 10 0/0, cancel 5 10 IocRemainder",
-            ],
-        ),
-        (
-            "an order that is gone cannot be cancelled",
-            any(),
-            steps![
-                cancel(9, 9) => "reject 9 OrderNotFound",
-                order(1, Ask) => "accept 1 1, Ask 100 1/1",
-                cancel(1, 1) => "cancel 1 1 UserRequest, Ask 100 0/0",
-                cancel(1, 1) => "reject 1 OrderNotFound",
-                order(2, Ask) => "accept 2 1, Ask 100 1/1",
-                order(3, Bid) => "trade 3x2 1@100 left 0, Ask 100 0/0",
-                cancel(2, 2) => "reject 2 OrderNotFound",
-                cancel(3, 3) => "reject 3 OrderNotFound",
-                place(4, Bid, 100, 1, Ioc) => "cancel 4 1 IocRemainder",
-                cancel(4, 4) => "reject 4 OrderNotFound",
-                own(5, Ask, 1) => "accept 5 1, Ask 100 1/1",
-                own(6, Bid, 1) => "cancel 5 1 SelfTradePrevention, Ask 100 0/0, accept 6 1, Bid 100 1/1",
-                cancel(5, 1) => "reject 5 OrderNotFound",
-                place(7, Ask, 100, 1, PostOnly) => "reject 7 PostOnlyWouldCross",
-                cancel(7, 7) => "reject 7 OrderNotFound",
-                cancel(6, 1) => "cancel 6 1 UserRequest, Bid 100 0/0",
-            ],
-        ),
-        (
-            "a refused amend leaves the order and its place alone",
-            strict,
-            steps![
-                gtc(1, Bid, 100, 10) => "accept 1 10, Bid 100 10/1",
-                gtc(2, Bid, 100, 4) => "accept 2 4, Bid 100 14/2",
-                amend(1, 2, 100, 8) => "reject 1 Unauthorized",
-                amend(1, 1, 101, 10) => "reject 1 InvalidPrice",
-                amend(1, 1, 0, 10) => "reject 1 InvalidPrice",
-                amend(1, 1, 100, 7) => "reject 1 InvalidQty",
-                amend(1, 1, 100, 2) => "reject 1 InvalidQty",
-                amend(1, 1, 100, 22) => "reject 1 InvalidQty",
-                amend(1, 1, 95, 4) => "reject 1 NotionalTooSmall",
-                market(3, Ask, 8, 0, None) => "trade 3x1 8@100 left 2, Bid 100 6/2",
-                amend(1, 1, 100, 9) => "reject 1 InvalidQty",
-                amend(1, 1, 105, 10) => "amend 1 10@105 left 2, Bid 100 4/1, Bid 105 2/1",
-                amend(1, 1, 101, 7) => "cancel 1 2 UserRequest, Bid 105 0/0",
-                amend(1, 1, 105, 10) => "reject 1 OrderNotFound",
-                amend(2, 2, 100, 0) => "cancel 2 4 UserRequest, Bid 100 0/0",
-            ],
-        ),
-        (
-            "an amend at the open-order limit keeps its slot",
-            open(1),
-            steps![
-                own(1, Bid, 2) => "accept 1 2, Bid 100 2/1",
-                amend(1, 1, 100, 5) => "amend 1 5@100 left 5, Bid 100 5/1",
-                amend(1, 1, 99, 5) => "amend 1 5@99 left 5, Bid 100 0/0, Bid 99 5/1",
-                own(2, Bid, 1) => "reject 2 OpenOrderLimitExceeded",
-                gtc(3, Ask, 101, 2) => "accept 3 2, Ask 101 2/1",
-                amend(1, 1, 101, 5) => "amend 1 5@101 left 5, Bid 99 0/0, trade 1x3 2@101 left 0, Ask 101 0/0, Bid 101 3/1",
-                own(4, Bid, 1) => "reject 4 OpenOrderLimitExceeded",
-                amend(1, 1, 101, 2) => "cancel 1 3 UserRequest, Bid 101 0/0",
-                own(5, Bid, 1) => "accept 5 1, Bid 100 1/1",
-            ],
-        ),
-    ];
-    for (side, step) in [(Ask, 1), (Bid, -1)] {
-        let other = side.opposite();
-        let [p0, p1, p2] = [100, 100 + step, 100 + 2 * step];
-        let probe = |id, price| place(id, other, price, 1, PostOnly);
-        let steps = steps![
-            gtc(1, side, p2, 1) => format!("accept 1 1, {side:?} {p2} 1/1"),
-            probe(2, p2) => "reject 2 PostOnlyWouldCross",
-            probe(3, p1) => format!("accept 3 1, {other:?} {p1} 1/1"),
-            cancel(3, 3) => format!("cancel 3 1 UserRequest, {other:?} {p1} 0/0"),
-            gtc(4, side, p0, 1) => format!("accept 4 1, {side:?} {p0} 1/1"),
-            probe(5, p1) => "reject 5 PostOnlyWouldCross",
-            cancel(4, 4) => format!("cancel 4 1 UserRequest, {side:?} {p0} 0/0"),
-            probe(6, p1) => format!("accept 6 1, {other:?} {p1} 1/1"),
-            cancel(6, 6) => format!("cancel 6 1 UserRequest, {other:?} {p1} 0/0"),
-            gtc(7, side, p1, 1) => format!("accept 7 1, {side:?} {p1} 1/1"),
-            probe(8, p1) => "reject 8 PostOnlyWouldCross",
-            place(9, other, p1, 1, Ioc) => format!("trade 9x7 1@{p1} left 0, {side:?} {p1} 0/0"),
-            probe(10, p1) => format!("accept 10 1, {other:?} {p1} 1/1"),
-        ];
-        cases.push(("post-only follows the best price", any(), steps));
-        let rest = |id| gtc(id, side, 100, 3);
-        let take = |id, qty| place(id, other, 100, qty, Ioc);
-        let steps = steps![
-            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
-            rest(2) => format!("accept 2 3, {side:?} 100 6/2"),
-            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
-            rest(4) => format!("accept 4 3, {side:?} 100 12/4"),
-            rest(5) => format!("accept 5 3, {side:?} 100 15/5"),
-            rest(6) => format!("accept 6 3, {side:?} 100 18/6"),
-            take(11, 1) => format!("trade 11x1 1@100 left 2, {side:?} 100 17/6"),
-            cancel(3, 3) => format!("cancel 3 3 UserRequest, {side:?} 100 14/5"),
-            cancel(6, 6) => format!("cancel 6 3 UserRequest, {side:?} 100 11/4"),
-            rest(7) => format!("accept 7 3, {side:?} 100 14/5"),
-            take(12, 1) => format!("trade 12x1 1@100 left 1, {side:?} 100 13/5"),
-            cancel(1, 1) => format!("cancel 1 1 UserRequest, {side:?} 100 12/4"),
-            take(13, 11) => format!("trade 13x2 3@100 left 0, trade 13x4 3@100 left 0, trade 13x5 3@100 left 0, trade 13x7 2@100 left 1, {side:?} 100 1/1"),
-        ];
-        cases.push(("cancels and partial fills keep priority", any(), steps));
-        let steps = steps![
-            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
-            rest(2) => format!("accept 2 3, {side:?} 100 6/2"),
-            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
-            amend(1, 1, 100, 2) => format!("amend 1 2@100 left 2, {side:?} 100 8/3"),
-            amend(1, 1, 100, 2) => "amend 1 2@100 left 2",
-            take(11, 1) => format!("trade 11x1 1@100 left 1, {side:?} 100 7/3"),
-            amend(1, 1, 100, 3) => format!("amend 1 3@100 left 2, {side:?} 100 8/3"),
-            take(12, 4) => format!("trade 12x2 3@100 left 0, trade 12x3 1@100 left 2, {side:?} 100 4/2"),
-            amend(3, 3, p1, 3) => format!("amend 3 3@{p1} left 2, {side:?} 100 2/1, {side:?} {p1} 2/1"),
-            amend(3, 3, 100, 3) => format!("amend 3 3@100 left 2, {side:?} {p1} 0/0, {side:?} 100 4/2"),
-            amend(1, 1, 100, 1) => format!("cancel 1 2 UserRequest, {side:?} 100 2/1"),
-            rest(4) => format!("accept 4 3, {side:?} 100 5/2"),
-            amend(4, 4, 100, 1) => format!("amend 4 1@100 left 1, {side:?} 100 3/2"),
-            take(13, 3) => format!("trade 13x3 2@100 left 0, trade 13x4 1@100 left 0, {side:?} 100 0/0"),
-            amend(3, 3, 100, 9) => "reject 3 OrderNotFound",
-            rest(4) => "reject 4 DuplicateOrderId",
-        ];
-        cases.push(("only a smaller quantity keeps priority", any(), steps));
-        let steps = steps![
-            rest(1) => format!("accept 1 3, {side:?} 100 3/1"),
-            by_user(9, gtc(2, side, 100, 3)) => format!("accept 2 3, {side:?} 100 6/2"),
-            rest(3) => format!("accept 3 3, {side:?} 100 9/3"),
-            by_user(9, place(4, other, p0 - step, 9, PostOnly)) => format!("accept 4 9, {other:?} {} 9/1", p0 - step),
-            amend(4, 9, 100, 9) => "reject 4 PostOnlyWouldCross",
-            amend(4, 9, p0 - 2 * step, 9) => format!("amend 4 9@{0} left 9, {other:?} {1} 0/0, {other:?} {0} 9/1", p0 - 2 * step, p0 - step),
-            by_user(9, gtc(5, other, p0 - step, 9)) => format!("accept 5 9, {other:?} {} 9/1", p0 - step),
-            amend(5, 9, p1, 7) => format!("amend 5 7@{p1} left 7, {other:?} {} 0/0, trade 5x1 3@100 left 0, cancel 2 3 SelfTradePrevention, trade 5x3 3@100 left 0, {side:?} 100 0/0, {other:?} {p1} 1/1", p0 - step),
-            amend(5, 9, p1, 7) => format!("amend 5 7@{p1} left 1"),
-            gtc(6, side, p2, 1) => format!("accept 6 1, {side:?} {p2} 1/1"),
-            amend(5, 9, p2, 7) => format!("amend 5 7@{p2} left 1, {other:?} {p1} 0/0, trade 5x6 1@{p2} left 0, {side:?} {p2} 0/0"),
-            cancel(5, 9) => "reject 5 OrderNotFound",
-        ];
-        cases.push(("a crossing amend trades unless post-only", any(), steps));
-    }
-    for taker in [
-        place(4, Bid, 101, 4, Gtc),
-        place(4, Bid, 101, 4, Ioc),
-        market(4, Bid, 4, 200, Some(101)),
-    ] {
-        let steps = steps![
-            gtc(1, Ask, 100, 2) => "accept 1 2, Ask 100 2/1",
-            gtc(2, Ask, 101, 2) => "accept 2 2, Ask 101 2/1",
-            gtc(3, Ask, 101, 2) => "accept 3 2, Ask 101 4/2",
-            by_user(1, taker) => "cancel 1 2 SelfTradePrevention, Ask 100 0/0, trade 4x2 2@101 left 0, trade 4x3 2@101 left 0, Ask 101 0/0",
-        ];
-        cases.push(("only FOK is bound by the maker limit", fok(2), steps));
-    }
-    for (cap, last) in [
-        (None, "trade 4x3 5@102 left 5, Ask 102 5/1"),
-        (Some(101), "cancel 4 5 IocRemainder"),
-    ] {
-        let steps = steps![
-            gtc(1, Ask, 100, 10) => "accept 1 10, Ask 100 10/1",
-            gtc(2, Ask, 101, 10) => "accept 2 10, Ask 101 10/1",
-            gtc(3, Ask, 102, 10) => "accept 3 10, Ask 102 10/1",
-            by_user(1, market(4, Bid, 15, 200, cap)) => format!("cancel 1 10 SelfTradePrevention, Ask 100 0/0, trade 4x2 10@101 left 0, Ask 101 0/0, {last}"),
-        ];
-        cases.push(("own quotes do not use up a market order", any(), steps));
-    }
-    for (side, worse) in [(Ask, 101), (Bid, 99)] {
-        let take =
-            |id, user, price, qty| by_user(user, place(id, side.opposite(), price, qty, Fok));
-        let steps = steps![
-            gtc(1, side, 100, 8) => format!("accept 1 8, {side:?} 100 8/1"),
-            gtc(2, side, 100, 1) => format!("accept 2 1, {side:?} 100 9/2"),
-            gtc(3, side, worse, 3) => format!("accept 3 3, {side:?} {worse} 3/1"),
-            gtc(4, side, worse, 9) => format!("accept 4 9, {side:?} {worse} 12/2"),
-            take(5, 1, worse, 5) => "reject 5 MakerLimitExceeded",
-            take(5, 1, worse, 5) => "reject 5 DuplicateOrderId",
-            take(6, 1, 100, 2) => "reject 6 FokInsufficientLiquidity",
-            take(7, 1, worse, 3) => format!("cancel 1 8 SelfTradePrevention, trade 7x2 1@100 left 0, {side:?} 100 0/0, trade 7x3 2@{worse} left 1, {side:?} {worse} 10/2"),
-        ];
-        cases.push(("own makers count towards the FOK limit", fok(3), steps));
-        let steps = steps![
-            gtc(1, side, 100, 2) => format!("accept 1 2, {side:?} 100 2/1"),
-            gtc(2, side, 100, 9) => format!("accept 2 9, {side:?} 100 11/2"),
-            gtc(3, side, 100, 3) => format!("accept 3 3, {side:?} 100 14/3"),
-            gtc(4, side, worse, 1) => format!("accept 4 1, {side:?} {worse} 1/1"),
-            take(5, 2, 100, 6) => "reject 5 FokInsufficientLiquidity",
-            take(6, 2, worse, 6) => format!("trade 6x1 2@100 left 0, cancel 2 9 SelfTradePrevention, trade 6x3 3@100 left 0, {side:?} 100 0/0, trade 6x4 1@{worse} left 0, {side:?} {worse} 0/0"),
-        ];
-        cases.push(("FOK liquidity excludes own makers", any(), steps));
-    }
-    cases
+#[derive(Default)]
+struct Reference {
+    rules: ContractRules,
+    open: Vec<Open>,
+    seen: Vec<(u64, u64)>,
+    events: Vec<EventKind>,
+    updates: Vec<UpdateKind>,
 }
 
-fn quote(event: PublicMarketEvent) -> String {
-    match event {
-        PublicMarketEvent::Trade { price, qty, .. } => format!("{qty}@{price}"),
-        PublicMarketEvent::BookLevelDelta {
-            side,
-            price,
-            total_qty,
-            order_count,
-            ..
-        } => format!("{side:?} {price} {total_qty}/{order_count}"),
-    }
-}
-
-fn trade(event: &MatchEvent) -> Option<(Side, i64, u64)> {
-    match *event {
-        MatchEvent::TradeExecuted {
-            taker_side,
+impl Reference {
+    fn levels(&self, side: Side) -> Vec<Level> {
+        let mut levels = BTreeMap::new();
+        for o in self.open.iter().filter(|o| o.side == side) {
+            let (qty, orders) = levels.entry(o.price).or_insert((0, 0));
+            (*qty, *orders) = (*qty + u128::from(o.left), *orders + 1);
+        }
+        let levels = levels.into_iter().map(|(price, (qty, order_count))| Level {
             price,
             qty,
-            ..
-        } => Some((taker_side, price, qty)),
-        _ => None,
+            order_count,
+        });
+        match side {
+            Bid => levels.rev().collect(),
+            Ask => levels.collect(),
+        }
+    }
+
+    fn publish(&mut self, side: Side, price: i64) {
+        let level = self.levels(side).into_iter().find(|l| l.price == price);
+        let (qty, order_count) = level.map_or((0, 0), |l| (l.qty, l.order_count));
+        self.updates.push(LevelChange {
+            side,
+            price,
+            qty,
+            order_count,
+        });
+    }
+
+    fn makers(&self, taker: &Open) -> Vec<Open> {
+        let crosses = |o: &&Open| match taker.side {
+            Bid => o.side == Ask && o.price <= taker.price,
+            Ask => o.side == Bid && o.price >= taker.price,
+        };
+        let mut makers: Vec<_> = self.open.iter().filter(crosses).copied().collect();
+        makers.sort_by_key(|o| if o.side == Ask { o.price } else { -o.price });
+        makers
+    }
+
+    fn owned(&self, id: u64, user: u64) -> Result<usize, RejectReason> {
+        let i = self.open.iter().position(|o| o.id == id);
+        let i = i.ok_or(OrderNotFound)?;
+        deny(self.open[i].user != user, Unauthorized)?;
+        Ok(i)
+    }
+
+    fn cancel(&mut self, order: &Open, reason: CancelReason) {
+        self.open.retain(|o| o.id != order.id);
+        self.events.push(OrderCanceled {
+            order_id: order.id,
+            user_id: order.user,
+            canceled_qty: order.left,
+            reason,
+        });
+    }
+
+    fn rest(&mut self, order: Open) {
+        self.open.push(order);
+        self.publish(order.side, order.price);
+    }
+
+    fn sweep(&mut self, taker: &mut Open) {
+        let makers = self.makers(taker);
+        for (n, maker) in makers.iter().enumerate() {
+            if maker.user == taker.user {
+                self.cancel(maker, SelfTradePrevention);
+            } else {
+                let (qty, price) = (taker.left.min(maker.left), maker.price);
+                let taker_side = taker.side;
+                taker.left -= qty;
+                let i = self.open.iter().position(|o| o.id == maker.id).unwrap();
+                self.open[i].left -= qty;
+                self.events.push(TradeExecuted {
+                    maker_order_id: maker.id,
+                    maker_user_id: maker.user,
+                    taker_order_id: taker.id,
+                    taker_user_id: taker.user,
+                    taker_side,
+                    price,
+                    qty,
+                    maker_remaining: maker.left - qty,
+                });
+                self.updates.push(Trade {
+                    taker_side,
+                    price,
+                    qty,
+                });
+                self.open.retain(|o| o.left > 0);
+            }
+            if taker.left == 0
+                || makers
+                    .get(n + 1)
+                    .is_none_or(|next| next.price != maker.price)
+            {
+                self.publish(maker.side, maker.price);
+            }
+            if taker.left == 0 {
+                return;
+            }
+        }
+    }
+
+    fn check_limit(&self, price: i64, qty: u64) -> Result<(), RejectReason> {
+        let max = self.rules.max_limit_qty;
+        deny(self.bad_price(price), InvalidPrice)?;
+        deny(self.bad_qty(qty, max), InvalidQty)?;
+        deny(self.too_small(price, qty), NotionalTooSmall)
+    }
+
+    fn bad_price(&self, price: i64) -> bool {
+        price <= 0 || price % self.rules.tick_size != 0
+    }
+
+    fn bad_qty(&self, qty: u64, max: u64) -> bool {
+        qty < self.rules.min_qty || qty > max || !qty.is_multiple_of(self.rules.qty_step)
+    }
+
+    fn too_small(&self, price: i64, qty: u64) -> bool {
+        price as u128 * u128::from(qty) < self.rules.min_notional
+    }
+
+    fn amend(&mut self, i: usize, price: i64, qty: u64) -> Result<(), RejectReason> {
+        let old = self.open[i];
+        let filled = old.qty - old.left;
+        if qty <= filled {
+            self.cancel(&old, UserRequest);
+            self.publish(old.side, old.price);
+            return Ok(());
+        }
+        self.check_limit(price, qty)?;
+        let left = qty - filled;
+        let mut new = Open {
+            price,
+            qty,
+            left,
+            ..old
+        };
+        let crosses = !self.makers(&new).is_empty();
+        deny(old.tif == PostOnly && crosses, PostOnlyWouldCross)?;
+        self.events.push(OrderAmended {
+            order_id: old.id,
+            user_id: old.user,
+            price,
+            qty,
+            remaining: left,
+        });
+        if price == old.price && qty <= old.qty {
+            self.open[i] = new;
+            if qty < old.qty {
+                self.publish(old.side, price);
+            }
+            return Ok(());
+        }
+        self.open.remove(i);
+        if price != old.price {
+            self.publish(old.side, old.price);
+        }
+        self.sweep(&mut new);
+        if new.left > 0 {
+            self.rest(new);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, id: u64, timestamp_ns: u64) -> Result<(), RejectReason> {
+        let minute = timestamp_ns / MINUTE;
+        let newest = self.seen.iter().map(|s| s.0).fold(minute, u64::max);
+        deny(minute + 10 < newest, StaleOrder)?;
+        let known = self.seen.iter().any(|s| s.0 + 10 >= newest && s.1 == id);
+        let open = self.open.iter().any(|o| o.id == id);
+        deny(open || known, DuplicateOrderId)?;
+        self.seen.push((newest, id));
+        Ok(())
+    }
+
+    fn protect(
+        &self,
+        side: Side,
+        bps: u32,
+        cap: Option<i64>,
+        qty: u64,
+    ) -> Result<i64, RejectReason> {
+        let r = &self.rules;
+        deny(self.bad_qty(qty, r.max_market_qty), InvalidQty)?;
+        deny(bps > r.max_slippage_bps, InvalidSlippage)?;
+        deny(cap.is_some_and(|cap| self.bad_price(cap)), InvalidPrice)?;
+        let best = self.levels(side.opposite()).first().map(|l| l.price);
+        let best = best.ok_or(NoCounterpartyLiquidity)?;
+        deny(self.too_small(best, qty), NotionalTooSmall)?;
+        let (best, bps, tick) = (i128::from(best), i128::from(bps), i128::from(r.tick_size));
+        let highest = i64::MAX / r.tick_size * r.tick_size;
+        Ok(match side {
+            Bid => {
+                let price = best * (10_000 + bps) / 10_000 / tick * tick;
+                price.min(cap.unwrap_or(highest).into()) as i64
+            }
+            Ask => {
+                let slipped = best * (10_000 - bps);
+                let price = (0..).map(|n| (slipped / 10_000 / tick + n) * tick);
+                let price = price.into_iter().find(|p| p * 10_000 >= slipped).unwrap();
+                price.max(cap.unwrap_or(1).into()) as i64
+            }
+        })
+    }
+
+    fn place(&mut self, mut order: Open) -> Result<(), RejectReason> {
+        let makers = self.makers(&order);
+        deny(
+            order.tif == PostOnly && !makers.is_empty(),
+            PostOnlyWouldCross,
+        )?;
+        if order.tif == Fok {
+            let mut found = 0;
+            for (n, maker) in makers.iter().enumerate() {
+                if found < u128::from(order.qty) {
+                    deny(n as u32 == self.rules.max_fok_makers, MakerLimitExceeded)?;
+                    found += u128::from(maker.left) * u128::from(maker.user != order.user);
+                }
+            }
+            deny(found < u128::from(order.qty), FokInsufficientLiquidity)?;
+        }
+        self.sweep(&mut order);
+        if order.left == 0 {
+            return Ok(());
+        }
+        if matches!(order.tif, Ioc | Fok) {
+            self.cancel(&order, IocRemainder);
+            return Ok(());
+        }
+        let resting = self.open.iter().filter(|o| o.user == order.user).count();
+        let rules = &self.rules;
+        let own = rules.max_open_orders_by_user.get(&order.user);
+        if resting as u32 >= *own.unwrap_or(&rules.max_open_orders_per_user) {
+            deny(order.left == order.qty, OpenOrderLimitExceeded)?;
+            self.cancel(&order, CancelReason::OpenOrderLimitExceeded);
+            return Ok(());
+        }
+        self.events.push(OrderAccepted {
+            order_id: order.id,
+            user_id: order.user,
+            side: order.side,
+            price: order.price,
+            resting_qty: order.left,
+        });
+        self.rest(order);
+        Ok(())
+    }
+
+    fn try_execute(&mut self, cmd: MatchCommand) -> Result<(), RejectReason> {
+        match cmd {
+            CancelOrder { order_id, user_id } => {
+                let order = self.open[self.owned(order_id, user_id)?];
+                self.cancel(&order, UserRequest);
+                self.publish(order.side, order.price);
+                Ok(())
+            }
+            AmendOrder {
+                order_id,
+                user_id,
+                price,
+                qty,
+            } => self.amend(self.owned(order_id, user_id)?, price, qty),
+            PlaceLimit {
+                order_id: id,
+                user_id: user,
+                side,
+                price,
+                qty,
+                tif,
+                timestamp_ns,
+            } => {
+                self.record(id, timestamp_ns)?;
+                self.check_limit(price, qty)?;
+                let left = qty;
+                self.place(Open {
+                    id,
+                    user,
+                    side,
+                    price,
+                    qty,
+                    left,
+                    tif,
+                })
+            }
+            PlaceMarket {
+                order_id: id,
+                user_id: user,
+                side,
+                qty,
+                slippage_bps,
+                price_limit,
+                timestamp_ns,
+            } => {
+                self.record(id, timestamp_ns)?;
+                let price = self.protect(side, slippage_bps, price_limit, qty)?;
+                let (left, tif) = (qty, Ioc);
+                self.place(Open {
+                    id,
+                    user,
+                    side,
+                    price,
+                    qty,
+                    left,
+                    tif,
+                })
+            }
+        }
+    }
+
+    fn execute(&mut self, cmd: MatchCommand) -> (Option<RejectReason>, u32, u64) {
+        let before = self.events.len();
+        let reason = self.try_execute(cmd).err();
+        if let Some(reason) = reason {
+            let (order_id, user_id) = ids(cmd);
+            self.events.push(OrderRejected {
+                order_id,
+                user_id,
+                reason,
+            });
+        }
+        let new = self.events[before..].iter();
+        let trades = new.filter(|e| matches!(e, TradeExecuted { .. })).count();
+        (reason, trades as u32, self.events.len() as u64)
     }
 }
 
-fn split(events: &str) -> (Vec<&str>, Vec<&str>) {
-    let level = |e: &&str| e.starts_with("Ask") || e.starts_with("Bid");
-    let public = events.split(", ").filter_map(|e| match e {
-        e if level(&e) => Some(e),
-        e => e.strip_prefix("trade")?.split(' ').nth(2),
-    });
-    let private = events.split(", ").filter(|e| !level(e));
-    (private.collect(), public.collect())
+struct Market {
+    id: u32,
+    book: Reference,
+    rng: StdRng,
+    base: i64,
+    unit: u64,
+    clock: u64,
+    placed: Vec<MatchCommand>,
 }
 
-struct Step {
-    contract: u32,
-    cmd: MatchCommand,
-    events: Vec<MatchEvent>,
-}
-
-async fn submit(g: Group<'_>, steps: &[Step]) {
-    let check = async |step: &Step| {
-        let r = g.on(step.contract, step.cmd).await;
-        let rejection = match step.events[0] {
-            MatchEvent::OrderRejected { reason, .. } => Some(reason),
-            _ => None,
+impl Market {
+    fn new(id: u32, mut rng: StdRng) -> Self {
+        let (tick, big) = (rng.gen_range(1..=3), rng.gen_ratio(1, 4));
+        let (highest, unit) = (i64::MAX / tick * tick, u64::MAX / 21);
+        let (base, unit) = if big {
+            (highest - 5 * tick, unit)
+        } else {
+            (100 * tick, 1)
         };
-        let trades = step.events.iter().filter_map(trade).count() as u32;
-        let last_seq = step.events.last().unwrap().seq();
-        assert_eq!(
-            (r.rejection, r.trades_executed, r.last_seq),
-            (rejection, trades, last_seq),
-            "contract {} {:?}",
-            step.contract,
-            step.cmd
-        );
-    };
-    futures::future::join_all(steps.iter().map(check)).await;
+        let qty_step = if rng.r#gen() { 1 } else { 2 * unit };
+        let most = |rng: &mut StdRng| if rng.r#gen() { u64::MAX } else { 16 * unit };
+        let rules = ContractRules {
+            tick_size: tick,
+            qty_step,
+            min_qty: qty_step * rng.gen_range(1..=2),
+            max_limit_qty: most(&mut rng),
+            max_market_qty: most(&mut rng),
+            min_notional: rng.gen_range(0..=6) * base as u128 * u128::from(unit),
+            max_slippage_bps: rng.gen_range(200..=500),
+            max_fok_makers: rng.gen_range(1..=6),
+            max_open_orders_per_user: rng.gen_range(2..=5),
+            max_open_orders_by_user: [(1, 8), (2, 1)].into(),
+        };
+        assert!(rules.valid());
+        Self {
+            id,
+            book: Reference {
+                rules,
+                ..Default::default()
+            },
+            rng,
+            base,
+            unit,
+            clock: 1_000 * MINUTE,
+            placed: vec![],
+        }
+    }
+
+    fn price(&mut self) -> i64 {
+        let off = i64::from(self.rng.gen_ratio(1, 40));
+        self.base + self.rng.gen_range(-5..=4) * self.book.rules.tick_size + off
+    }
+
+    fn qty(&mut self) -> u64 {
+        let few = self.rng.gen_ratio(1, 40);
+        self.unit * self.rng.gen_range(if few { 0..=20 } else { 1..=10 }) + u64::from(few)
+    }
+
+    fn command(&mut self) -> MatchCommand {
+        let (price, qty) = (self.price(), self.qty());
+        let rng = &mut self.rng;
+        let stranger = u64::from(rng.gen_ratio(1, 10));
+        let recent = self.placed[self.placed.len().saturating_sub(60)..].choose(rng);
+        match (rng.gen_range(0..100), recent, self.book.open.choose(rng)) {
+            (0..18, Some(&cmd), _) => cancel(ids(cmd).0, ids(cmd).1 + stranger),
+            (18..24, Some(&cmd), _) => cmd,
+            (24..27, _, Some(o)) => at(self.clock, by_user(o.user, gtc(o.id, o.side, price, qty))),
+            (78.., _, Some(order)) => {
+                let price = if rng.r#gen() { order.price } else { price };
+                let qty = if rng.gen_ratio(1, 4) { order.qty } else { qty };
+                amend(order.id, order.user + stranger, price, qty)
+            }
+            (dice, ..) => {
+                self.clock += match rng.gen_range(0..60) {
+                    0 => MINUTE * rng.gen_range(1..=11),
+                    1 => MINUTE - self.clock % MINUTE - rng.gen_range(0..=1),
+                    _ => rng.gen_range(0..1_000_000_000),
+                };
+                let late = if rng.gen_ratio(1, 20) {
+                    rng.gen_range(9..=11)
+                } else {
+                    0
+                };
+                let id = self.placed.len() as u64 + 1;
+                let side = if rng.r#gen() { Bid } else { Ask };
+                let tif = [Gtc, Gtc, Gtc, Ioc, Fok, Fok, PostOnly];
+                let tif = *tif.choose(rng).unwrap();
+                let cap = rng.r#gen::<bool>().then_some(price);
+                let bps = rng.gen_range(0..=self.book.rules.max_slippage_bps + 9);
+                let cmd = match dice {
+                    ..36 => market(id, side, qty, bps, cap),
+                    _ => place(id, side, price, qty, tif),
+                };
+                let cmd = by_user(rng.gen_range(1..=8), cmd);
+                self.placed.push(at(self.clock - late * MINUTE, cmd));
+                self.placed[self.placed.len() - 1]
+            }
+        }
+    }
+
+    async fn trade(&mut self, g: Group<'_>, client: &Client, mq: &Mq) {
+        let mut feed = updates(client, self.id).await.unwrap();
+        let seen = self.book.updates.len();
+        for _ in 0..40 {
+            let count = self.rng.gen_range(1..=64);
+            let cmds: Vec<_> = (0..count).map(|_| self.command()).collect();
+            let replies = cmds.iter().map(|&cmd| g.on(self.id, cmd));
+            for (r, &cmd) in join_all(replies).await.iter().zip(&cmds) {
+                let reply = (r.reject_reason, r.trades, r.last_seq);
+                assert_eq!(reply, self.book.execute(cmd), "{} {cmd:?}", self.id);
+            }
+        }
+        let end = self.book.updates.len();
+        feed.until(end as u64).await;
+        let updates: Vec<_> = feed.items.iter().map(|u| u.kind).collect();
+        assert_eq!(updates, self.book.updates[seen..], "{}", self.id);
+        let depth = pull(client, self.id).await.unwrap();
+        let sides = [&depth.bids, &depth.asks];
+        assert_eq!(sides, [&self.book.levels(Bid), &self.book.levels(Ask)]);
+        if let (Some(bid), Some(ask)) = (depth.bids.first(), depth.asks.first()) {
+            assert!(bid.price < ask.price, "crossed book");
+        }
+        wait_until!(mq.of(self.id).len() == self.book.events.len());
+        let events: Vec<_> = mq.of(self.id).iter().map(|e| e.kind).collect();
+        assert_eq!(events, self.book.events, "{}", self.id);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_rule_holds_live_after_a_snapshot_and_after_a_restart() {
-    let (endpoint, _service) = s3::mock().await;
-    let net = Net::with(&endpoint);
-    let mq = MemoryDownstream::new();
-    let cases = cases();
-    let contracts: BTreeMap<_, _> = (1..).zip(cases.iter().map(|case| case.1.clone())).collect();
-    let mut models: BTreeMap<_, _> = contracts
-        .iter()
-        .map(|(&id, rules)| {
-            let book = OrderBook::with_rules(id, 64, rules.clone());
-            (id, (book, Placed::default()))
-        })
-        .collect();
-    let mut run = |contract: u32, cmd: MatchCommand| {
-        let (model, orders) = models.get_mut(&contract).unwrap();
-        let mut events = vec![];
-        model.public.events = Some(vec![]);
-        model.execute(cmd, &mut events);
-        orders.check(cmd, &events);
-        let public = model.public.events.take().unwrap();
-        let trades = public.iter().filter_map(|event| match *event {
-            PublicMarketEvent::Trade {
-                taker_side,
-                price,
-                qty,
-                ..
-            } => Some((taker_side, price, qty)),
-            _ => None,
-        });
-        assert!(trades.eq(events.iter().filter_map(trade)), "{cmd:?}");
-        let public: Vec<_> = public.into_iter().map(quote).collect();
-        let step = Step {
-            contract,
-            cmd,
-            events,
-        };
-        (step, public)
-    };
-    let (mut before, mut after, mut again) = (vec![], vec![], vec![]);
-    for (contract, (name, _, steps)) in (1..).zip(&cases) {
-        for (i, (cmd, events)) in steps.iter().enumerate() {
-            let (step, public) = run(contract, *cmd);
-            let (events, quotes) = split(events);
-            let actual: Vec<_> = step.events.iter().copied().map(describe).collect();
-            assert_eq!(actual, events, "{name}: {cmd:?}");
-            assert_eq!(public, quotes, "{name}: {cmd:?}");
-            let half = if i < steps.len() / 2 {
-                &mut before
-            } else {
-                &mut after
-            };
-            half.push(step);
+async fn random_orders_match_a_plain_reference_book_before_and_after_a_restart() {
+    let seed = std::env::var("MATCH_E2E_ORDERS_SEED").map(|s| s.parse().unwrap());
+    let seed: u64 = seed.unwrap_or_else(|_| rand::random());
+    println!("seed {seed}");
+    let mut rng = StdRng::seed_from_u64(seed);
+    let markets = (1..=MARKETS).map(|id| Market::new(id, StdRng::seed_from_u64(rng.r#gen())));
+    let mut markets: Vec<_> = markets.collect();
+    let rules = markets.iter().map(|m| (m.id, m.book.rules.clone()));
+    let net = Net::with(&s3::mock().await.0).listing(rules.collect());
+    let mq = Mq::new();
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
+    let (g, producer) = (group(&voter), group(&learner));
+    let client = dial(&learner).await;
+    for round in 0..2 {
+        join_all(markets.iter_mut().map(|m| m.trade(g, &client, &mq))).await;
+        g.settle(std::slice::from_ref(&learner)).await;
+        if round == 0 {
+            producer.publish_to(g, g.watermark()).await;
         }
-        again.extend(steps.iter().map(|(cmd, _)| run(contract, *cmd).0));
     }
-
-    let configure = |opts: &mut GroupOptions| {
-        opts.contracts = contracts.clone();
-        opts.snapshot_schedule = None;
-    };
-    let nodes = net.start(PAIR, configure, |_| mq.clone()).await;
-    let [g, learner] = groups(&nodes);
-    submit(g, &before).await;
-    g.settle(&nodes).await;
-    learner.publish_to(g, g.watermark()).await;
-    submit(g, &after).await;
-    g.settle(&nodes).await;
     let hash = g.hash();
-    let [voter, learner] = nodes;
     stop([voter, learner]).await;
-
-    let mut opts = net.opts(Voter);
-    configure(&mut opts);
-    let voter = open(1, opts, mq.clone()).await;
+    let voter = net.join(1, net.opts(Voter), mq.clone()).await;
+    let learner = net.join(2, net.opts(SnapshotLearner), mq.clone()).await;
     let g = group(&voter);
     g.leads().await;
-    assert_eq!(g.hash(), hash);
-    submit(g, &again).await;
-    wait_until!(g.pending() == 0);
-    let mut expected = BTreeMap::<u32, Vec<MatchEvent>>::new();
-    for step in before.into_iter().chain(after).chain(again) {
-        expected
-            .entry(step.contract)
-            .or_default()
-            .extend(step.events);
+    assert_eq!((g.hash(), group(&learner).hash()), (hash, hash));
+    let client = dial(&learner).await;
+    join_all(markets.iter_mut().map(|m| m.trade(g, &client, &mq))).await;
+
+    let events = markets.iter().flat_map(|m| &m.book.events);
+    let reason = |e: &EventKind| match e {
+        OrderRejected { reason, .. } => format!("{reason:?}"),
+        OrderCanceled { reason, .. } => format!("cancel {reason:?}"),
+        _ => String::new(),
+    };
+    let reasons: BTreeSet<_> = events.map(reason).collect();
+    assert_eq!(reasons.len(), 18, "{reasons:?}");
+    finish([voter, learner], &mq).await;
+}
+
+#[tokio::test]
+async fn one_example_of_every_rule() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let [n] = net.start([Voter], plain, |_| mq.clone()).await;
+    let steps = [
+        (gtc(1, Ask, 1100, 10), "accept 1 10"),
+        (gtc(2, Ask, 1000, 5), "accept 2 5"),
+        (gtc(3, Ask, 1000, 7), "accept 3 7"),
+        (
+            place(4, Bid, 1000, 5, PostOnly),
+            "reject 4 PostOnlyWouldCross",
+        ),
+        (
+            place(5, Bid, 1050, 15, Fok),
+            "reject 5 FokInsufficientLiquidity",
+        ),
+        (
+            gtc(6, Bid, 1100, 8),
+            "trade 6x2 5@1000 left 0, trade 6x3 3@1000 left 4",
+        ),
+        (gtc(6, Bid, 1100, 8), "reject 6 DuplicateOrderId"),
+        (cancel(3, 9), "reject 3 Unauthorized"),
+        (cancel(3, 3), "cancel 3 4 UserRequest"),
+        (cancel(3, 3), "reject 3 OrderNotFound"),
+        (place(7, Bid, 1050, 1, Ioc), "cancel 7 1 IocRemainder"),
+        (gtc(8, Ask, 1000, 10), "accept 8 10"),
+        (
+            market(9, Bid, 15, 999, None),
+            "trade 9x8 10@1000 left 0, cancel 9 5 IocRemainder",
+        ),
+        (
+            market(10, Bid, 1, 0, Some(1099)),
+            "cancel 10 1 IocRemainder",
+        ),
+        (
+            by_user(1, gtc(11, Bid, 1100, 2)),
+            "cancel 1 10 SelfTradePrevention, accept 11 2",
+        ),
+        (gtc(12, Bid, 1100, 6), "accept 12 6"),
+        (gtc(13, Bid, 1100, 3), "accept 13 3"),
+        (amend(12, 12, 1100, 5), "amend 12 5@1100 left 5"),
+        (
+            gtc(14, Ask, 1100, 3),
+            "trade 14x11 2@1100 left 0, trade 14x12 1@1100 left 4",
+        ),
+        (amend(12, 12, 1100, 6), "amend 12 6@1100 left 5"),
+        (
+            gtc(15, Ask, 1100, 4),
+            "trade 15x13 3@1100 left 0, trade 15x12 1@1100 left 4",
+        ),
+        (amend(12, 12, 1100, 2), "cancel 12 4 UserRequest"),
+        (gtc(16, Ask, 50, 1), "accept 16 1"),
+        (gtc(17, Bid, 40, 2), "accept 17 2"),
+        (
+            amend(17, 17, 50, 2),
+            "amend 17 2@50 left 2, trade 17x16 1@50 left 0",
+        ),
+        (
+            market(18, Ask, 1, 10_000, None),
+            "reject 18 InvalidSlippage",
+        ),
+    ];
+    let mut done = 0;
+    for (cmd, expected) in steps {
+        let last = group(&n).on(1, cmd).await.last_seq as usize;
+        wait_until!(mq.trail().len() == last);
+        assert_eq!(mq.trail()[done..].join(", "), expected, "{cmd:?}");
+        done = last;
     }
-    let expected: Vec<_> = expected.into_values().flatten().collect();
-    assert_eq!(delivered(&mq), expected);
-    finish([voter], &mq).await;
+    finish([n], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn default_limits_allow_sweeps_of_more_than_a_thousand_makers() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let nodes = net.start(PAIR, plain, |_| mq.clone()).await;
-    let [g, f] = groups(&nodes);
-    let rules = g.state_machine.rules(1).unwrap();
-    assert_eq!(
-        (rules.max_fok_makers, rules.max_open_orders_per_user),
-        (1000, 500)
-    );
-    let fill = async |base: u64| {
-        let asks = (1..=1001).map(|i| {
-            let ask = by_user(1 + (i - 1) / 500, gtc(base + i, Ask, i as i64, 1));
-            g.check(ask, None, 0)
-        });
-        futures::future::join_all(asks).await;
-        let full = by_user(1, order(base + 1002, Ask));
-        g.check(full, Some(OpenOrderLimitExceeded), 0).await;
-    };
-    let take = |id, price, qty, tif| place(id, Bid, price, qty, tif);
-    fill(0).await;
-    for (cmd, reason) in [
-        (take(5001, 1000, 1001, Fok), FokInsufficientLiquidity),
-        (take(5002, 1001, 1001, Fok), MakerLimitExceeded),
-    ] {
-        g.check(cmd, Some(reason), 0).await;
-        assert_eq!(g.active(), 1001);
-    }
-    g.check(take(5003, 1001, 1000, Fok), None, 1000).await;
-    g.check(take(5004, 1001, 1, Fok), None, 1).await;
-    fill(2000).await;
-    g.check(take(5005, 1001, 1001, Gtc), None, 1001).await;
-    g.settle(&nodes).await;
-    assert_eq!(f.active(), 0);
-    finish(nodes, &mq).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recycled_counters_isolate_returning_and_new_users_after_a_sweep() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let limit = |opts: &mut GroupOptions| {
-        opts.contracts = [(1, rules(|r| r.max_open_orders_per_user = 2))].into();
-    };
-    let nodes = net.start(PAIR, limit, |_| mq.clone()).await;
-    let [g, f] = groups(&nodes);
-    let full = Some(OpenOrderLimitExceeded);
-    let ask = |id, user| by_user(user, order(id, Ask));
-    let owner = |i: u64| i.wrapping_mul(u64::MAX);
-    for i in 0..80 {
-        g.check(ask(i + 1, owner(i % 64)), None, 0).await;
-    }
-    let sweep = by_user(7, place(81, Bid, 100, 64, Fok));
-    g.check(sweep, None, 64).await;
-    for i in 0..16 {
-        let (kept, returning, fresh) = (owner(i), owner(16 + i), owner(64 + i));
-        let id = 100 + i * 10;
-        for (cmd, rejection) in [
-            (ask(id, returning), None),
-            (ask(id + 1, fresh), None),
-            (ask(id + 2, kept), None),
-            (ask(id + 3, kept), full),
-            (ask(id + 4, returning), None),
-            (ask(id + 5, returning), full),
-            (cancel(id + 1, fresh), None),
-            (ask(id + 6, fresh), None),
-            (ask(id + 7, fresh), None),
-            (ask(id + 8, fresh), full),
-        ] {
-            g.check(cmd, rejection, 0).await;
-        }
-    }
-    let sweep = by_user(7, place(300, Bid, 100, 96, Ioc));
-    g.check(sweep, None, 96).await;
-    g.settle(&nodes).await;
-    assert_eq!(f.active(), 0);
-    finish(nodes, &mq).await;
+    let (net, mq) = (Net::new(), Mq::new());
+    let [n] = net.start([Voter], plain, |_| mq.clone()).await;
+    let g = group(&n);
+    let asks = (0..1001).map(|i| g.check(by_user(i / 500, gtc(i, Ask, 1, 1)), None, 0));
+    join_all(asks).await;
+    let one_more = by_user(1, order(2000, Ask));
+    g.check(one_more, Some(OpenOrderLimitExceeded), 0).await;
+    let all = |id, tif| place(id, Bid, 1, 1001, tif);
+    g.check(all(5001, Fok), Some(MakerLimitExceeded), 0).await;
+    g.check(all(5002, Gtc), None, 1001).await;
+    assert_eq!(g.active(), 0);
+    finish([n], &mq).await;
 }

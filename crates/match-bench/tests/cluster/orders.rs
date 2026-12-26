@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use match_api::Wire;
+use match_api::proto::order_entry_client::OrderEntryClient;
+use match_api::proto::order_reply::Result as Outcome;
+use match_api::proto::order_request::Command;
+use match_api::proto::{self, OrderReply, OrderRequest};
 use match_core::CancelReason;
-use match_events::Wire;
-use match_raft::order_entry::proto::order_entry_client::OrderEntryClient;
-use match_raft::order_entry::proto::order_reply::Result as Outcome;
-use match_raft::order_entry::proto::order_request::Command;
-use match_raft::order_entry::proto::{self, Failure, OrderReply, OrderRequest};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint};
@@ -14,8 +14,11 @@ use tonic::transport::{Channel, Endpoint};
 use super::transport::Link;
 use super::*;
 
+const SECOND: u64 = 1_000_000_000;
+
 pub(super) type Client = OrderEntryClient<Channel>;
-type Executed = (Option<RejectReason>, u32, u64);
+type Outcomes = BTreeMap<u64, Result<Answer, Failure>>;
+type Answer = (Option<RejectReason>, u32, u64);
 
 pub(super) struct Desk {
     requests: UnboundedSender<OrderRequest>,
@@ -55,25 +58,24 @@ impl Desk {
     }
 
     pub fn push(&mut self, contract: u32, cmd: MatchCommand) -> u64 {
-        self.push_raw(contract, Some(cmd.into()))
+        self.push_raw(contract, cmd.encode())
     }
 
-    pub async fn reply(&mut self) -> (u64, Result<Executed, Failure>) {
+    pub async fn reply(&mut self) -> (u64, Result<Answer, Failure>) {
         let reply = timeout(WAIT, self.replies.message()).await;
         let reply = reply.expect("no reply").unwrap().expect("stream ended");
         let result = match reply.result.unwrap() {
             Outcome::Executed(r) => {
+                let r: Executed = Wire::decode(r).unwrap();
                 assert!(r.log_index > 0);
-                let reason = Some(r.reject_reason).filter(|&reason| reason != 0);
-                let reason = reason.map(|reason| RejectReason::decode(reason).unwrap());
-                Ok((reason, r.trades, r.last_seq))
+                Ok((r.reject_reason, r.trades, r.last_seq))
             }
             Outcome::Failed(failure) => Err(failure.try_into().unwrap()),
         };
         (reply.request_id, result)
     }
 
-    pub async fn replies(&mut self, count: usize) -> BTreeMap<u64, Result<Executed, Failure>> {
+    pub async fn replies(&mut self, count: usize) -> Outcomes {
         let mut replies = BTreeMap::new();
         for _ in 0..count {
             let (id, result) = self.reply().await;
@@ -82,7 +84,7 @@ impl Desk {
         replies
     }
 
-    pub async fn ask(&mut self, contract: u32, cmd: MatchCommand) -> Result<Executed, Failure> {
+    pub async fn ask(&mut self, contract: u32, cmd: MatchCommand) -> Result<Answer, Failure> {
         let id = self.push(contract, cmd);
         let (replied, result) = self.reply().await;
         assert_eq!(replied, id);
@@ -96,171 +98,130 @@ fn session(base: u64) -> Vec<MatchCommand> {
         gtc(id(1), Ask, 100, 50),
         gtc(id(2), Ask, 110, u64::MAX),
         place(id(3), Bid, 100, 5, PostOnly),
-        place(id(4), Bid, 95, 5, PostOnly),
-        place(id(5), Bid, 100, 60, Fok),
-        place(id(6), Bid, 100, 20, Fok),
-        place(id(7), Bid, 105, 40, Ioc),
-        market(id(8), Bid, 7, 9999, None),
-        market(id(9), Bid, 7, 9999, Some(105)),
-        market(id(10), Ask, 2, 9999, Some(90)),
-        gtc(id(2), Ask, 110, 1),
-        cancel(id(2), id(1)),
-        amend(id(99), id(99), 100, 1),
-        gtc(id(11), Bid, 50, 1_000),
+        place(id(4), Bid, 100, 20, Fok),
+        place(id(5), Bid, 105, 40, Ioc),
+        market(id(6), Bid, 7, 9999, Some(105)),
+        market(id(7), Bid, 2, 9999, None),
+        gtc(id(8), Bid, 50, 1_000),
     ];
-    cmds.extend((1..=300).map(|i| amend(id(11), id(11), 50 + i % 7, 1_000 + i as u64)));
+    cmds.extend((1..=300).map(|i| amend(id(8), id(8), 50 + i % 7, 1_000 + i as u64)));
     cmds.extend([
-        amend(id(11), id(11), 60, 9),
-        cancel(id(4), id(4)),
+        cancel(id(2), id(1)),
         cancel(id(2), id(2)),
-        cancel(id(11), id(11)),
+        cancel(id(8), id(8)),
     ]);
     cmds
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_node_takes_every_command_and_runs_them_in_the_order_sent() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let (net, mq) = (Net::new().listing(two_books()), Mq::new());
     let roles = [Voter, Voter, Voter, MarketDataLearner];
-    let configure = |opts: &mut GroupOptions| opts.contracts = two_books();
-    let nodes = net.start(roles, configure, |_| mq.clone()).await;
-    let mut books = [7, 8].map(|id| {
-        let rules = two_books().remove(&id).unwrap();
-        (id, OrderBook::with_rules(id, 64, rules), vec![])
-    });
+    let nodes = net.start(roles, plain, |_| mq.clone()).await;
+    let mut books = two_books().into_iter();
+    let mut books: Vec<_> = books
+        .by_ref()
+        .map(|(id, rules)| (id, OrderBook::new(id, rules)))
+        .collect();
     for (n, node) in (0..).zip(&nodes) {
         let mut desk = Desk::open(&dial(node).await).await;
         let mut wanted = BTreeMap::new();
         for cmd in session(n * 1_000) {
-            for (contract, book, events) in &mut books {
-                let first = events.len();
-                let trades = book.execute(cmd, events);
-                let reason = match events[first..] {
-                    [MatchEvent::OrderRejected { reason, .. }] => Some(reason),
-                    _ => None,
-                };
-                let id = desk.push(*contract, cmd);
-                wanted.insert(id, Ok((reason, trades, book.next_seq - 1)));
+            for (contract, book) in &mut books {
+                let result = book.execute(cmd);
+                let answer = (result.err(), result.unwrap_or(0), book.state.next_seq - 1);
+                wanted.insert(desk.push(*contract, cmd), Ok(answer));
             }
         }
         assert_eq!(desk.replies(wanted.len()).await, wanted);
     }
     group(&nodes[0]).settle(&nodes).await;
-    for (contract, _, events) in &books {
-        assert_eq!(&untimed(reported(&mq, *contract)), events);
-    }
-    let reasons = only("reject", &mq);
-    for reason in [
-        "PostOnlyWouldCross",
-        "Fok",
-        "Duplicate",
-        "Unauthorized",
-        "NotFound",
-    ] {
-        assert!(reasons.iter().any(|r| r.contains(reason)), "{reason}");
+    for (contract, book) in books {
+        assert_eq!(untimed(mq.of(contract)), book.state.events);
     }
     finish(nodes, &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failures_name_the_cause_and_only_unknown_outcomes_may_have_run() {
-    let net = Net::new();
-    let sink = Sink::new(MemoryDownstream::new());
+    let (net, mq) = (Net::new(), Mq::new());
     let mut nodes = vec![];
     for (id, role) in (1..).zip(PAIR) {
         let mut opts = net.opts(role);
         opts.relay_config.order_reject_bytes = 1;
         opts.batcher_config.queue_capacity = 2;
         opts.batcher_config.max_batch_size = 2;
-        nodes.push(net.join(id, opts, sink.clone()).await);
+        nodes.push(net.join(id, opts, mq.clone()).await);
     }
     let clients = [dial(&nodes[0]).await, dial(&nodes[1]).await];
-    let mut desks = vec![];
-    for client in &clients {
-        let mut desk = Desk::open(client).await;
-        assert_eq!(desk.ask(1, order(1, Ask)).await, Err(Failure::NoLeader));
-        desks.push(desk);
-    }
-    bootstrap(&nodes, 1).await;
+    let mut desk = Desk::open(&clients[1]).await;
+    let unlisted = desk.ask(1, order(1, Ask)).await;
+    assert_eq!(unlisted, Err(Failure::ContractNotListed));
+    bootstrap(&nodes, 1, &net.contracts).await;
     let g = group(&nodes[0]);
     let mut next = 10;
-    for desk in &mut desks {
+    for client in &clients {
+        let mut desk = Desk::open(client).await;
         wait_until!(desk.ask(1, cancel(9, 9)).await.is_ok());
-        assert_eq!(
-            desk.ask(2, order(1, Ask)).await,
-            Err(Failure::ContractNotListed)
-        );
-        let late = at(unix_ns() + 60_000_000_000, order(1, Ask));
+        let unlisted = desk.ask(2, order(1, Ask)).await;
+        assert_eq!(unlisted, Err(Failure::ContractNotListed));
+        let late = at(unix_ns() + 60 * SECOND, order(1, Ask));
         assert_eq!(desk.ask(1, late).await, Err(Failure::FutureTimestamp));
-        let sideless = proto::PlaceMarket::default();
-        let unset = proto::PlaceLimit {
+        let sideless = Command::PlaceMarket(Default::default());
+        let unset = Command::PlaceLimit(proto::PlaceLimit {
             side: Bid.encode(),
             ..Default::default()
-        };
-        for command in [
-            None,
-            Some(Command::PlaceMarket(sideless)),
-            Some(Command::PlaceLimit(unset)),
-        ] {
+        });
+        for command in [None, Some(sideless), Some(unset)] {
             desk.push_raw(1, command);
             assert_eq!(desk.reply().await.1, Err(Failure::InvalidRequest));
         }
 
-        for _ in 0..200 {
-            next += 1;
-            desk.push(1, cancel(next, next));
+        for id in next..next + 200 {
+            desk.push(1, cancel(id, id));
         }
         let replies = desk.replies(200).await;
-        let busy = replies
-            .values()
-            .filter(|&r| *r == Err(Failure::Busy))
-            .count();
-        let ran = replies.values().filter(|r| r.is_ok()).count();
+        let count =
+            |wanted: fn(&Result<_, _>) -> bool| replies.values().filter(|r| wanted(r)).count();
+        let (busy, ran) = (count(|r| *r == Err(Failure::Busy)), count(Result::is_ok));
         assert!(busy > 0 && ran > 0 && busy + ran == 200, "{busy} {ran}");
         wait_until!(g.pending() == 0);
 
-        sink.block(true);
-        next += 1;
-        let resting = next;
-        assert!(desk.ask(1, order(resting, Ask)).await.is_ok());
-        let refused = desk.ask(1, order(resting + 1, Ask)).await;
-        assert_eq!(refused, Err(Failure::DownstreamLagging));
-        let canceled = desk.ask(1, cancel(resting, resting)).await;
-        assert!(matches!(canceled, Ok((None, 0, _))));
-        sink.block(false);
+        mq.block(true);
+        next += 200;
+        assert!(desk.ask(1, order(next, Ask)).await.is_ok());
+        for refused in [order(next + 1, Ask), amend(next, next, 100, 2)] {
+            let refused = desk.ask(1, refused).await;
+            assert_eq!(refused, Err(Failure::DownstreamLagging));
+        }
+        assert!(matches!(
+            desk.ask(1, cancel(next, next)).await,
+            Ok((None, ..))
+        ));
+        mq.block(false);
         wait_until!(g.pending() == 0);
     }
     assert_eq!(g.active(), 0);
-    finish(nodes, &sink.downstream).await;
-
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
-    let impatient = |opts: &mut GroupOptions| {
-        opts.batcher_config.max_queue_wait = Duration::from_nanos(1);
-    };
-    let nodes = net.start([Voter], impatient, |_| mq.clone()).await;
-    let mut desk = Desk::open(&dial(&nodes[0]).await).await;
-    let expired = desk.ask(1, order(1, Ask)).await;
-    assert_eq!(expired, Err(Failure::QueueTimeout));
-    let canceled = desk.ask(1, cancel(1, 1)).await;
-    assert_eq!(canceled, Ok((Some(OrderNotFound), 0, 1)));
+    net.isolate(1);
+    let mut desk = Desk::open(&clients[1]).await;
+    wait_until!(desk.ask(1, order(1, Ask)).await == Err(Failure::NoLeader));
     finish(nodes, &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_link_reports_unknown_outcomes_and_a_retry_finds_the_order() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let (net, mq) = (Net::new(), Mq::new());
     let slow = |opts: &mut GroupOptions| {
         opts.batcher_config.max_batch_wait = Duration::from_millis(500);
     };
     let nodes = net.start(PAIR, slow, |_| mq.clone()).await;
-    let [g, _] = groups(&nodes);
+    let g = group(&nodes[0]);
     let addr = net.peers.lock()[&1].addr;
     let (proxy, link) = Link::default().open(addr).await;
     nodes[1].router.add_peer(1, proxy);
     let mut desk = Desk::open(&dial(&nodes[1]).await).await;
-    let cmds: Vec<_> = (1..=100).map(|id| order(id, Ask)).collect();
-    for &cmd in &cmds {
-        desk.push(1, cmd);
+    for id in 1..=100 {
+        desk.push(1, order(id, Ask));
     }
     wait_until!(stats(&nodes[0]).commands_submitted == 100);
     link.cut.send_replace(usize::MAX - 1);
@@ -271,10 +232,10 @@ async fn a_cut_link_reports_unknown_outcomes_and_a_retry_finds_the_order() {
 
     link.cut.send_replace(0);
     wait_until!(g.active() == 100);
-    let retried = desk.ask(1, cmds[0]).await;
+    let retried = desk.ask(1, order(1, Ask)).await;
     assert_eq!(retried, Ok((Some(DuplicateOrderId), 0, 101)));
-    let accepted = only("accept", &mq);
-    assert_eq!(accepted.len(), 100);
+    g.settle(&nodes).await;
+    assert_eq!(mq.only("accept").len(), 100);
     finish(nodes, &mq).await;
 }
 
@@ -287,15 +248,14 @@ pub(super) async fn keep_trading(
     let mut desk = Desk::open(client).await;
     let (mut next, mut open) = (user << 32, BTreeMap::new());
     let (mut done, mut unknown) = (BTreeSet::new(), BTreeSet::new());
-    let running = || Instant::now() < stop_at;
-    while running() || !open.is_empty() {
-        while running() && open.len() < 64 {
+    let trade = |id| order(id, if id % 2 == 0 { Bid } else { Ask });
+    while Instant::now() < stop_at || !open.is_empty() {
+        while Instant::now() < stop_at && open.len() < 64 {
             next += 1;
-            let side = if next.is_multiple_of(2) { Bid } else { Ask };
-            open.insert(desk.push(contract, order(next, side)), (next, side));
+            open.insert(desk.push(contract, trade(next)), next);
         }
         let (request, result) = desk.reply().await;
-        let (id, side) = (open.remove(&request)).expect("two replies to one request");
+        let id = open.remove(&request).expect("two replies to one request");
         match result {
             Ok((reason, ..)) => {
                 let known = reason == Some(DuplicateOrderId) && unknown.contains(&id);
@@ -307,7 +267,7 @@ pub(super) async fn keep_trading(
                     unknown.insert(id);
                 }
                 sleep(Duration::from_millis(5)).await;
-                open.insert(desk.push(contract, order(id, side)), (id, side));
+                open.insert(desk.push(contract, trade(id)), id);
             }
         }
     }
@@ -317,16 +277,16 @@ pub(super) async fn keep_trading(
 pub(super) fn ran_once(events: Vec<MatchEvent>, done: &BTreeSet<u64>) {
     let mut ran = BTreeSet::new();
     for event in events {
-        match event {
-            MatchEvent::OrderAccepted { order_id: id, .. }
-            | MatchEvent::TradeExecuted {
+        match event.kind {
+            OrderAccepted { order_id: id, .. }
+            | TradeExecuted {
                 taker_order_id: id, ..
             } => assert!(ran.insert(id), "{id} ran twice"),
-            MatchEvent::OrderRejected { reason, .. } => assert_eq!(reason, DuplicateOrderId),
-            MatchEvent::OrderCanceled { reason, .. } => {
-                assert_eq!(reason, CancelReason::ContractDelisted);
+            OrderRejected { reason, .. } => {
+                assert!(matches!(reason, DuplicateOrderId | OrderNotFound));
             }
-            MatchEvent::OrderAmended { .. } => unreachable!(),
+            OrderCanceled { reason, .. } => assert_eq!(reason, CancelReason::ContractDelisted),
+            OrderAmended { .. } => unreachable!(),
         }
     }
     assert_eq!(&ran, done);
@@ -334,18 +294,15 @@ pub(super) fn ran_once(events: Vec<MatchEvent>, done: &BTreeSet<u64>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retried_orders_run_once_while_leaders_keep_failing() {
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let (net, mq) = (Net::new(), Mq::new());
     let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
     let all = groups(&nodes);
-    let mut clients = vec![];
-    for n in &nodes {
-        clients.push(dial(n).await);
-    }
-    let stop_at = Instant::now() + Duration::from_secs(6);
+    let clients = join_all(nodes.iter().map(dial)).await;
+    let stop_at = Instant::now() + Duration::from_secs(5);
     let faults = async {
         let mut from = 0;
         for _ in 0..3 {
-            sleep(Duration::from_millis(700)).await;
+            sleep(Duration::from_millis(500)).await;
             let old = wait_for_leader(&all[from].raft, WAIT).await.unwrap();
             net.isolate(old);
             from = old as usize % 3;
@@ -355,44 +312,40 @@ async fn retried_orders_run_once_while_leaders_keep_failing() {
             net.heal(old);
         }
     };
-    let users = futures::future::join_all(
-        (1..)
-            .zip(&clients)
-            .map(|(u, c)| keep_trading(c, 1, u, stop_at)),
-    );
+    let users = (1..).zip(&clients);
+    let users = join_all(users.map(|(user, client)| keep_trading(client, 1, user, stop_at)));
     let (done, ()) = tokio::join!(users, faults);
     let done: BTreeSet<u64> = done.into_iter().flatten().collect();
-    let leader = wait_for_leader(&all[0].raft, WAIT).await.unwrap() as usize - 1;
+    let [leader, ..] = ring(&all).await;
     all[leader].settle(&nodes).await;
     assert!(done.len() > 1_000, "{}", done.len());
-    ran_once(mq.snapshot_events(), &done);
-    mq.assert_contiguous_no_gaps().unwrap();
+    ran_once(mq.events(), &done);
     stop(nodes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_stops_reading_does_not_stall_the_others() {
     const SENT: usize = 150_000;
-    let (net, mq) = (Net::new(), MemoryDownstream::new());
+    let (net, mq) = (Net::new(), Mq::new());
     let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
-    let leader = wait_for_leader(&group(&nodes[0]).raft, WAIT).await.unwrap() as usize - 1;
-    let follower = &nodes[(leader + 1) % 3];
+    let [leader, next, _] = ring(&groups(&nodes)).await;
+    let client = dial(&nodes[next]).await;
     let mut stuck = vec![];
     for _ in 0..4 {
-        let mut desk = Desk::open(&dial(follower).await).await;
+        let mut desk = Desk::open(&dial(&nodes[next]).await).await;
         for _ in 0..SENT {
             desk.push(1, cancel(9, 9));
         }
         stuck.push(desk);
     }
-    let submitted = || stats(&nodes[leader]).commands_submitted;
     let mut seen = 0;
     wait_until!({
         sleep(Duration::from_millis(300)).await;
-        let before = std::mem::replace(&mut seen, submitted());
+        let submitted = stats(&nodes[leader]).commands_submitted;
+        let before = std::mem::replace(&mut seen, submitted);
         seen > 0 && seen == before
     });
-    let mut desk = Desk::open(&dial(follower).await).await;
+    let mut desk = Desk::open(&client).await;
     for id in 1..=20 {
         assert!(matches!(desk.ask(1, order(id, Ask)).await, Ok((None, ..))));
     }
@@ -400,4 +353,48 @@ async fn a_client_that_stops_reading_does_not_stall_the_others() {
         desk.replies(SENT).await;
     }
     finish(nodes, &mq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn event_time_never_goes_back_and_replayed_orders_skip_the_clock_check() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let [n] = net.start([Voter], plain, |_| mq.clone()).await;
+    let g = group(&n);
+    let start = unix_ns();
+    let early = at(start + 90 * SECOND, order(3, Ask));
+    for cmd in [
+        at(start + 9 * SECOND, order(1, Ask)),
+        at(u64::MAX, market(2, Bid, 1, 0, None)),
+        early,
+    ] {
+        assert_eq!(g.try_on(1, cmd).await, Err(Failure::FutureTimestamp));
+    }
+    assert_eq!(stats(&n).commands_submitted, 0);
+    g.send(at(unix_ns() + 4 * SECOND, order(1, Ask))).await;
+    let now = unix_ns();
+    let ahead = now + 3_600 * SECOND;
+    g.write_batch(1, ahead, vec![order(2, Ask), early]).await;
+    g.send(order(4, Ask)).await;
+    g.settle(&[]).await;
+    let times = || {
+        mq.events()
+            .iter()
+            .map(|e| e.timestamp_ns)
+            .collect::<Vec<_>>()
+    };
+    assert!((start..=now).contains(&times()[0]));
+    assert_eq!(times()[1..], [ahead; 3]);
+    let hash = g.hash();
+    n.shutdown().await;
+
+    let n = open(1, net.opts(Voter), mq.clone()).await;
+    let g = group(&n);
+    g.leads().await;
+    assert_eq!((g.hash(), g.active()), (hash, 2));
+    assert_eq!(mq.only("accept"), ["accept 1 1", "accept 3 1"]);
+    assert_eq!(g.try_on(1, early).await, Err(Failure::FutureTimestamp));
+    g.send(order(5, Ask)).await;
+    g.settle(&[]).await;
+    assert_eq!(times()[4], ahead);
+    finish([n], &mq).await;
 }

@@ -1,16 +1,19 @@
 [package]
-name = "match-events"
+name = "match-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 bytes.workspace = true
 match-core.workspace = true
 prost.workspace = true
-thiserror.workspace = true
+serde.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
 
 [build-dependencies]
-prost-build.workspace = true
 protox.workspace = true
+tonic-prost-build.workspace = true
