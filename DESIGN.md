@@ -8,9 +8,11 @@ See the [README](./README.md) for how to run it and the [benchmarks](./BENCHMARK
 
 ```mermaid
 flowchart TB
-    Client["External gateway"] -->|submit by contract_id| L
+    Client["External gateway"] -->|orders over gRPC, any node| F
+    Client -->|orders over gRPC| L
     subgraph GROUP["One Raft group"]
         L["Leader"] -->|replicate the log| F["Voting Follower × 2"]
+        F -->|forward orders| L
         L -.->|replicate, no quorum vote| S["Snapshot Learner"]
         L -.->|replicate, no quorum vote| M["Market Data Learner"]
     end
@@ -22,11 +24,38 @@ flowchart TB
     S3 -.-> F
 ```
 
-- **External gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, amends, cancels and delivery, and refuses commands with unknown fields.
+- **External gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, amends, cancels and delivery. gRPC ignores fields that are not in the protocol, so the gateway must not rely on them.
 - **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. The state machine therefore never reads the local clock, uses floating point, iterates over a hash map or depends on runtime configuration.
 - **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space. If the partition of one contract is down, the watermark of the whole group stops, so use separate groups for isolation.
-- **Config digest**　Computed from the group ID and the trading rules, and carried by every log entry, every snapshot and `group.meta`. A mismatch stops the group. Any code change that alters matching results must raise `GROUP_CONFIG_VERSION`.
-- **Membership checks**　`bootstrap_group` and `change_membership` check the node ID, digest and voting eligibility of the peers, the underlying OpenRaft handle does not. Learners cannot become voters.
+- **Config digest**　Computed from the group ID and the initial contracts in `GroupOptions.contracts`, and carried by every log entry, every snapshot and `group.meta`. A mismatch stops the group. Any code change that alters matching results must raise `GROUP_CONFIG_VERSION`.
+- **Membership checks**　`bootstrap_group`, `add_learners` and `change_membership` check the node ID, digest and voting eligibility of the peers, the underlying OpenRaft handle does not. Learners cannot become voters, and a node that already belongs to a cluster cannot be initialized again.
+
+### Order entry
+
+The gateway places, amends and cancels orders through the gRPC service `OrderEntry`, see [order_entry.proto](./crates/match-raft/proto/order_entry.proto). It only fills in `contract_id` and does not need to know the group or the leader. A node that leads the group handles the request, any other node forwards it to the leader.
+
+`Submit` is a bidirectional stream. Requests for one contract on one stream run in the order they were sent. Every request gets exactly one reply, possibly out of order and matched by `request_id`, so do not reuse an ID that is still unanswered. A stream can have 8,192 unanswered requests. At the limit it is no longer read, which affects only that stream. During a failover only some of the requests already sent may run, and their order is no longer guaranteed.
+
+| Reply | Executed | What the gateway does |
+|---|---|---|
+| `Executed` | Yes | A nonzero `reject_reason` means a business rule refused it |
+| `OUTCOME_UNKNOWN`, or no reply when the stream breaks | **Not certain** | Follow [when the outcome is unknown](#order-time-and-deduplication) |
+| `NO_LEADER`, `BUSY`, `QUEUE_TIMEOUT`, `DOWNSTREAM_LAGGING` | No | Send it again unchanged later |
+| `CONTRACT_NOT_LISTED` | No | Not listed, delisted, or this node is a few milliseconds behind |
+| `INVALID_REQUEST`, `FUTURE_TIMESTAMP` | No | Fix it first |
+
+The engine never retries by itself, which would reorder the commands of a user. A node only knows the groups it hosts and also returns `CONTRACT_NOT_LISTED` for a contract elsewhere, so connect to a node that hosts the contract.
+
+### Listing and delisting
+
+`ListContract` and `DelistContract` belong to the same service and can also go to any node. Each is one Raft log entry that takes effect at the same position on every replica, without a restart. Both are safe to send again, and repeating them gives the same result.
+
+- **Listing**　Carries the contract ID and the trading rules. Without `group_id` a known contract stays in its group and a new one goes to the lowest group on that node. Rules that differ from the current ones return `ALREADY_EXISTS`. To change them, delist and list again.
+- **Delisting**　Stops new orders and cancels every resting order, with one cancel event of reason `ContractDelisted` each. `last_seq` in the reply is the number of the last event, so a consumer that has processed it knows the book is empty. Orders still in the queue are rejected with the reason of the same name.
+- **Listing again**　`seq`, the market data numbers and the order IDs of the last 10 minutes continue, so consumers need no reset.
+- **One group per contract**　Do not list a contract in two groups at the same time. Moving a contract to another group is not supported yet.
+
+A delisting completes within one log entry, and the other contracts of the group wait for it. Canceling 100,000 orders takes about 3 ms, a million about 0.1 s.
 
 ### Batching
 
@@ -66,7 +95,7 @@ By default everything goes to one topic, which the gateway and the candle servic
 - **Gaps**　With one report topic `seq` is contiguous, and a gap means lost messages, so stop consuming and raise an alert. In sharded topics and `trades` it is not contiguous.
 - **Fixed shard count**　Changing N later breaks the order of events of one user, and `Topics` must be the same on all voters. Create some spare topics up front and only reassign them when scaling out.
 
-**Kafka adapter**　Each group on each voter uses one producer. Each contract always writes to the same partition of every topic. Topics need 3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topics` returns every problem it finds.
+**Kafka adapter**　Each group on each voter uses one producer. A contract writes to partition `contract_id % partitions` of every topic. `partitions` is configured, must be the same on all voters and cannot change later, or the events of a contract lose their order. Topics need 3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda. `check_topics` returns every problem it finds.
 
 | Setting | Value | Reason |
 |---|---|---|
@@ -107,7 +136,7 @@ The deployment configuration assigns each use to a node, the engine does not ele
 
 ### Transport between nodes
 
-Nodes talk over gRPC with one connection each for replication, heartbeats and snapshots, shared by all groups, see [raft_transport.proto](./crates/match-raft/proto/raft_transport.proto). All ports are plaintext without authentication, so deploy only in an isolated network.
+Nodes talk over gRPC with one connection each for replication, heartbeats, snapshots and forwarded orders, shared by all groups. A peer address is an IP or a DNS name, see [raft_transport.proto](./crates/match-raft/proto/raft_transport.proto). All ports are plaintext without authentication, so deploy only in an isolated network.
 
 - A PING goes out every second. A connection without an answer for 3 s is replaced.
 - Requests with log entries are split at about 65,536 commands and time out after a fixed 5 s, otherwise a lagging node would time out again and again and never catch up.
@@ -149,7 +178,7 @@ Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one pr
 - **Market orders**　Run as IOC with a protection price. For buys it is `ask1 × (10000 + bps) / 10000` rounded down to a tick, for sells `bid1 × (10000 − bps) / 10000` rounded up, and the stricter of it and `price_limit` applies. An empty opposite side is a rejection.
 - **Self-trades**　The own resting order is cancelled and the taker continues, matched by `user_id`.
 - **FOK**　Only the first `max_fok_makers` orders (1,000) within the limit price are checked. Own orders use up a place but do not count as liquidity. If these are not enough and more follow, the result is `MakerLimitExceeded`.
-- **Open orders per user**　`max_open_orders_per_user` is 500 by default for both sides together, and `max_open_orders_by_user` sets it for single users such as market makers. Both are trading rules and cannot change once the group exists. A user at the limit can still take but not rest, and a partly filled GTC order loses its remainder.
+- **Open orders per user**　`max_open_orders_per_user` is 500 by default for both sides together, and `max_open_orders_by_user` sets it for single users such as market makers. Both are trading rules, so changing them means delisting and listing again. A user at the limit can still take but not rest, and a partly filled GTC order loses its remainder.
 - **Other rules**　See `ContractRules`. The defaults are loose, so set them per contract.
 
 ### Amends

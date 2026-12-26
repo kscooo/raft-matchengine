@@ -116,6 +116,7 @@ pub struct OrderBook {
     pub public: PublicFeed,
     pub(crate) pool: OrderPool,
     pub(crate) rules: ContractRules,
+    pub(crate) delisted: bool,
     pub(crate) recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     pub(crate) levels: [BTreeMap<Price, PriceLevel>; 2],
     order_index: FxHashMap<OrderId, SlotIdx>,
@@ -139,6 +140,7 @@ impl OrderBook {
             },
             pool: OrderPool::with_capacity(capacity),
             rules,
+            delisted: false,
             recent: BTreeMap::new(),
             levels: Default::default(),
             order_index: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
@@ -148,6 +150,37 @@ impl OrderBook {
 
     pub fn active_orders(&self) -> usize {
         self.pool.active_count()
+    }
+
+    pub fn rules(&self) -> &ContractRules {
+        &self.rules
+    }
+
+    pub fn delisted(&self) -> bool {
+        self.delisted
+    }
+
+    pub fn relist(&mut self, rules: ContractRules) {
+        assert!(self.delisted && rules.valid());
+        self.rules = rules;
+        self.delisted = false;
+    }
+
+    pub fn delist(&mut self, out: &mut Vec<MatchEvent>) {
+        self.delisted = true;
+        out.reserve(self.active_orders());
+        for side in [Side::Bid, Side::Ask] {
+            while let Some(price) = self.best(side) {
+                let mut level = self.levels[side as usize][&price];
+                while level.order_count > 0 {
+                    let node;
+                    (node, level) = self.remove(level.head);
+                    let reason = CancelReason::ContractDelisted;
+                    self.emit_cancel(node.order_id, node.user_id, node.remaining, reason, out);
+                }
+                self.publish_level(side, price, level);
+            }
+        }
     }
 
     pub fn depth(&self) -> Depth {
@@ -193,6 +226,9 @@ impl OrderBook {
         cmd: MatchCommand,
         out: &mut Vec<MatchEvent>,
     ) -> Result<u32, RejectReason> {
+        if self.delisted {
+            return Err(RejectReason::ContractDelisted);
+        }
         let order = match cmd {
             MatchCommand::CancelOrder { order_id, user_id } => {
                 return self.cancel(order_id, user_id, out);

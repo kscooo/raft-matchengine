@@ -8,9 +8,11 @@
 
 ```mermaid
 flowchart TB
-    Client["外部柜台"] -->|按 contract_id 提交| L
+    Client["外部柜台"] -->|gRPC 下单，可连任意节点| F
+    Client -->|gRPC 下单| L
     subgraph GROUP["一个 Raft 组"]
         L["Leader"] -->|复制日志| F["Voting Follower × 2"]
+        F -->|转发订单| L
         L -.->|复制日志，不计入多数派| S["Snapshot Learner"]
         L -.->|复制日志，不计入多数派| M["Market Data Learner"]
     end
@@ -22,11 +24,38 @@ flowchart TB
     S3 -.-> F
 ```
 
-- **外部柜台**　发放 `order_id`，管理鉴权、资金、持仓和 `reduce_only`。撮合只处理下单、改单、撤单和投递，指令带有未知字段时直接拒绝。
+- **外部柜台**　发放 `order_id`，管理鉴权、资金、持仓和 `reduce_only`。撮合只处理下单、改单、撤单和投递。gRPC 会忽略协议里没有的字段，所以柜台不能指望撮合执行它们。
 - **复制**　日志只记录输入指令，所有副本在提交后按相同顺序撮合，结果必须完全相同。因此状态机不读本机时钟，不用浮点数，不遍历哈希表，不依赖运行时配置。
 - **Raft 组**　承载一个或多个合约。同组合约共用队列、日志、水位和快照，订单簿、编号和订单号空间各自独立。一个合约的分区不可用时，整组的水位停止推进，需要隔离时分到不同的组。
-- **配置摘要**　由组号和交易规则算出，写进每条日志、每份快照和 `group.meta`，不匹配就停止。凡是会改变撮合结果的代码改动，都要提升 `GROUP_CONFIG_VERSION`。
-- **成员检查**　`bootstrap_group` 和 `change_membership` 会核对对端的节点 ID、摘要和投票资格，底层 OpenRaft 句柄不检查。Learner 不能成为投票者。
+- **配置摘要**　由组号和 `GroupOptions.contracts` 中的初始合约算出，写进每条日志、每份快照和 `group.meta`，不匹配就停止。凡是会改变撮合结果的代码改动，都要提升 `GROUP_CONFIG_VERSION`。
+- **成员检查**　`bootstrap_group`、`add_learners` 和 `change_membership` 会核对对端的节点 ID、摘要和投票资格，底层 OpenRaft 句柄不检查。Learner 不能成为投票者，已经属于某个集群的节点不能再次初始化。
+
+### 下单入口
+
+柜台通过 gRPC 服务 `OrderEntry` 下单、改单、撤单，协议见 [order_entry.proto](./crates/match-raft/proto/order_entry.proto)。柜台只填 `contract_id`，不需要知道合约在哪个组、谁是 Leader：接到请求的节点自己是 Leader 就直接处理，否则转发给 Leader。
+
+`Submit` 是一条双向流。同一条流上、同一合约的请求按发送顺序执行，每个请求恰好对应一个回包，回包可能乱序，用 `request_id` 对应，所以未回包的请求编号不能重复。每条流最多有 8,192 个请求未回包，达到后暂停读取，只影响这条流。切主时已发出的请求可能只执行一部分，顺序也不再保证。
+
+| 回包 | 是否执行 | 柜台怎么做 |
+|---|---|---|
+| `Executed` | 已执行 | `reject_reason` 不为 0 表示被业务规则拒绝 |
+| `OUTCOME_UNKNOWN`，或流断开时没收到回包 | **不确定** | 按[结果未知时](#订单时间与去重)处理 |
+| `NO_LEADER`、`BUSY`、`QUEUE_TIMEOUT`、`DOWNSTREAM_LAGGING` | 没有执行 | 稍后原样重发 |
+| `CONTRACT_NOT_LISTED` | 没有执行 | 未上币、已下币，或该节点刚落后几毫秒 |
+| `INVALID_REQUEST`、`FUTURE_TIMESTAMP` | 没有执行 | 修正后再发 |
+
+撮合从不自动重试，否则会打乱同一用户的下单顺序。节点只认识自己所在的组，合约不在本节点时也返回 `CONTRACT_NOT_LISTED`，所以柜台要连接承载该合约的节点。
+
+### 上币与下币
+
+`ListContract` 和 `DelistContract` 与下单在同一个服务，也可以发给任意节点。每次操作是一条 Raft 日志，所有副本在同一位置生效，不需要重启。请求可以放心重发，重复执行的结果相同。
+
+- **上币**　带合约号和交易规则。`group_id` 可以不填，已有的合约沿用原来的组，新合约放进该节点编号最小的组。规则与现有的不同时返回 `ALREADY_EXISTS`，要改规则就先下币再上币。
+- **下币**　停止接单，并撤掉全部挂单，每笔挂单发一条原因为 `ContractDelisted` 的撤单回报。响应中的 `last_seq` 是最后一条回报的编号，下游处理到它就说明已经清空。下币时还在排队的订单被拒绝，原因同名。
+- **重新上币**　`seq`、行情编号和最近 10 分钟的订单号都接着用，下游不需要重置。
+- **一个合约只能属于一个组**　不要把同一合约同时上到两个组。目前不支持把合约搬到另一个组。
+
+一次下币在一条日志内完成，同组的其他合约会等它。撤 10 万笔挂单约 3 ms，100 万笔约 0.1 秒。
 
 ### 攒批
 
@@ -66,7 +95,7 @@ flowchart TB
 - **查漏**　只有一个回报 topic 时 `seq` 连续，跳号说明丢了消息，应停止消费并报警。分片 topic 和 `trades` 的 `seq` 不连续。
 - **分片数固定**　中途修改 N 会打乱同一用户的顺序，各投票节点的 `Topics` 必须相同。应预先多分几个，扩容时只重新分配。
 
-**Kafka 适配器**　每个投票节点的每个组使用一个生产者，每个合约在每个 topic 中固定写入同一个分区。topic 要求 3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topics` 会返回全部不合格项。
+**Kafka 适配器**　每个投票节点的每个组使用一个生产者，合约写入每个 topic 的第 `contract_id % partitions` 个分区。`partitions` 写在配置中，各投票节点必须相同，中途不能修改，否则同一合约的回报会乱序。topic 要求 3 副本，`min.insync.replicas=2`，不压实，不允许落后副本当选 Leader，Redpanda 关闭 write caching。`check_topics` 会返回全部不合格项。
 
 | 设置 | 值 | 原因 |
 |---|---|---|
@@ -107,7 +136,7 @@ flowchart TB
 
 ### 节点间传输
 
-使用 gRPC，日志复制、心跳和快照各用一条连接，由所有组共用，协议见 [raft_transport.proto](./crates/match-raft/proto/raft_transport.proto)。所有端口都是明文，没有身份认证，只能部署在隔离的内网。
+使用 gRPC，日志复制、心跳、快照和转发订单各用一条连接，由所有组共用。对端地址可以是 IP 或域名，协议见 [raft_transport.proto](./crates/match-raft/proto/raft_transport.proto)。所有端口都是明文，没有身份认证，只能部署在隔离的内网。
 
 - 每 1 秒发送 PING，3 秒无应答就重连。
 - 携带日志的请求约每 65,536 条指令分一次，超时固定为 5 秒，否则落后的节点会反复超时，永远追不上。
@@ -149,8 +178,8 @@ flowchart TB
 - **市价单**　按带保护价的 IOC 执行。买单保护价 `ask1 × (10000 + bps) / 10000` 向下对齐 tick，卖单 `bid1 × (10000 − bps) / 10000` 向上对齐，与 `price_limit` 取更严格的一个。对侧为空则拒绝。
 - **自成交**　撤掉自己的挂单，吃单继续撮合，按 `user_id` 判断。
 - **FOK**　只检查限价内的前 `max_fok_makers` 笔挂单（1,000），自己的挂单占名额但不计可成交量。名额内凑不足且后面还有挂单时返回 `MakerLimitExceeded`。
-- **每用户挂单数**　`max_open_orders_per_user` 默认 500，两侧合计，可用 `max_open_orders_by_user` 给做市商等用户单独设置。它们属于交易规则，建组后不能修改。满额用户仍可吃单，但不能再挂单，部分成交的 GTC 撤销余量。
-- **其他规则**　见 `ContractRules`，默认值很宽松，接入时应按合约设置。
+- **每用户挂单数**　`max_open_orders_per_user` 默认 500，两侧合计，可用 `max_open_orders_by_user` 给做市商等用户单独设置。它们属于交易规则，要修改就先下币再上币。满额用户仍可吃单，但不能再挂单，部分成交的 GTC 撤销余量。
+- **其他规则**　见 `ContractRules`，默认值很宽松，上币时应按合约设置。
 
 ### 改单
 

@@ -135,6 +135,7 @@ pub enum CancelReason {
     IocRemainder,
     SelfTradePrevention,
     OpenOrderLimitExceeded,
+    ContractDelisted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -152,6 +153,7 @@ pub enum RejectReason {
     StaleOrder,
     MakerLimitExceeded,
     OpenOrderLimitExceeded,
+    ContractDelisted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +197,16 @@ pub enum RaftPayload {
         timestamp_ns: u64,
         commands: Vec<MatchCommand>,
     },
+    List {
+        contract_id: ContractId,
+        config_id: [u8; 32],
+        rules: ContractRules,
+    },
+    Delist {
+        contract_id: ContractId,
+        config_id: [u8; 32],
+        timestamp_ns: u64,
+    },
     AdvanceWatermark {
         confirmed_log_index: u64,
     },
@@ -208,6 +220,8 @@ impl std::fmt::Display for RaftPayload {
                 commands,
                 ..
             } => write!(f, "Batch(contract={contract_id}, cmds={})", commands.len()),
+            RaftPayload::List { contract_id, .. } => write!(f, "List(contract={contract_id})"),
+            RaftPayload::Delist { contract_id, .. } => write!(f, "Delist(contract={contract_id})"),
             RaftPayload::AdvanceWatermark {
                 confirmed_log_index,
             } => write!(f, "AdvanceWatermark(idx={confirmed_log_index})"),

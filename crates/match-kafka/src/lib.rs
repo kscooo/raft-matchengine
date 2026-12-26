@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::ready;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,17 +45,15 @@ pub struct KafkaDownstream {
     client: ClientConfig,
     topics: Topics,
     routing: Routing,
-    partitions: BTreeMap<ContractId, i32>,
+    partitions: NonZeroU32,
 }
 
 impl KafkaDownstream {
-    pub fn new(
-        mut client: ClientConfig,
-        topics: Topics,
-        partitions: BTreeMap<ContractId, i32>,
-    ) -> Result<Arc<Self>> {
+    pub fn new(mut client: ClientConfig, topics: Topics, partitions: u32) -> Result<Arc<Self>> {
         let shards = NonZeroU64::new(topics.reports.len() as u64);
         let report_shards = shards.context("at least one report topic is required")?;
+        let partitions = NonZeroU32::new(partitions);
+        let partitions = partitions.context("at least one partition is required")?;
         ensure!(
             topics.reports.len() == 1 || topics.trades.is_some(),
             "sharded report topics need a trades topic"
@@ -86,6 +84,10 @@ impl KafkaDownstream {
             routing,
             partitions,
         }))
+    }
+
+    fn partition(&self, contract: ContractId) -> i32 {
+        (contract % self.partitions) as i32
     }
 
     pub async fn check_topics(&self, max_record_bytes: usize) -> Result<()> {
@@ -134,9 +136,9 @@ impl KafkaDownstream {
         if in_sync.is_some_and(|n| n < 2) {
             problems.push("min.insync.replicas must be at least 2".to_owned());
         }
-        for (contract, id) in &self.partitions {
-            match found.iter().find(|partition| partition.id() == *id) {
-                None => problems.push(format!("partition {id} of contract {contract} is missing")),
+        for id in 0..self.partitions.get() as i32 {
+            match found.iter().find(|partition| partition.id() == id) {
+                None => problems.push(format!("partition {id} is missing")),
                 Some(partition) if partition.replicas().len() <= in_sync.unwrap_or(2).max(2) => {
                     problems.push(format!("partition {id} has too few replicas"));
                 }
@@ -159,10 +161,6 @@ impl KafkaDownstream {
 }
 
 impl DownstreamSink for KafkaDownstream {
-    fn supports(&self, contract_id: ContractId) -> bool {
-        self.partitions.contains_key(&contract_id)
-    }
-
     fn routing(&self) -> Routing {
         self.routing
     }
@@ -185,15 +183,13 @@ struct KafkaSession {
 impl KafkaSession {
     fn enqueue(&self, record: &DownstreamRecord) -> Result<DeliveryFuture> {
         ensure!(!self.failed, "an earlier record of this session failed");
-        let KafkaDownstream {
-            topics, partitions, ..
-        } = &*self.downstream;
+        let topics = &self.downstream.topics;
         let topic = match record.route {
             Route::Reports { shard } => &topics.reports[shard as usize],
             Route::Trades => topics.trades.as_ref().context("no trades topic")?,
         };
         let message = FutureRecord::<(), [u8]>::to(topic)
-            .partition(partitions[&record.contract_id])
+            .partition(self.downstream.partition(record.contract_id))
             .payload(&record.payload);
         let producer = self.producer.as_ref().expect("producer lives until drop");
         let delivery = producer.send_result(message).map_err(|(error, _)| error)?;

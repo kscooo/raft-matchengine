@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use anyhow::{Context, ensure};
 use futures::{Stream, TryStreamExt};
 use match_core::{
-    ContractId, ContractRules, Depth, MatchCommand, MatchEvent, OrderBook, OrderBookSnapshot,
-    RaftPayload, RaftResponse,
+    ContractId, ContractRules, Depth, MatchEvent, OrderBook, OrderBookSnapshot, RaftPayload,
+    RaftResponse, RejectReason,
 };
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -27,10 +27,11 @@ use crate::config::{
     Entry, GroupId, LogId, MatchRaft, Snapshot, SnapshotData, SnapshotMeta, StoredMembership,
     TypeConfig, cluster_id,
 };
+use crate::directory::{Contracts, ServedContract};
 use crate::invalid;
 use crate::market_data::Feeds;
 use crate::metrics::{GroupObserver, monotonic_ns};
-use crate::network::PeerInfo;
+use crate::network::PeerIdentity;
 use crate::relay::RelaySender;
 use crate::storage::log::{CommitTimes, LogStore};
 use crate::storage::s3::S3Snapshots;
@@ -80,13 +81,27 @@ struct Inner {
     pending: VecDeque<DownstreamBatch>,
     event_buf: Vec<MatchEvent>,
     feeds: BTreeMap<ContractId, Feeds>,
+    served: Option<Contracts>,
     metrics_rx: Option<Metrics>,
+}
+
+fn respond(
+    book: &OrderBook,
+    index: u64,
+    trades_executed: u32,
+    rejection: Option<RejectReason>,
+) -> RaftResponse {
+    RaftResponse {
+        applied_log_index: index,
+        last_seq: book.next_seq - 1,
+        trades_executed,
+        rejection,
+    }
 }
 
 #[derive(Clone)]
 pub struct MatchStateMachine {
     observer: Arc<GroupObserver>,
-    rules: Arc<BTreeMap<ContractId, ContractRules>>,
     config_id: [u8; 32],
     role: NodeRole,
     pool_capacity: usize,
@@ -113,7 +128,6 @@ impl MatchStateMachine {
             books.map(|(&id, rules)| (id, OrderBook::with_rules(id, capacity, rules.clone())));
         let sm = Self {
             observer,
-            rules: Arc::new(options.contracts.clone()),
             config_id: options.config_id(),
             role: options.role,
             pool_capacity: capacity,
@@ -130,6 +144,7 @@ impl MatchStateMachine {
                 pending: VecDeque::new(),
                 event_buf: Vec::new(),
                 feeds: BTreeMap::new(),
+                served: None,
                 metrics_rx: None,
             })),
             relay_tx,
@@ -152,11 +167,37 @@ impl MatchStateMachine {
         self.inner.lock().metrics_rx = Some(rx);
     }
 
+    pub(crate) fn serve(&self, contracts: Contracts) {
+        let mut inner = self.inner.lock();
+        inner.served = Some(contracts);
+        self.publish_contracts(&inner);
+    }
+
+    fn publish_contracts(&self, inner: &Inner) {
+        let Some(contracts) = &inner.served else {
+            return;
+        };
+        let group_id = self.group_id();
+        let mut contracts = contracts.write();
+        for (&id, book) in &inner.books {
+            if (contracts.get(&id)).is_some_and(|served| served.group_id != group_id) {
+                tracing::error!(group_id, id, "contract is already served by another group");
+                continue;
+            }
+            let served = ServedContract {
+                group_id,
+                listed: !book.delisted(),
+                sm: self.clone(),
+            };
+            contracts.insert(id, served);
+        }
+    }
+
     pub fn group_id(&self) -> GroupId {
         self.observer.group_id
     }
 
-    pub(crate) fn peer_info(&self) -> PeerInfo {
+    pub(crate) fn identity(&self) -> PeerIdentity {
         (self.observer.node_id, self.role, self.config_id)
     }
 
@@ -192,6 +233,11 @@ impl MatchStateMachine {
     pub fn depth(&self, contract_id: ContractId) -> Option<Depth> {
         let inner = self.inner.lock();
         Some(inner.books.get(&contract_id)?.depth())
+    }
+
+    pub fn rules(&self, contract_id: ContractId) -> Option<ContractRules> {
+        let inner = self.inner.lock();
+        Some(inner.books.get(&contract_id)?.rules().clone())
     }
 
     pub(crate) fn leads(&self) -> bool {
@@ -230,37 +276,20 @@ impl MatchStateMachine {
         index: u64,
         contract_id: ContractId,
         timestamp_ns: u64,
-        commands: &[MatchCommand],
-    ) -> (Vec<RaftResponse>, Option<DownstreamBatch>) {
+        run: impl FnOnce(&mut OrderBook, &mut Vec<MatchEvent>) -> Vec<RaftResponse>,
+    ) -> io::Result<(Vec<RaftResponse>, Option<DownstreamBatch>)> {
         let start_ns = monotonic_ns();
         let book = inner.books.get_mut(&contract_id);
-        let book = book.expect("validated contract");
+        let book = book.ok_or_else(|| invalid("unknown contract in the log"))?;
         book.timestamp_ns = book.timestamp_ns.max(timestamp_ns);
         let events = &mut inner.event_buf;
         events.clear();
         let feeds = inner.feeds.entry(contract_id).or_default();
         book.public.events = (!feeds.updates.is_empty()).then(Vec::new);
-        let mut responses = Vec::new();
-        for &cmd in commands {
-            let first = events.len();
-            let filled = book.execute(cmd, events);
-            if inner.leader_term.is_some() {
-                let rejection = match events.get(first) {
-                    Some(MatchEvent::OrderRejected { reason, .. }) => Some(*reason),
-                    _ => None,
-                };
-                responses.push(RaftResponse {
-                    applied_log_index: index,
-                    last_seq: book.next_seq - 1,
-                    trades_executed: filled,
-                    rejection,
-                });
-            }
-        }
+        let responses = run(book, events);
 
         let metrics = &self.observer.metrics;
         metrics.match_batch_ns.record_since(start_ns);
-        metrics.commands_executed.add(commands.len() as u64);
         let updates = book.public.events.take().unwrap_or_default();
         feeds.updates.publish(updates, self.subscriber_backlog);
         if !feeds.fills.is_empty() {
@@ -276,7 +305,27 @@ impl MatchStateMachine {
                 events: events.as_slice().into(),
             }
         });
-        (responses, batch)
+        Ok((responses, batch))
+    }
+
+    fn list(
+        &self,
+        inner: &mut Inner,
+        index: u64,
+        contract_id: ContractId,
+        rules: ContractRules,
+    ) -> Vec<RaftResponse> {
+        let capacity = self.pool_capacity;
+        let created = || OrderBook::with_rules(contract_id, capacity, rules.clone());
+        let book = inner.books.entry(contract_id).or_insert_with(created);
+        if book.delisted() {
+            book.relist(rules);
+        } else if *book.rules() != rules {
+            return vec![];
+        }
+        let response = respond(book, index, 0, None);
+        self.publish_contracts(inner);
+        vec![response]
     }
 
     fn apply_entry(&self, entry: Entry) -> io::Result<(Vec<RaftResponse>, Vec<DownstreamBatch>)> {
@@ -301,7 +350,7 @@ impl MatchStateMachine {
             inner.pending.iter_mut().for_each(|b| b.leader_term = term);
             downstream.extend(inner.pending.iter().cloned());
         }
-        let mut responses = Vec::new();
+        let (mut responses, mut batch) = (Vec::new(), None);
         match entry.payload {
             EntryPayload::Blank => {}
             EntryPayload::Membership(membership) => {
@@ -326,21 +375,67 @@ impl MatchStateMachine {
                 timestamp_ns,
                 commands,
             }) => {
-                if config_id != self.config_id || !self.rules.contains_key(&contract_id) {
-                    return Err(invalid("contract or group config mismatch"));
-                }
+                self.check_config(config_id)?;
                 if let Some(start_ns) = committed_ns.filter(|_| term.is_some()) {
                     let metrics = &self.observer.metrics;
                     metrics.commit_to_apply_ns.record_since(start_ns);
                 }
-                let batch;
+                self.observer
+                    .metrics
+                    .commands_executed
+                    .add(commands.len() as u64);
                 (responses, batch) =
-                    self.execute(inner, index, contract_id, timestamp_ns, &commands);
-                inner.pending.extend(batch.clone());
-                downstream.extend(batch.filter(|_| term.is_some()));
+                    self.execute(inner, index, contract_id, timestamp_ns, |book, events| {
+                        let mut responses = Vec::new();
+                        for cmd in commands {
+                            let first = events.len();
+                            let filled = book.execute(cmd, events);
+                            if term.is_some() {
+                                let rejection = match events.get(first) {
+                                    Some(MatchEvent::OrderRejected { reason, .. }) => Some(*reason),
+                                    _ => None,
+                                };
+                                responses.push(respond(book, index, filled, rejection));
+                            }
+                        }
+                        responses
+                    })?;
+            }
+            EntryPayload::Normal(RaftPayload::List {
+                contract_id,
+                config_id,
+                rules,
+            }) => {
+                self.check_config(config_id)?;
+                if !rules.valid() {
+                    return Err(invalid("invalid contract rules in the log"));
+                }
+                responses = self.list(inner, index, contract_id, rules);
+            }
+            EntryPayload::Normal(RaftPayload::Delist {
+                contract_id,
+                config_id,
+                timestamp_ns,
+            }) => {
+                self.check_config(config_id)?;
+                (responses, batch) =
+                    self.execute(inner, index, contract_id, timestamp_ns, |book, events| {
+                        book.delist(events);
+                        vec![respond(book, index, 0, None)]
+                    })?;
+                self.publish_contracts(inner);
             }
         }
+        inner.pending.extend(batch.clone());
+        downstream.extend(batch.filter(|_| term.is_some()));
         Ok((responses, downstream))
+    }
+
+    fn check_config(&self, config_id: [u8; 32]) -> io::Result<()> {
+        if config_id != self.config_id {
+            return Err(invalid("group config mismatch"));
+        }
+        Ok(())
     }
 
     fn freeze(&self) -> (Header, State) {
@@ -377,9 +472,7 @@ impl MatchStateMachine {
         let books = state.books.iter();
         let mut next: BTreeMap<_, _> = books.map(|(&id, b)| (id, b.next_seq)).collect();
         let mut end = last + 1;
-        let valid = state.books.len() == self.rules.len()
-            && (state.books.values()).all(|b| self.rules.get(&b.contract_id) == Some(&b.rules))
-            && (self.role == NodeRole::Voter || !voter)
+        let valid = (self.role == NodeRole::Voter || !voter)
             && header.confirmed_watermark <= last
             && state.pending.iter().rev().all(|batch| {
                 let ordered = batch.log_index > header.confirmed_watermark && batch.log_index < end;
@@ -615,6 +708,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         inner.membership = header.meta.last_membership;
         inner.leader_term = None;
         inner.books = books;
+        self.publish_contracts(&inner);
         inner.feeds.clear();
         inner.confirmed_watermark = header.confirmed_watermark;
         inner.pending = match self.role {

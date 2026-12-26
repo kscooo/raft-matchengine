@@ -59,7 +59,7 @@ async fn launch(
     let addr = timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
             if let Some((_, addr)) = line.split_once("learner=") {
-                return addr.parse().unwrap();
+                return addr.parse::<SocketAddr>().unwrap();
             }
         }
         panic!("Learner exited before opening its port");

@@ -118,7 +118,7 @@ impl BatchEncoder {
     }
 }
 
-trait Wire<T>: Sized {
+pub trait Wire<T>: Sized {
     fn encode(self) -> T;
     fn decode(value: T) -> Result<Self, DecodeError>;
 }
@@ -186,11 +186,14 @@ macro_rules! wire_events {
 
 wire_numbers!(u64, i64);
 wire_enum!(Side: Bid, Ask);
-wire_enum!(CancelReason: UserRequest, IocRemainder, SelfTradePrevention, OpenOrderLimitExceeded);
+wire_enum!(
+    CancelReason: UserRequest, IocRemainder, SelfTradePrevention, OpenOrderLimitExceeded,
+    ContractDelisted,
+);
 wire_enum!(
     RejectReason: InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, Unauthorized,
     PostOnlyWouldCross, FokInsufficientLiquidity, NoCounterpartyLiquidity, InvalidSlippage,
-    NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded,
+    NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded, ContractDelisted,
 );
 wire_events! {
     OrderAccepted { order_id, user_id, side, price, resting_qty }

@@ -718,7 +718,7 @@ async fn default_limits_allow_sweeps_of_more_than_a_thousand_makers() {
     let (net, mq) = (Net::new(), MemoryDownstream::new());
     let nodes = net.start(PAIR, plain, |_| mq.clone()).await;
     let [g, f] = groups(&nodes);
-    let rules = &g.contracts[&1];
+    let rules = g.state_machine.rules(1).unwrap();
     assert_eq!(
         (rules.max_fok_makers, rules.max_open_orders_per_user),
         (1000, 500)

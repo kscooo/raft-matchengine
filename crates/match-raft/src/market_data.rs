@@ -1,15 +1,14 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt};
 use match_core::{ContractId, Depth, MatchEvent, Price, PublicMarketEvent, Side};
-use parking_lot::RwLock;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tonic::service::Routes;
 use tonic::{Request, Response, Status};
 
+use crate::directory::Contracts;
 use crate::state_machine::MatchStateMachine;
 
 pub mod proto {
@@ -21,8 +20,6 @@ use proto::update::Kind;
 use proto::{ContractRequest, Fill, FillBatch, Level, Trade, Update, UpdateBatch};
 
 const MAX_UPDATES: usize = 4096;
-
-pub(crate) type ServedContracts = Arc<RwLock<HashMap<ContractId, MatchStateMachine>>>;
 
 struct Subscriber<T> {
     tx: UnboundedSender<Arc<[T]>>,
@@ -195,11 +192,11 @@ fn on_leader() -> Status {
     Status::unavailable("the leader does not serve market data, use another node")
 }
 
-struct MarketDataService(ServedContracts);
+struct MarketDataService(Contracts);
 
 impl MarketDataService {
     fn contract(&self, id: ContractId) -> Result<MatchStateMachine, Status> {
-        let sm = self.0.read().get(&id).cloned();
+        let sm = self.0.read().get(&id).map(|c| c.sm.clone());
         sm.ok_or_else(|| Status::not_found(format!("contract {id} not served here")))
     }
 }
@@ -260,6 +257,6 @@ impl MarketData for MarketDataService {
     }
 }
 
-pub(crate) fn market_data_service(contracts: ServedContracts) -> Routes {
+pub(crate) fn market_data_service(contracts: Contracts) -> Routes {
     Routes::new(MarketDataServer::new(MarketDataService(contracts)))
 }

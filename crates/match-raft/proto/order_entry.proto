@@ -1,0 +1,119 @@
+syntax = "proto3";
+
+package exchange.order.v1;
+
+import "events.proto";
+
+service OrderEntry {
+  rpc Submit(stream OrderRequest) returns (stream OrderReply);
+  rpc ListContract(ListContractRequest) returns (ContractReply);
+  rpc DelistContract(DelistContractRequest) returns (ContractReply);
+}
+
+message OrderRequest {
+  uint64 request_id = 1;
+  uint32 contract_id = 2;
+  oneof command {
+    PlaceLimit place_limit = 3;
+    PlaceMarket place_market = 4;
+    Cancel cancel = 5;
+    Amend amend = 6;
+  }
+}
+
+message PlaceLimit {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  exchange.events.v1.Side side = 3;
+  sint64 price = 4;
+  uint64 qty = 5;
+  TimeInForce time_in_force = 6;
+  uint64 timestamp_ns = 7;
+}
+
+message PlaceMarket {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  exchange.events.v1.Side side = 3;
+  uint64 qty = 4;
+  uint32 slippage_bps = 5;
+  optional sint64 price_limit = 6;
+  uint64 timestamp_ns = 7;
+}
+
+message Cancel {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+}
+
+message Amend {
+  uint64 order_id = 1;
+  uint64 user_id = 2;
+  sint64 price = 3;
+  uint64 qty = 4;
+}
+
+message OrderReply {
+  uint64 request_id = 1;
+  oneof result {
+    Executed executed = 2;
+    Failure failed = 3;
+  }
+}
+
+message Executed {
+  uint64 log_index = 1;
+  uint64 last_seq = 2;
+  uint32 trades = 3;
+  exchange.events.v1.RejectReason reject_reason = 4;
+}
+
+message ListContractRequest {
+  uint32 contract_id = 1;
+  optional uint32 group_id = 2;
+  ContractRules rules = 3;
+}
+
+message DelistContractRequest {
+  uint32 contract_id = 1;
+}
+
+message ContractReply {
+  uint32 group_id = 1;
+  uint64 log_index = 2;
+  uint64 last_seq = 3;
+}
+
+message ContractRules {
+  sint64 tick_size = 1;
+  uint64 qty_step = 2;
+  uint64 min_qty = 3;
+  uint64 max_limit_qty = 4;
+  uint64 max_market_qty = 5;
+  uint64 min_notional_low = 6;
+  uint64 min_notional_high = 7;
+  uint32 max_slippage_bps = 8;
+  uint32 max_fok_makers = 9;
+  uint32 max_open_orders_per_user = 10;
+  map<uint64, uint32> max_open_orders_by_user = 11;
+}
+
+enum TimeInForce {
+  TIME_IN_FORCE_UNSPECIFIED = 0;
+  TIME_IN_FORCE_GTC = 1;
+  TIME_IN_FORCE_IOC = 2;
+  TIME_IN_FORCE_FOK = 3;
+  TIME_IN_FORCE_POST_ONLY = 4;
+}
+
+enum Failure {
+  FAILURE_UNSPECIFIED = 0;
+  FAILURE_INVALID_REQUEST = 1;
+  FAILURE_CONTRACT_NOT_LISTED = 2;
+  FAILURE_FUTURE_TIMESTAMP = 3;
+  FAILURE_BUSY = 4;
+  FAILURE_QUEUE_TIMEOUT = 5;
+  FAILURE_DOWNSTREAM_LAGGING = 6;
+  FAILURE_NO_LEADER = 7;
+  FAILURE_OUTCOME_UNKNOWN = 8;
+}

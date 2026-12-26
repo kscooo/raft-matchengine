@@ -5,6 +5,7 @@ members = [
     "crates/match-events",
     "crates/match-raft",
     "crates/match-kafka",
+    "crates/match-server",
     "crates/match-bench",
 ]
 
@@ -43,6 +44,7 @@ sha2 = "0.10"
 tempfile = "3.14"
 thiserror = "2.0"
 tikv-jemallocator = "0.6"
+toml = "1"
 tokio = { version = "1.44", features = ["full"] }
 tonic = "0.14"
 tonic-prost = "0.14"
@@ -55,6 +57,7 @@ match-core = { path = "crates/match-core" }
 match-events = { path = "crates/match-events" }
 match-raft = { path = "crates/match-raft" }
 match-kafka = { path = "crates/match-kafka" }
+match-server = { path = "crates/match-server" }
 
 [profile.release]
 opt-level = 3

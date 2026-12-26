@@ -7,26 +7,30 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use match_core::{ContractId, ContractRules};
 use openraft::async_runtime::WatchReceiver;
-use openraft::{Config, SnapshotPolicy};
+use openraft::{BasicNode, Config, SnapshotPolicy};
 use raft_log::FlushMetrics;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
+use tonic::service::Routes;
 
 use crate::batcher::{BatcherConfig, CommandBatcher};
-use crate::config::{GroupId, LogId, MatchRaft, NodeId, new_cluster_node};
-use crate::market_data::{ServedContracts, market_data_service};
+use crate::config::{GroupId, LogId, MatchRaft, NodeId, cluster_id, new_cluster_node};
+use crate::directory::{Directory, ServedGroup};
+use crate::market_data::market_data_service;
 use crate::metrics::{GroupMetrics, GroupObserver};
 use crate::network::{
-    DispatchTable, GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, raft_service, spawn_grpc_server,
+    GroupNetwork, GrpcRouter, Lane, PeerInfo, Rpc, raft_service, spawn_grpc_server,
 };
+use crate::order_entry::OrderEntryService;
+use crate::order_entry::proto::order_entry_server::OrderEntryServer;
 use crate::relay::{Backlog, DownstreamSink, RelayConfig, RelaySender, relay};
 use crate::state_machine::{MatchStateMachine, NodeRole};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 
-const GROUP_CONFIG_VERSION: u32 = 9;
+const GROUP_CONFIG_VERSION: u32 = 10;
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +144,6 @@ impl GroupOptions {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(!self.contracts.is_empty(), "empty group");
         for (contract, rules) in &self.contracts {
             ensure!(rules.valid(), "invalid rules for contract {contract}");
         }
@@ -169,7 +172,6 @@ impl GroupOptions {
 pub struct ContractGroupHandle {
     pub node_id: NodeId,
     pub group_id: GroupId,
-    pub contracts: BTreeMap<ContractId, ContractRules>,
     pub role: NodeRole,
     pub raft: MatchRaft,
     pub state_machine: MatchStateMachine,
@@ -200,8 +202,7 @@ pub struct MultiRaftNode {
     pub node_id: NodeId,
     pub router: GrpcRouter,
     pub groups: BTreeMap<GroupId, ContractGroupHandle>,
-    dispatch_table: DispatchTable,
-    market_data: ServedContracts,
+    directory: Directory,
 }
 
 impl MultiRaftNode {
@@ -210,21 +211,36 @@ impl MultiRaftNode {
             node_id,
             router,
             groups: BTreeMap::new(),
-            dispatch_table: Default::default(),
-            market_data: Default::default(),
+            directory: Default::default(),
         }
     }
 
     pub async fn serve(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
-        let service = raft_service(self.dispatch_table.clone());
-        Ok(spawn_grpc_server(bind_addr, "Raft", service).await?)
+        let orders = self.order_entry(false);
+        let services = raft_service(self.directory.clone()).add_service(orders);
+        Ok(spawn_grpc_server(bind_addr, "Raft", services).await?)
+    }
+
+    pub async fn serve_orders(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, JoinHandle<()>)> {
+        let service = Routes::new(self.order_entry(true));
+        Ok(spawn_grpc_server(bind_addr, "order entry", service).await?)
+    }
+
+    fn order_entry(&self, forwards: bool) -> OrderEntryServer<OrderEntryService> {
+        OrderEntryServer::new(OrderEntryService {
+            directory: self.directory.clone(),
+            router: forwards.then(|| self.router.clone()),
+        })
     }
 
     pub async fn serve_market_data(
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, JoinHandle<()>)> {
-        let service = market_data_service(self.market_data.clone());
+        let service = market_data_service(self.directory.contracts.clone());
         Ok(spawn_grpc_server(bind_addr, "market data", service).await?)
     }
 
@@ -245,12 +261,8 @@ impl MultiRaftNode {
         );
         for &contract in opts.contracts.keys() {
             ensure!(
-                !self.market_data.read().contains_key(&contract),
+                !self.directory.contracts.read().contains_key(&contract),
                 "contract {contract} already assigned"
-            );
-            ensure!(
-                downstream.as_ref().is_none_or(|d| d.supports(contract)),
-                "downstream has no destination for contract {contract}"
             );
         }
         opts.validate()?;
@@ -299,19 +311,22 @@ impl MultiRaftNode {
                 _ => tokio::spawn(sm.adopt_snapshots(raft.clone(), log.clone(), s3)),
             });
         }
-        let contracts = opts.contracts.keys().copied();
         let (batcher, writer) = CommandBatcher::spawn(
             raft.clone(),
-            contracts.clone(),
+            self.directory.contracts.clone(),
             config_id,
             opts.batcher_config,
             observer,
             backlog,
         );
         tasks.push(writer);
-        self.dispatch_table.write().insert(group_id, raft.clone());
-        let served = contracts.map(|id| (id, sm.clone()));
-        self.market_data.write().extend(served);
+        let served = ServedGroup {
+            raft: raft.clone(),
+            batcher: batcher.clone(),
+            config_id,
+        };
+        self.directory.groups.write().insert(group_id, served);
+        sm.serve(self.directory.contracts.clone());
         let handle = ContractGroupHandle {
             node_id,
             group_id,
@@ -320,7 +335,6 @@ impl MultiRaftNode {
             state_machine: sm,
             batcher,
             metrics,
-            contracts: opts.contracts,
             log,
             tasks,
         };
@@ -337,10 +351,15 @@ impl MultiRaftNode {
             .with_context(|| format!("group {group_id} not found on node {node_id}"))
     }
 
-    async fn check_peer(&self, g: &ContractGroupHandle, target: NodeId, voter: bool) -> Result<()> {
-        let local = g.state_machine.peer_info();
-        let (id, role, config_id): PeerInfo = if target == self.node_id {
-            local
+    async fn check_peer(
+        &self,
+        g: &ContractGroupHandle,
+        target: NodeId,
+        voter: bool,
+    ) -> Result<bool> {
+        let local = g.state_machine.identity();
+        let ((id, role, config_id), initialized): PeerInfo = if target == self.node_id {
+            (local, g.raft.is_initialized().await?)
         } else {
             let (rpc, ttl) = (Rpc::PeerInfo, PEER_INFO_TIMEOUT);
             let peer = self
@@ -356,7 +375,7 @@ impl MultiRaftNode {
             !voter || role == NodeRole::Voter,
             "learner {target} cannot become a voter"
         );
-        Ok(())
+        Ok(initialized)
     }
 
     pub async fn bootstrap_group(
@@ -368,7 +387,8 @@ impl MultiRaftNode {
         let g = self.local_group(group_id)?;
         ensure!(voters.is_disjoint(&learners), "a node is listed twice");
         for &id in voters.union(&learners) {
-            self.check_peer(g, id, voters.contains(&id)).await?;
+            let initialized = self.check_peer(g, id, voters.contains(&id)).await?;
+            ensure!(!initialized, "node {id} already belongs to a cluster");
         }
         let node = new_cluster_node();
         let voters: BTreeMap<_, _> = voters.into_iter().map(|id| (id, node.clone())).collect();
@@ -376,6 +396,20 @@ impl MultiRaftNode {
         wait_for_leader(&g.raft, Duration::from_secs(5)).await?;
         for id in learners {
             g.raft.add_learner(id, node.clone(), true).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn add_learners(&self, group_id: GroupId, learners: BTreeSet<NodeId>) -> Result<()> {
+        let g = self.local_group(group_id)?;
+        let membership = g.raft.metrics().borrow_watched().membership_config.clone();
+        let cluster = cluster_id(membership.membership()).context("group has no cluster yet")?;
+        for id in learners {
+            if membership.get_node(&id).is_none() {
+                self.check_peer(g, id, false).await?;
+                let node = BasicNode::new(&cluster);
+                g.raft.add_learner(id, node, true).await?;
+            }
         }
         Ok(())
     }
@@ -396,11 +430,11 @@ impl MultiRaftNode {
     }
 
     pub async fn shutdown(self) {
-        self.dispatch_table.write().clear();
-        self.market_data.write().clear();
+        self.directory.groups.write().clear();
         for g in self.groups.into_values() {
             g.shutdown().await;
         }
+        self.directory.contracts.write().clear();
     }
 }
 

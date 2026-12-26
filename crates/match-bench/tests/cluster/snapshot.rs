@@ -405,7 +405,7 @@ async fn wal_tail_restores_the_same_book_and_unconfirmed_events_on_restart() {
     wait_until!({
         resumed = match leader.try_on(1, ask(base + tail + 1)).await {
             Ok(r) => Some(r),
-            Err(BatcherError::Raft(_)) => None,
+            Err(BatcherError::NotLeader | BatcherError::Raft(_)) => None,
             Err(e) => panic!("{e}"),
         };
         resumed.is_some()

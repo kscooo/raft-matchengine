@@ -99,7 +99,7 @@ async fn only_replicated_prefix_survives_election_and_retry_fills_missing_contra
 
     other.elect(false);
     old.elect(false);
-    let dead = "127.0.0.1:1".parse().unwrap();
+    let dead = "127.0.0.1:1";
     nodes[from].router.add_peer(other.node_id, dead);
     link.armed.store(true, SeqCst);
     let buy = place(777, Bid, 100, 10, Ioc);

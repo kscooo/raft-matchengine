@@ -29,7 +29,6 @@ async fn conflicting_routes_and_rules_fail_before_bootstrap() {
     for (group_id, contracts) in [
         (41, [(9, ContractRules::default())].into()),
         (42, two_books()),
-        (42, BTreeMap::new()),
         (42, [(9, invalid)].into()),
         (42, [(9, blocked)].into()),
     ] {

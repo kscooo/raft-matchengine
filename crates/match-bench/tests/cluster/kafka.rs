@@ -19,7 +19,7 @@ use super::*;
 
 const PATIENCE: Duration = Duration::from_secs(15);
 const TOPIC: &str = "events";
-const PARTITIONS: [(u32, i32); 2] = [(1, 0), (2, 1)];
+const PARTITIONS: [(u32, i32); 2] = [(1, 1), (2, 0)];
 
 type Broker = MockCluster<'static, DefaultProducerContext>;
 
@@ -50,7 +50,7 @@ fn broker(rtt_ms: u64) -> (Broker, Arc<KafkaDownstream>) {
     broker.broker_round_trip_time(1, rtt).unwrap();
     let mut client = client(&broker.bootstrap_servers());
     client.set("batch.num.messages", "1");
-    let kafka = KafkaDownstream::new(client, single(TOPIC), PARTITIONS.into()).unwrap();
+    let kafka = KafkaDownstream::new(client, single(TOPIC), 2).unwrap();
     (broker, kafka)
 }
 
@@ -120,15 +120,15 @@ impl History {
 }
 
 #[derive(Default)]
-struct Consumed {
-    events: Vec<MatchEvent>,
+pub(super) struct Consumed {
+    pub events: Vec<MatchEvent>,
     duplicates: usize,
     messages: usize,
     largest: usize,
     terms: BTreeSet<u64>,
 }
 
-async fn consume(servers: &str, topic: &str, contract: u32, count: usize) -> Consumed {
+pub(super) async fn consume(servers: &str, topic: &str, contract: u32, count: usize) -> Consumed {
     let consumer: BaseConsumer = client(servers).set("group.id", "test").create().unwrap();
     let mut assignment = TopicPartitionList::new();
     let partition = BTreeMap::from(PARTITIONS)[&contract];
@@ -211,13 +211,11 @@ async fn bursts_are_merged_split_by_size_and_decoded_without_loss() {
     assert!((19_001..=20_000).contains(&burst.largest) && script.largest <= 20_000);
     assert!(burst.messages < 40, "{} messages", burst.messages);
 
-    let mut opts = net.opts(Voter);
-    (opts.group_id, opts.contracts) = (3, [(3, Default::default())].into());
-    let refused = node(9).add_contract_group(opts, Some(kafka)).await.err();
-    let error = refused.unwrap().to_string();
-    assert!(error.contains("no destination for contract 3"), "{error}");
+    let none = KafkaDownstream::new(ClientConfig::new(), single(TOPIC), 0);
+    let error = none.err().unwrap().to_string();
+    assert!(error.contains("at least one partition"), "{error}");
     let refusal = |client: ClientConfig, topics| {
-        let refused = KafkaDownstream::new(client, topics, PARTITIONS.into());
+        let refused = KafkaDownstream::new(client, topics, 2);
         refused.err().unwrap().to_string()
     };
     let mut unsupported = ClientConfig::new();
@@ -294,9 +292,9 @@ async fn permanently_rejected_message_is_resent_before_any_later_event() {
 async fn frozen_broker_is_abandoned_once_another_broker_leads_the_partition() {
     let broker = MockCluster::new(2).unwrap();
     broker.create_topic(TOPIC, 2, 2).unwrap();
-    broker.partition_leader(TOPIC, 0, Some(1)).unwrap();
+    broker.partition_leader(TOPIC, 1, Some(1)).unwrap();
     let client = client(&broker.bootstrap_servers());
-    let kafka = KafkaDownstream::new(client, single(TOPIC), PARTITIONS.into()).unwrap();
+    let kafka = KafkaDownstream::new(client, single(TOPIC), 2).unwrap();
     let net = Net::new();
     let nodes = net.start([Voter], relay(|_| {}), |_| kafka.clone()).await;
     let [g] = groups(&nodes);
@@ -307,7 +305,7 @@ async fn frozen_broker_is_abandoned_once_another_broker_leads_the_partition() {
     let frozen = Duration::from_secs(60);
     broker.broker_round_trip_time(1, frozen).unwrap();
     let last = history.submit(g, 1, (2..=100).map(ask)).await;
-    broker.partition_leader(TOPIC, 0, Some(2)).unwrap();
+    broker.partition_leader(TOPIC, 1, Some(2)).unwrap();
     confirm(g, last).await;
     history.check(&broker, 1).await;
     assert_eq!(failures(&nodes[0]), 0);
@@ -412,7 +410,7 @@ async fn each_counter_reads_its_own_topic_and_candles_read_every_trade_once() {
     rtt(50).unwrap();
     let mut client = client(&broker.bootstrap_servers());
     client.set("batch.num.messages", "1");
-    let kafka = KafkaDownstream::new(client, topics.clone(), PARTITIONS.into()).unwrap();
+    let kafka = KafkaDownstream::new(client, topics.clone(), 2).unwrap();
     let net = Net::new();
     let small = relay(|config| config.max_record_bytes = 2_000);
     let nodes = net.start(VOTERS, small, |_| kafka.clone()).await;
@@ -467,11 +465,9 @@ async fn real_cluster_refuses_unsafe_topics_and_delivers_without_a_gap() {
     assert!(created.unwrap().iter().all(Result::is_ok));
     client.set("compression.type", "none");
     client.set("batch.num.messages", "1");
-    let kafka = KafkaDownstream::new(client.clone(), single(&name), PARTITIONS.into()).unwrap();
-    let elsewhere =
-        KafkaDownstream::new(client.clone(), single(&name), [(1, 0), (9, 7)].into()).unwrap();
-    let fragile =
-        KafkaDownstream::new(client.clone(), single(&fragile_name), [(1, 0)].into()).unwrap();
+    let kafka = KafkaDownstream::new(client.clone(), single(&name), 2).unwrap();
+    let elsewhere = KafkaDownstream::new(client.clone(), single(&name), 8).unwrap();
+    let fragile = KafkaDownstream::new(client.clone(), single(&fragile_name), 1).unwrap();
 
     sleep(Duration::from_secs(1)).await;
     for (sink, record_bytes, problems) in [
@@ -487,7 +483,7 @@ async fn real_cluster_refuses_unsafe_topics_and_delivers_without_a_gap() {
             elsewhere,
             999_999,
             &[
-                "partition 7 of contract 9 is missing",
+                "partition 7 is missing",
                 "message.max.bytes 1000000 is too small",
                 "max.message.bytes must be at least 1000000",
             ],
@@ -528,7 +524,7 @@ async fn real_cluster_refuses_unsafe_topics_and_delivers_without_a_gap() {
     let created = admin.create_topics(&several, &options);
     assert!(created.await.unwrap().iter().all(Result::is_ok));
     sleep(Duration::from_secs(1)).await;
-    let kafka = KafkaDownstream::new(client, topics.clone(), PARTITIONS.into()).unwrap();
+    let kafka = KafkaDownstream::new(client, topics.clone(), 2).unwrap();
     kafka.check_topics(900_000).await.unwrap();
     let (net, mut history) = (Net::new(), History::default());
     let nodes = net.start([Voter], relay(|_| {}), |_| kafka.clone()).await;

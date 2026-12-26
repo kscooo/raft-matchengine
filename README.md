@@ -17,34 +17,74 @@ cargo test --locked -p match-bench
 cargo run --release -p match-bench -- demo
 ```
 
-## Usage
+## Deployment
 
-```rust
-let contracts = BTreeMap::from([(7, ContractRules::default()), (8, ContractRules::default())]);
-let mut opts = GroupOptions::new(42, contracts, NodeRole::Voter, "/data/match");
-opts.s3_snapshots = Some(S3Snapshots::from_env("matching-snapshots", "cluster-a")?);
+All nodes use the same config and differ only in `--node-id`:
 
-let mut client = ClientConfig::new();
-client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let topics = Topics { reports: vec!["match-events".into()], trades: None };
-let kafka = KafkaDownstream::new(client, topics, BTreeMap::from([(7, 0), (8, 1)]))?;
-kafka.check_topics(opts.relay_config.max_record_bytes).await?;
-
-let mut node = MultiRaftNode::new(1, router);
-node.serve(bind_addr).await?;
-node.serve_market_data(market_data_addr).await?;
-let batcher = node.add_contract_group(opts, Some(kafka)).await?.batcher.clone();
-node.bootstrap_group(42, voters, learners).await?;
-let reply = batcher.submit(7, command).await?;
+```bash
+cargo build --release -p match-server
+./target/release/match-server match.toml --node-id 1
 ```
 
-Every node first registers its peers with `GrpcRouter::add_peer`. `bootstrap_group` is called once for the whole cluster. All nodes must run the same version.
+```toml
+data_dir = "/data/match"
+raft_addr = "0.0.0.0:7000"
+order_addr = "0.0.0.0:7001"
+market_data_addr = "0.0.0.0:7002"
 
-Before integrating, read [delivery](./DESIGN.md#delivery), [market data](./DESIGN.md#market-data), [snapshots](./DESIGN.md#snapshots) and [order time and deduplication](./DESIGN.md#order-time-and-deduplication) in the design.
+[kafka]
+client = { "bootstrap.servers" = "broker-1:9092,broker-2:9092" }
+reports = ["match-events"]
+partitions = 1
+
+[s3]
+bucket = "matching-snapshots"
+prefix = "cluster-a"
+
+[[nodes]]
+id = 1
+addr = "match-1:7000"
+
+[[nodes]]
+id = 2
+addr = "match-2:7000"
+
+[[nodes]]
+id = 3
+addr = "match-3:7000"
+
+[[nodes]]
+id = 4
+addr = "match-4:7000"
+
+[[groups]]
+id = 1
+voters = [1, 2, 3]
+snapshot_learners = [4]
+```
+
+- **Startup**　The voters form the cluster by themselves once all are up, and recover by themselves after a restart. `Ctrl-C` or `SIGTERM` stops a node cleanly.
+- **Contracts**　They are not in the config. List them with `ListContract` after startup, see [listing and delisting](./DESIGN.md#listing-and-delisting).
+- **Options**　`kafka.trades` names a separate topic for trades. A group can also have `market_data_learners`. Without `[s3]` there is no snapshot backup and the WAL keeps growing.
+- **Limits**　The voters of a group cannot be changed through the config yet. All nodes must run the same version.
+
+The gateway connects to `order_addr` of any node, see [order entry](./DESIGN.md#order-entry):
+
+```rust
+let mut client = OrderEntryClient::connect("http://match-1:7001").await?;
+let rules = Some(ContractRules::default().into());
+client.list_contract(ListContractRequest { contract_id: 7, group_id: None, rules }).await?;
+
+let request = OrderRequest { request_id: 1, contract_id: 7, command: Some(command.into()) };
+let mut replies = client.submit(futures::stream::iter([request])).await?.into_inner();
+let reply = replies.message().await?;
+```
+
+Before integrating, read [order entry](./DESIGN.md#order-entry), [delivery](./DESIGN.md#delivery), [market data](./DESIGN.md#market-data), [snapshots](./DESIGN.md#snapshots) and [order time and deduplication](./DESIGN.md#order-time-and-deduplication) in the design.
 
 ## Benchmarks and further checks
 
-`TMPDIR` must be on a real disk. `bench --help` lists the options for grouping and fixed rates.
+`TMPDIR` must be on a real disk. `bench --help` lists the options for grouping, fixed rates and the gRPC entry.
 
 | Check | Command |
 |---|---|

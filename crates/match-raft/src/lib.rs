@@ -1,9 +1,11 @@
 pub mod batcher;
 pub mod config;
+mod directory;
 pub mod market_data;
 pub mod metrics;
 pub mod multi_raft;
 pub mod network;
+pub mod order_entry;
 pub mod relay;
 pub mod state_machine;
 mod storage {

@@ -17,34 +17,74 @@ cargo test --locked -p match-bench
 cargo run --release -p match-bench -- demo
 ```
 
-## 使用
+## 部署
 
-```rust
-let contracts = BTreeMap::from([(7, ContractRules::default()), (8, ContractRules::default())]);
-let mut opts = GroupOptions::new(42, contracts, NodeRole::Voter, "/data/match");
-opts.s3_snapshots = Some(S3Snapshots::from_env("matching-snapshots", "cluster-a")?);
+所有节点用同一份配置，只有 `--node-id` 不同：
 
-let mut client = ClientConfig::new();
-client.set("bootstrap.servers", "broker-1:9092,broker-2:9092");
-let topics = Topics { reports: vec!["match-events".into()], trades: None };
-let kafka = KafkaDownstream::new(client, topics, BTreeMap::from([(7, 0), (8, 1)]))?;
-kafka.check_topics(opts.relay_config.max_record_bytes).await?;
-
-let mut node = MultiRaftNode::new(1, router);
-node.serve(bind_addr).await?;
-node.serve_market_data(market_data_addr).await?;
-let batcher = node.add_contract_group(opts, Some(kafka)).await?.batcher.clone();
-node.bootstrap_group(42, voters, learners).await?;
-let reply = batcher.submit(7, command).await?;
+```bash
+cargo build --release -p match-server
+./target/release/match-server match.toml --node-id 1
 ```
 
-每个节点先用 `GrpcRouter::add_peer` 登记对端地址，整个集群只调用一次 `bootstrap_group`。所有节点必须使用同一版本。
+```toml
+data_dir = "/data/match"
+raft_addr = "0.0.0.0:7000"
+order_addr = "0.0.0.0:7001"
+market_data_addr = "0.0.0.0:7002"
 
-接入前先读设计文档中的[投递](./DESIGN.zh-CN.md#投递)、[行情](./DESIGN.zh-CN.md#行情)、[快照](./DESIGN.zh-CN.md#快照)、[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
+[kafka]
+client = { "bootstrap.servers" = "broker-1:9092,broker-2:9092" }
+reports = ["match-events"]
+partitions = 1
+
+[s3]
+bucket = "matching-snapshots"
+prefix = "cluster-a"
+
+[[nodes]]
+id = 1
+addr = "match-1:7000"
+
+[[nodes]]
+id = 2
+addr = "match-2:7000"
+
+[[nodes]]
+id = 3
+addr = "match-3:7000"
+
+[[nodes]]
+id = 4
+addr = "match-4:7000"
+
+[[groups]]
+id = 1
+voters = [1, 2, 3]
+snapshot_learners = [4]
+```
+
+- **启动**　投票节点到齐后自动组成集群，不需要额外操作，重启时自动恢复。`Ctrl-C` 或 `SIGTERM` 正常退出。
+- **合约**　不写在配置里，启动后用 `ListContract` 上币，见[上币与下币](./DESIGN.zh-CN.md#上币与下币)。
+- **可选项**　`kafka.trades` 配置单独的成交 topic。每个组还可以加 `market_data_learners`。不配 `[s3]` 时没有快照备份，WAL 会持续增长。
+- **限制**　组的投票节点目前不能靠改配置增减。所有节点必须使用同一版本。
+
+柜台连接任意节点的 `order_addr` 下单，见[下单入口](./DESIGN.zh-CN.md#下单入口)：
+
+```rust
+let mut client = OrderEntryClient::connect("http://match-1:7001").await?;
+let rules = Some(ContractRules::default().into());
+client.list_contract(ListContractRequest { contract_id: 7, group_id: None, rules }).await?;
+
+let request = OrderRequest { request_id: 1, contract_id: 7, command: Some(command.into()) };
+let mut replies = client.submit(futures::stream::iter([request])).await?.into_inner();
+let reply = replies.message().await?;
+```
+
+接入前先读设计文档中的[下单入口](./DESIGN.zh-CN.md#下单入口)、[投递](./DESIGN.zh-CN.md#投递)、[行情](./DESIGN.zh-CN.md#行情)、[快照](./DESIGN.zh-CN.md#快照)、[订单时间与去重](./DESIGN.zh-CN.md#订单时间与去重)。
 
 ## 压测和更多验证
 
-`TMPDIR` 要指向真实磁盘，`bench --help` 列出分组和定速参数。
+`TMPDIR` 要指向真实磁盘，`bench --help` 列出分组、定速和 gRPC 入口的参数。
 
 | 验证 | 命令 |
 |---|---|

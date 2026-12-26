@@ -24,18 +24,18 @@ const MIB: usize = 1 << 20;
 const FILL: u8 = 42;
 
 #[derive(Default)]
-struct Link {
+pub(super) struct Link {
     accepted: AtomicUsize,
     uploaded: AtomicUsize,
     flip: AtomicBool,
     hold_uploads: watch::Sender<usize>,
     hold_replies: watch::Sender<usize>,
-    cut: watch::Sender<usize>,
+    pub cut: watch::Sender<usize>,
     pace: Duration,
 }
 
 impl Link {
-    async fn open(self, addr: SocketAddr) -> (SocketAddr, Arc<Self>) {
+    pub async fn open(self, addr: SocketAddr) -> (SocketAddr, Arc<Self>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (proxy, link) = (listener.local_addr().unwrap(), Arc::new(self));
         tokio::spawn(link.clone().serve(listener, addr));
@@ -95,7 +95,7 @@ impl Link {
 
 fn sealed(len: usize) -> Vec<u8> {
     let header = (7u32, [0u8; 32], 0u64, SnapshotMeta::default());
-    let mut data = b"MATCH-SNAPSHOT-5\n".to_vec();
+    let mut data = b"MATCH-SNAPSHOT-6\n".to_vec();
     bincode::serialize_into(&mut data, &header).unwrap();
     data.resize(data.len() + len, FILL);
     let checksum = Sha256::digest(&data);
@@ -203,7 +203,7 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
     let mut pending = Box::pin(peer.info(7));
     tokio::select! {
         r = &mut pending => panic!("unexpected early reply {r:?}"),
-        r = peer.info(8) => assert_eq!(r.0, 2),
+        r = peer.info(8) => assert_eq!(r.0.0, 2),
     }
     let before = peer.link.uploaded.load(SeqCst);
     let error = peer.stale_snapshot(9, 64 * MIB).await.unwrap_err();
@@ -212,7 +212,7 @@ async fn a_stalled_or_missing_group_does_not_disturb_the_shared_connection() {
     assert!(sent < 48 * MIB, "sent {sent} bytes to a missing group");
     assert_eq!(peer.stale_snapshot(7, MIB + 13).await.unwrap(), vote);
     release.send(()).unwrap();
-    assert_eq!(pending.as_mut().await.0, 2);
+    assert_eq!(pending.as_mut().await.0.0, 2);
     drop(pending);
     assert_eq!(peer.connections(), 1);
     peer.node.shutdown().await;

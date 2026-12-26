@@ -1,4 +1,5 @@
 mod demo;
+mod entry;
 mod load;
 mod report;
 mod workload;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser};
+use clap::{Args, Parser, ValueEnum};
 use match_core::ContractId;
 use match_raft::{
     BatcherConfig, GroupOptions, GrpcRouter, MultiRaftNode, NodeRole, NoopDownstream, RelayConfig,
@@ -17,6 +18,7 @@ use match_raft::{
 };
 use tracing_subscriber::EnvFilter;
 
+use entry::{Desk, Target};
 use report::{GroupReport, Report, cpu_and_rss};
 
 #[cfg(not(target_os = "macos"))]
@@ -36,6 +38,12 @@ enum Cli {
     },
     #[command(about = "Measure throughput and latency of 3 Voters with gRPC and a real WAL")]
     Bench(BenchArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Entry {
+    Leader,
+    Follower,
 }
 
 #[derive(Args, Clone)]
@@ -66,6 +74,9 @@ struct BenchArgs {
     depth: usize,
     #[arg(long, default_value_t = 5)]
     cross_pct: u32,
+    #[arg(long)]
+    #[arg(help = "Send each contract over one gRPC order entry stream to this kind of node")]
+    entry: Option<Entry>,
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -142,11 +153,22 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
         let leader = wait_for_leader(raft, Duration::from_secs(5)).await?;
         leaders.insert(id, &nodes[leader as usize - 1]);
     }
-    let targets = groups.iter().flat_map(|ids| {
-        let batcher = &leaders[&ids[0]].groups[&ids[0]].batcher;
-        ids.iter().map(|&contract| (contract, batcher.clone()))
-    });
-    let targets = targets.collect();
+    let mut targets = Vec::new();
+    for (&group, leader) in &leaders {
+        let node = match args.entry {
+            Some(Entry::Follower) => &nodes[leader.node_id as usize % 3],
+            _ => leader,
+        };
+        let (addr, _) = node.serve_orders("127.0.0.1:0".parse()?).await?;
+        let ids = groups.iter().find(|ids| ids[0] == group);
+        for &contract in ids.context("missing group")?.iter() {
+            let target = match args.entry {
+                Some(_) => Target::Stream(Arc::new(Desk::open(addr).await?)),
+                None => Target::Queue(leader.groups[&group].batcher.clone()),
+            };
+            targets.push((contract, target));
+        }
+    }
     let before = cpu_and_rss();
     let (counts, elapsed) = if args.rates.is_empty() {
         load::run_closed(targets, &args).await?

@@ -88,10 +88,6 @@ pub struct DownstreamRecord {
 pub type DeliveryFuture = BoxFuture<'static, Result<()>>;
 
 pub trait DownstreamSink: Send + Sync + 'static {
-    fn supports(&self, _contract_id: ContractId) -> bool {
-        true
-    }
-
     fn routing(&self) -> Routing {
         Routing::default()
     }

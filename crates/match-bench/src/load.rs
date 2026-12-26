@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use match_core::{ContractId, MatchCommand, RaftResponse, RejectReason};
 use match_raft::metrics::LatencyHist;
-use match_raft::{BatcherError, CommandBatcher};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, spawn_blocking};
 
 use crate::BenchArgs;
+use crate::entry::Target;
 use crate::workload::ContractWorkload;
 
-pub type Leaders = Vec<(ContractId, CommandBatcher)>;
+pub type Targets = Vec<(ContractId, Target)>;
 
 #[derive(Default)]
 pub struct LoadCounts {
@@ -29,12 +29,7 @@ pub struct LoadCounts {
 }
 
 impl LoadCounts {
-    fn record(
-        &mut self,
-        cmd: MatchCommand,
-        result: Result<RaftResponse, BatcherError>,
-        latency: Duration,
-    ) {
+    fn record(&mut self, cmd: MatchCommand, result: Result<RaftResponse>, latency: Duration) {
         match result.map(|r| (r.rejection, r.trades_executed)) {
             Err(_) => self.failed += 1,
             Ok((Some(reason), _)) => *self.rejected.entry(reason).or_default() += 1,
@@ -61,16 +56,16 @@ impl LoadCounts {
     }
 }
 
-pub async fn run_closed(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
+pub async fn run_closed(targets: Targets, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
     let (start_tx, _) = watch::channel(Instant::now());
     let duration = Duration::from_secs(args.duration_secs);
     let mut tasks = JoinSet::new();
-    let contracts = leaders.len();
-    for (idx, (contract_id, batcher)) in leaders.into_iter().enumerate() {
+    let contracts = targets.len();
+    for (idx, (contract_id, target)) in targets.into_iter().enumerate() {
         let next_id = Arc::new(AtomicU64::new(1));
         let extra = usize::from(idx < args.concurrency % contracts);
         for w in 0..args.concurrency / contracts + extra {
-            let batcher = batcher.clone();
+            let target = target.clone();
             let seed = (u64::from(contract_id) << 32) ^ ((idx as u64) << 16) ^ (w as u64 + 1);
             let mut workload =
                 ContractWorkload::new(seed, args.depth, args.cross_pct, next_id.clone());
@@ -82,7 +77,7 @@ pub async fn run_closed(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCount
                 while Instant::now() < deadline {
                     let cmd = workload.next_command();
                     let submitted = Instant::now();
-                    let result = batcher.submit(contract_id, cmd).await;
+                    let result = target.submit(contract_id, cmd).await;
                     done.record(cmd, result, submitted.elapsed());
                 }
                 done
@@ -101,7 +96,7 @@ pub async fn run_closed(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCount
 struct Sample {
     id: ContractId,
     command: MatchCommand,
-    result: Result<RaftResponse, BatcherError>,
+    result: Result<RaftResponse>,
     latency: Duration,
     scheduled: Duration,
 }
@@ -116,7 +111,7 @@ impl Sample {
     }
 }
 
-pub async fn run_paced(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
+pub async fn run_paced(targets: Targets, args: &BenchArgs) -> Result<(LoadCounts, f64)> {
     let args = args.clone();
     let duration = Duration::from_secs(args.duration_secs);
     let (mut jobs, mut counts, start) = spawn_blocking(move || -> Result<_> {
@@ -130,7 +125,7 @@ pub async fn run_paced(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCounts
             let ns = (u128::from(n) * k + i as u128) * 1_000_000_000 / (rate * k);
             Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64)
         };
-        for (i, &(id, _)) in leaders.iter().enumerate() {
+        for (i, &(id, _)) in targets.iter().enumerate() {
             let ids = Arc::new(AtomicU64::new(1));
             let workload = ContractWorkload::new(id.into(), args.depth, args.cross_pct, ids);
             workloads.push(workload);
@@ -150,10 +145,10 @@ pub async fn run_paced(leaders: Leaders, args: &BenchArgs) -> Result<(LoadCounts
                 counts.load_shed += 1;
             } else {
                 let command = workloads[i].next_command();
-                let (id, batcher) = leaders[i].clone();
+                let (id, target) = targets[i].clone();
                 jobs.spawn(async move {
                     let submitted = Instant::now();
-                    let result = batcher.submit(id, command).await;
+                    let result = target.submit(id, command).await;
                     let end = Instant::now();
                     Sample {
                         id,

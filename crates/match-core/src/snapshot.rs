@@ -26,6 +26,7 @@ pub struct SnapshotOrder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderBookSnapshot {
     pub rules: ContractRules,
+    pub delisted: bool,
     pub recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     pub contract_id: ContractId,
     pub next_seq: SeqId,
@@ -45,6 +46,7 @@ impl OrderBookSnapshot {
         };
         rules.valid()
             && self.next_seq.min(self.next_public_seq) > 0
+            && !(self.delisted && !self.orders.is_empty())
             && self.orders.iter().all(|o| {
                 matches!(o.tif, TimeInForce::Gtc | TimeInForce::PostOnly)
                     && rules.check_limit(o.price, o.original_qty).is_ok()
@@ -74,6 +76,7 @@ impl OrderBook {
         }
         OrderBookSnapshot {
             rules: self.rules.clone(),
+            delisted: self.delisted,
             recent: self.recent.clone(),
             contract_id: self.contract_id,
             next_seq: self.next_seq,
@@ -91,6 +94,7 @@ impl OrderBook {
             .max(snap.orders.len().saturating_mul(2))
             .max(64);
         let mut book = Self::with_rules(snap.contract_id, capacity, snap.rules.clone());
+        book.delisted = snap.delisted;
         book.recent = snap.recent.clone();
         book.next_seq = snap.next_seq;
         book.public.next_seq = snap.next_public_seq;
@@ -112,6 +116,7 @@ impl OrderBook {
             self.next_seq,
             self.public.next_seq,
             self.timestamp_ns,
+            u8::from(self.delisted),
             r.tick_size,
             r.qty_step,
             r.min_qty

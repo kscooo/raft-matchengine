@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -25,6 +26,7 @@ use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::config::{GroupId, LogId, MatchRaft, NodeId, Snapshot, SnapshotData, TypeConfig, Vote};
+use crate::directory::Directory;
 use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::state_machine::NodeRole;
 use crate::storage::snapshot;
@@ -47,10 +49,9 @@ const APPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub type PeerInfo = (NodeId, NodeRole, [u8; 32]);
-pub type DispatchTable = Arc<RwLock<HashMap<GroupId, MatchRaft>>>;
+pub type PeerIdentity = (NodeId, NodeRole, [u8; 32]);
+pub type PeerInfo = (PeerIdentity, bool);
 
-type Client = RaftTransportClient<Channel>;
 type RpcResult = Result<Response<RaftReply>, Status>;
 pub type AppendReply = Result<Option<LogId>, Result<(LogId, Option<Vec<LogId>>), Vote>>;
 
@@ -59,6 +60,7 @@ pub enum Lane {
     Replication,
     Heartbeat,
     Snapshot,
+    Orders,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,23 +86,23 @@ fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, Status> {
 
 #[derive(Clone, Default)]
 pub struct GrpcRouter {
-    peers: Arc<RwLock<HashMap<NodeId, SocketAddr>>>,
-    clients: Arc<RwLock<HashMap<(NodeId, Lane), Client>>>,
+    peers: Arc<RwLock<HashMap<NodeId, String>>>,
+    channels: Arc<RwLock<HashMap<(NodeId, Lane), Channel>>>,
 }
 
 impl GrpcRouter {
-    pub fn add_peer(&self, node_id: NodeId, addr: SocketAddr) {
-        let mut clients = self.clients.write();
-        self.peers.write().insert(node_id, addr);
-        clients.retain(|&(target, _), _| target != node_id);
+    pub fn add_peer(&self, node_id: NodeId, addr: impl Display) {
+        let mut channels = self.channels.write();
+        self.peers.write().insert(node_id, addr.to_string());
+        channels.retain(|&(target, _), _| target != node_id);
     }
 
-    fn client(&self, target: NodeId, lane: Lane) -> Result<Client, Status> {
-        if let Some(client) = self.clients.read().get(&(target, lane)) {
-            return Ok(client.clone());
+    pub(crate) fn channel(&self, target: NodeId, lane: Lane) -> Result<Channel, Status> {
+        if let Some(channel) = self.channels.read().get(&(target, lane)) {
+            return Ok(channel.clone());
         }
-        let mut clients = self.clients.write();
-        let addr = self.peers.read().get(&target).copied();
+        let mut channels = self.channels.write();
+        let addr = self.peers.read().get(&target).cloned();
         let addr = addr.ok_or_else(|| Status::not_found(format!("unknown peer {target}")))?;
         let endpoint = Endpoint::from_shared(format!("http://{addr}")).map_err(internal)?;
         let channel = endpoint
@@ -109,8 +111,8 @@ impl GrpcRouter {
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .connect_lazy();
-        let client = clients.entry((target, lane));
-        Ok(client.or_insert(Client::new(channel)).clone())
+        let entry = channels.entry((target, lane));
+        Ok(entry.or_insert(channel).clone())
     }
 
     pub async fn call<T: DeserializeOwned>(
@@ -123,7 +125,7 @@ impl GrpcRouter {
     ) -> Result<T, Unreachable<TypeConfig>> {
         let send = async {
             let payload = encode(&rpc)?;
-            let mut client = self.client(target, lane)?;
+            let mut client = RaftTransportClient::new(self.channel(target, lane)?);
             let reply = client.call(RaftRequest { group_id, payload }).await?;
             decode(&reply.into_inner().payload)
         };
@@ -146,7 +148,7 @@ impl GrpcRouter {
             });
             let parts = std::iter::once(vote).chain(chunks);
             let parts = parts.map(move |payload| RaftRequest { group_id, payload });
-            let mut client = self.client(target, Lane::Snapshot)?;
+            let mut client = RaftTransportClient::new(self.channel(target, Lane::Snapshot)?);
             let reply = client
                 .install_snapshot(futures::stream::iter(parts))
                 .await?;
@@ -164,11 +166,11 @@ fn flatten<T, E: std::error::Error + 'static>(
         .map_err(|e| Unreachable::new(&e))
 }
 
-struct RaftService(DispatchTable);
+struct RaftService(Directory);
 
 impl RaftService {
     fn group(&self, group_id: GroupId) -> Result<MatchRaft, Status> {
-        let raft = self.0.read().get(&group_id).cloned();
+        let raft = (self.0.groups.read().get(&group_id)).map(|g| g.raft.clone());
         raft.ok_or_else(|| Status::not_found(format!("group {group_id} not found")))
     }
 }
@@ -180,8 +182,9 @@ impl RaftTransport for RaftService {
         let raft = self.group(group_id)?;
         let payload = match decode(&payload)? {
             Rpc::PeerInfo => {
-                let info = raft.with_state_machine(|sm| Box::pin(async move { sm.peer_info() }));
-                encode(&info.await.map_err(internal)?)
+                let info = raft.with_state_machine(|sm| Box::pin(async move { sm.identity() }));
+                let initialized = raft.is_initialized().await.map_err(internal)?;
+                encode(&(info.await.map_err(internal)?, initialized))
             }
             Rpc::AppendEntries(rpc) => {
                 let result = raft.append_entries(rpc).await.map_err(internal)?;
@@ -222,8 +225,8 @@ impl RaftTransport for RaftService {
     }
 }
 
-pub(crate) fn raft_service(groups: DispatchTable) -> Routes {
-    let service = RaftTransportServer::new(RaftService(groups));
+pub(crate) fn raft_service(directory: Directory) -> Routes {
+    let service = RaftTransportServer::new(RaftService(directory));
     Routes::new(service.max_decoding_message_size(MAX_MESSAGE))
 }
 

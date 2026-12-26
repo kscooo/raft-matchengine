@@ -17,6 +17,7 @@ const ROW: usize = 56;
 struct Book {
     contract_id: ContractId,
     rules: ContractRules,
+    delisted: bool,
     next_seq: u64,
     next_public_seq: u64,
     timestamp_ns: u64,
@@ -34,6 +35,7 @@ pub(super) fn encode(out: &mut Vec<u8>, state: &State) -> io::Result<()> {
         let book = Book {
             contract_id: b.contract_id,
             rules: b.rules.clone(),
+            delisted: b.delisted,
             next_seq: b.next_seq,
             next_public_seq: b.next_public_seq,
             timestamp_ns: b.timestamp_ns,
@@ -104,6 +106,7 @@ pub(super) fn decode(body: &[u8]) -> io::Result<State> {
         let book = OrderBookSnapshot {
             contract_id: b.contract_id,
             rules: b.rules,
+            delisted: b.delisted,
             next_seq: b.next_seq,
             next_public_seq: b.next_public_seq,
             timestamp_ns: b.timestamp_ns,

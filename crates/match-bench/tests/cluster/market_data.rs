@@ -32,7 +32,7 @@ async fn quotes(
     book.public.events.unwrap()
 }
 
-fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
+pub(super) fn follow(full: Depth, events: &[PublicMarketEvent]) -> Depth {
     let (mut seq, mut timestamp_ns) = (full.seq, full.timestamp_ns);
     let mut levels = [full.bids, full.asks].map(|side| {
         let levels = side
@@ -115,7 +115,7 @@ pub(super) async fn dial(n: &MultiRaftNode) -> Client {
     Client::new(endpoint.connect().await.unwrap())
 }
 
-async fn pull(client: &Client, contract_id: u32) -> Result<Depth, Status> {
+pub(super) async fn pull(client: &Client, contract_id: u32) -> Result<Depth, Status> {
     let mut client = client.clone();
     let reply = client.get_depth(ContractRequest { contract_id });
     let book = timeout(WAIT, reply).await.unwrap()?.into_inner();
@@ -131,14 +131,14 @@ async fn pull(client: &Client, contract_id: u32) -> Result<Depth, Status> {
     })
 }
 
-struct Feed {
+pub(super) struct Feed {
     stream: Streaming<UpdateBatch>,
-    events: Vec<PublicMarketEvent>,
+    pub events: Vec<PublicMarketEvent>,
     largest: usize,
 }
 
 impl Feed {
-    async fn open(client: &Client, contract_id: u32) -> Result<Self, Status> {
+    pub async fn open(client: &Client, contract_id: u32) -> Result<Self, Status> {
         let mut client = client.clone();
         let reply = client.subscribe(ContractRequest { contract_id });
         Ok(Self {
@@ -162,7 +162,7 @@ impl Feed {
         self.events.last().map(PublicMarketEvent::seq)
     }
 
-    async fn until(&mut self, seq: u64) {
+    pub async fn until(&mut self, seq: u64) {
         while self.last() < Some(seq) {
             self.next().await.unwrap();
         }

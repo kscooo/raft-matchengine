@@ -57,12 +57,15 @@ mod groups;
 mod invariants;
 mod kafka;
 mod large_snapshot;
+mod listing;
 mod market_data;
+mod orders;
 mod partial_commit;
 mod process;
 mod relay;
 mod retries;
 mod s3;
+mod server;
 mod shards;
 mod snapshot;
 mod transport;
@@ -498,7 +501,7 @@ fn two_books() -> BTreeMap<u32, ContractRules> {
 async fn config_id(n: &MultiRaftNode) -> [u8; 32] {
     let (id, group_id) = (n.node_id, group(n).group_id);
     let info = (n.router).call(id, Lane::Replication, group_id, Rpc::PeerInfo, WAIT);
-    let (_, _, config_id): PeerInfo = info.await.unwrap();
+    let ((_, _, config_id), _): PeerInfo = info.await.unwrap();
     config_id
 }
 
