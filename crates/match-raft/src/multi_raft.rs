@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use match_api::proto::order_entry_server::OrderEntryServer;
+use match_core::ContractId;
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, SnapshotPolicy};
 use raft_log::FlushMetrics;
@@ -77,6 +79,7 @@ impl SnapshotSchedule {
 pub struct GroupOptions {
     pub group_id: GroupId,
     pub role: NodeRole,
+    pub contract_range: RangeInclusive<ContractId>,
     pub root_dir: PathBuf,
     pub s3_snapshots: Option<S3Snapshots>,
     pub install_snapshot_timeout_ms: u64,
@@ -92,6 +95,7 @@ impl GroupOptions {
         Self {
             group_id,
             role,
+            contract_range: 0..=ContractId::MAX,
             root_dir: root_dir.into(),
             s3_snapshots: None,
             install_snapshot_timeout_ms: 5_000,
@@ -219,7 +223,13 @@ impl MultiRaftNode {
         let metrics = observer.metrics.clone();
         let name = format!("node-{node_id}-market-{group_id}");
         let dir = opts.root_dir.join(name);
-        let identity = (b"MATCH-WAL-3", node_id, group_id, role);
+        let identity = (
+            b"MATCH-WAL-4",
+            node_id,
+            group_id,
+            role,
+            &opts.contract_range,
+        );
         let mut log = LogStore::open(&dir, &identity, metrics.clone())?;
         let (outbox, relay_rx) = Outbox::new(opts.relay_config, observer.clone());
         let sm = MatchStateMachine::new(
@@ -265,6 +275,7 @@ impl MultiRaftNode {
             raft: raft.clone(),
             batcher: batcher.clone(),
             identity: (node_id, role),
+            contract_range: opts.contract_range,
         };
         self.directory.groups.write().insert(group_id, served);
         let handle = ContractGroupHandle {

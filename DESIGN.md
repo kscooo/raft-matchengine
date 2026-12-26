@@ -38,10 +38,10 @@ Each group has one bounded queue of 8,192 commands by default, and a full queue 
 
 `ListContract` and `DelistContract` belong to the same service. Each is one Raft log entry that takes effect at the same position on every replica, without a restart, and repeating a request gives the same result.
 
-- **Listing**　Carries the trading rules. Without `group_id` a new contract goes to the lowest group on that node. Rules that differ from the current ones return `ALREADY_EXISTS`. To change them, delist and list again.
+- **Listing**　Carries the contract ID and the trading rules. Each group owns a range of IDs, set as `contract_range` in the config, and the ID decides the group. An ID that is delisted or listed with other rules returns `ALREADY_EXISTS`.
 - **Delisting**　Stops new orders and cancels every resting order, with one event of reason `ContractDelisted` each. A consumer that has processed the `last_seq` of the reply knows the book is empty. The other contracts of the group wait for it, about 0.1 s for a million orders.
-- **Listing again**　`seq`, the market data numbers and the order IDs of the last 10 minutes continue.
-- **One group per contract**　Moving a contract to another group is not supported yet.
+- **IDs are not reused**　A delisted ID cannot be listed again, or late orders for the old contract would trade in the new one. To relaunch a contract or change its rules, the gateway takes a new ID.
+- **Ranges are fixed**　The ranges of groups must not overlap. A node refuses to start when the range of an existing group has changed, so leave enough room from the start.
 
 ### Delivery
 

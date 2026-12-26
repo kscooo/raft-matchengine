@@ -48,6 +48,7 @@ prefix = "test-cluster"
 
 [[groups]]
 id = 1
+contract_range = [1, 999]
 voters = [1, 2, 3]
 market_data_learners = [4]
 snapshot_learners = [5]
@@ -114,6 +115,16 @@ async fn killed_servers_come_back() {
     for ports in &mut servers.ports {
         *ports = ports.map(|_| free.next().unwrap());
     }
+    for (range, refusal) in [
+        ("[999, 1000]", "groups 1 and 2 share contracts"),
+        ("[0, 1000]", "groups 2 and 1 share contracts"),
+        ("[2000, 1000]", "the contract range of group 2 is empty"),
+    ] {
+        let other = format!("[[groups]]\nid = 2\ncontract_range = {range}\nvoters = [4]");
+        let config = toml::from_str(&(servers.config(1) + &other)).unwrap();
+        let error = match_server::run(config, 1).await.unwrap_err();
+        assert_eq!(error.to_string(), refusal);
+    }
     for id in [1, 5, 4, 3, 2] {
         servers.start(id);
         sleep(Duration::from_millis(200)).await;
@@ -121,11 +132,7 @@ async fn killed_servers_come_back() {
     let client = servers.dial(4).await;
     let mut desk = Desk::open(&client).await;
     for contract in [1, 2] {
-        wait_until!(
-            list(&client, contract, None, Default::default())
-                .await
-                .is_ok()
-        );
+        wait_until!(list(&client, contract, Default::default()).await.is_ok());
         wait_until!(desk.ask(contract, cancel(1, 1)).await.is_ok());
     }
 

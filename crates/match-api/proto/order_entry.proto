@@ -71,8 +71,7 @@ message Executed {
 
 message ListContractRequest {
   uint32 contract_id = 1;
-  optional uint32 group_id = 2;
-  ContractRules rules = 3;
+  ContractRules rules = 2;
 }
 
 message ContractReply {

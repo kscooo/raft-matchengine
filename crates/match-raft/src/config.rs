@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use match_api::Executed;
@@ -77,6 +78,7 @@ pub(crate) struct ServedGroup {
     pub raft: MatchRaft,
     pub batcher: CommandBatcher,
     pub identity: (NodeId, NodeRole),
+    pub contract_range: RangeInclusive<ContractId>,
 }
 
 #[derive(Clone)]

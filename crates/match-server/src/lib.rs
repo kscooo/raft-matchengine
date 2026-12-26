@@ -51,6 +51,7 @@ pub struct S3 {
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub id: GroupId,
+    pub contract_range: [u32; 2],
     pub voters: BTreeSet<NodeId>,
     #[serde(default)]
     pub snapshot_learners: BTreeSet<NodeId>,
@@ -92,6 +93,20 @@ impl Group {
     }
 }
 
+fn check_ranges(groups: &[Group]) -> Result<()> {
+    let ranges = groups.iter().map(|group| (group.contract_range, group.id));
+    let mut ranges: Vec<_> = ranges.collect();
+    ranges.sort();
+    for ([first, last], id) in &ranges {
+        ensure!(first <= last, "the contract range of group {id} is empty");
+    }
+    for pair in ranges.windows(2) {
+        let (([_, last], a), ([first, _], b)) = (pair[0], pair[1]);
+        ensure!(last < first, "groups {a} and {b} share contracts");
+    }
+    Ok(())
+}
+
 async fn terminated() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     tokio::select! {
@@ -101,6 +116,7 @@ async fn terminated() -> Result<()> {
 }
 
 pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
+    check_ranges(&config.groups)?;
     let known = config.nodes.iter().any(|node| node.id == node_id);
     ensure!(known, "node {node_id} is not in the config");
     let router = GrpcRouter::default();
@@ -124,6 +140,8 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     for group in &hosted {
         let role = group.role(node_id).expect("hosted group");
         let mut opts = GroupOptions::new(group.id, role, &config.data_dir);
+        let [first, last] = group.contract_range;
+        opts.contract_range = first..=last;
         opts.s3_snapshots = s3.clone();
         node.add_contract_group(opts, kafka.clone()).await?;
     }

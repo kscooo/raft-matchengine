@@ -29,12 +29,10 @@ async fn answer(
 pub(super) async fn list(
     client: &Client,
     contract_id: u32,
-    group_id: Option<u32>,
     rules: ContractRules,
 ) -> Result<ContractReply, Status> {
     let request = ListContractRequest {
         contract_id,
-        group_id,
         rules: Some(rules.encode()),
     };
     answer(client.clone().list_contract(request)).await
@@ -45,6 +43,10 @@ pub(super) async fn delist(client: &Client, contract_id: u32) -> Result<Contract
     answer(client.clone().delist_contract(request)).await
 }
 
+fn code(reply: Result<ContractReply, Status>) -> Code {
+    reply.unwrap_err().code()
+}
+
 async fn applied(nodes: &[MultiRaftNode], reply: &ContractReply) {
     for n in nodes {
         let g = Group(n.group(reply.group_id).unwrap());
@@ -53,7 +55,7 @@ async fn applied(nodes: &[MultiRaftNode], reply: &ContractReply) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_contract_is_listed_traded_delisted_and_relisted_without_a_restart() {
+async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
     let (net, mq) = (Net::new().listing(Rules::new()), Mq::new());
     let roles = [Voter, Voter, Voter, MarketDataLearner];
     let nodes = net.start(roles, plain, |_| mq.clone()).await;
@@ -65,9 +67,7 @@ async fn a_contract_is_listed_traded_delisted_and_relisted_without_a_restart() {
     let feeds = watch(&nodes[3]).await;
     assert_eq!(pull(&feeds, 9).await.unwrap_err().code(), Code::NotFound);
 
-    let listed = list(&clients[3], 9, None, Default::default())
-        .await
-        .unwrap();
+    let listed = list(&clients[3], 9, Default::default()).await.unwrap();
     assert_eq!((listed.group_id, listed.last_seq), (1, 0));
     applied(&nodes, &listed).await;
     let mut feed = updates(&feeds, 9).await.unwrap();
@@ -117,13 +117,18 @@ async fn a_contract_is_listed_traded_delisted_and_relisted_without_a_restart() {
         let _ = book.execute(cmd);
     }
 
-    let back = list(&clients[2], 9, None, strict()).await.unwrap();
-    assert_eq!(back.last_seq, book.state.next_seq - 1);
-    applied(&nodes, &back).await;
-    (book.state.rules, book.state.delisted) = (strict(), false);
+    for rules in [ContractRules::default(), strict()] {
+        let again = list(&clients[2], 9, rules).await;
+        assert_eq!(code(again), Code::AlreadyExists);
+    }
+    let next = list(&clients[2], 10, strict()).await.unwrap();
+    assert_eq!(next.last_seq, 0);
+    applied(&nodes, &next).await;
+    let mut feed = updates(&feeds, 10).await.unwrap();
+    let mut next = OrderBook::new(10, strict());
     let full = Some(OpenOrderLimitExceeded);
     for (cmd, reason) in [
-        (gtc(5, Ask, 1_000, BIG), Some(DuplicateOrderId)),
+        (gtc(5, Ask, 1_000, BIG), None),
         (gtc(81, Ask, 1_001, BIG), Some(InvalidPrice)),
         (gtc(82, Ask, 100, BIG), Some(NotionalTooSmall)),
         (by_user(77, gtc(83, Ask, 1_000, BIG)), None),
@@ -131,13 +136,15 @@ async fn a_contract_is_listed_traded_delisted_and_relisted_without_a_restart() {
         (by_user(77, gtc(85, Ask, 1_010, BIG)), None),
         (by_user(77, gtc(86, Ask, 1_015, BIG)), full),
     ] {
-        let reply = desk.ask(9, cmd).await.unwrap();
-        let _ = book.execute(cmd);
-        assert_eq!(reply, (reason, 0, book.state.next_seq - 1));
+        let reply = desk.ask(10, cmd).await.unwrap();
+        let _ = next.execute(cmd);
+        assert_eq!(reply, (reason, 0, next.state.next_seq - 1));
     }
+    assert_eq!(desk.ask(9, late[0]).await, Err(Failure::ContractNotListed));
     g.settle(&nodes).await;
-    assert_eq!(mq.untimed(), book.state.events);
-    let now = g.state_machine.depth(9).unwrap();
+    assert_eq!(untimed(mq.of(9)), book.state.events);
+    assert_eq!(untimed(mq.of(10)), next.state.events);
+    let now = g.state_machine.depth(10).unwrap();
     feed.until(now.seq).await;
     assert_eq!(follow(Depth::default(), &feed.items).asks, now.asks);
     finish(nodes, &mq).await;
@@ -149,9 +156,12 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
     let mut nodes = vec![];
     for id in 1..=3 {
         let mut n = node(id);
-        for group_id in 1..=2 {
-            let mut opts = net.opts(Voter);
-            opts.group_id = group_id;
+        for (group_id, contract_range) in [(1, 10..=19), (2, 1..=9)] {
+            let opts = GroupOptions {
+                group_id,
+                contract_range,
+                ..net.opts(Voter)
+            };
             let added = n.add_contract_group(opts, Some(mq.clone()));
             added.await.unwrap();
         }
@@ -159,53 +169,62 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
         nodes.push(n);
     }
     let clients = join_all(nodes.iter().map(dial)).await;
-    let early = list(&clients[0], 9, None, strict()).await;
-    assert_eq!(early.unwrap_err().code(), Code::Unavailable);
+    let early = list(&clients[0], 9, strict()).await;
+    assert_eq!(code(early), Code::Unavailable);
     bootstrap(&nodes, 1, &Rules::new()).await;
-    bootstrap(&nodes, 2, &net.contracts).await;
-    let refused = |reply: Result<ContractReply, Status>| reply.unwrap_err().code();
+    bootstrap(&nodes, 2, &Rules::new()).await;
     let invalid = ContractRules {
         qty_step: 0,
         ..strict()
     };
-    for client in &clients {
-        for (contract, group) in [(9, None), (10, Some(2))] {
+    for (gone, client) in (5..).zip(&clients) {
+        let mut desk = Desk::open(client).await;
+        for (contract, group) in [(1, 2), (9, 2), (10, 1), (19, 1), (gone, 2)] {
             let mut listed = None;
             wait_until!({
-                listed = list(client, contract, group, strict()).await.ok();
+                listed = list(client, contract, strict()).await.ok();
                 listed.is_some()
             });
             let listed = listed.unwrap();
-            assert_eq!(listed.group_id, group.unwrap_or(1));
+            assert_eq!(listed.group_id, group);
             applied(&nodes, &listed).await;
-        }
-        for (contract, group, rules, code) in [
-            (9, None, ContractRules::default(), Code::AlreadyExists),
-            (9, Some(2), strict(), Code::FailedPrecondition),
-            (1, Some(1), strict(), Code::FailedPrecondition),
-            (1, None, strict(), Code::AlreadyExists),
-            (11, Some(3), strict(), Code::NotFound),
-            (11, None, invalid.clone(), Code::InvalidArgument),
-        ] {
-            let reply = list(client, contract, group, rules).await;
-            assert_eq!(refused(reply), code, "{contract} {group:?}");
-        }
-        assert_eq!(refused(delist(client, 11).await), Code::NotFound);
-
-        let mut desk = Desk::open(client).await;
-        for contract in [1, 9, 10] {
             assert!(desk.ask(contract, gtc(1, Ask, 1_000, BIG)).await.is_ok());
         }
-        let first = delist(client, 10).await.unwrap();
+        for (contract, rules, refusal) in [
+            (9, ContractRules::default(), Code::AlreadyExists),
+            (11, invalid.clone(), Code::InvalidArgument),
+            (0, strict(), Code::NotFound),
+            (20, strict(), Code::NotFound),
+        ] {
+            let reply = list(client, contract, rules).await;
+            assert_eq!(code(reply), refusal, "{contract}");
+        }
+        assert_eq!(code(delist(client, 11).await), Code::NotFound);
+
+        let first = delist(client, gone).await.unwrap();
         applied(&nodes, &first).await;
-        let second = delist(client, 10).await.unwrap();
+        let second = delist(client, gone).await.unwrap();
         assert_eq!(first.last_seq, second.last_seq);
-        let elsewhere = list(client, 10, Some(1), strict()).await;
-        assert_eq!(refused(elsewhere), Code::FailedPrecondition);
-        let back = list(client, 10, None, strict()).await.unwrap();
-        assert_eq!((back.group_id, back.last_seq), (2, first.last_seq));
-        applied(&nodes, &back).await;
+        let back = list(client, gone, strict()).await;
+        assert_eq!(code(back), Code::AlreadyExists);
     }
+
+    let rivals = clients.iter().zip([1, 2, 5]).map(async |(client, tick)| {
+        let rules = ContractRules {
+            tick_size: tick,
+            ..strict()
+        };
+        list(client, 12, rules).await.map(|_| tick)
+    });
+    let rivals = join_all(rivals).await;
+    let won: Vec<_> = rivals.iter().flatten().copied().collect();
+    assert_eq!(won.len(), 1, "{rivals:?}");
+    for n in &nodes {
+        let rules = |id| n.group(id).unwrap().state_machine.rules(12);
+        wait_until!(rules(1).is_some_and(|r| r.tick_size == won[0]));
+        assert_eq!(rules(2), None);
+    }
+
     let raft = &nodes[0].groups[&1].raft;
     let leader = wait_for_leader(raft, WAIT).await.unwrap() as usize - 1;
     let unchecked = RaftPayload::List {
@@ -229,14 +248,14 @@ async fn listings_survive_a_wal_replay_and_a_snapshot() {
     let client = dial(&nodes[leading]).await;
     let mut desk = Desk::open(&client).await;
     for contract in [5, 6] {
-        list(&client, contract, None, strict()).await.unwrap();
+        list(&client, contract, strict()).await.unwrap();
         let resting = gtc(1, Ask, 1_000, BIG);
         assert!(matches!(desk.ask(contract, resting).await, Ok((None, ..))));
     }
     delist(&client, 5).await.unwrap();
     wait_until!(g.pending() == 0);
     all[3].publish_to(g, g.watermark()).await;
-    list(&client, 5, None, Default::default()).await.unwrap();
+    list(&client, 7, Default::default()).await.unwrap();
     delist(&client, 6).await.unwrap();
     net.heal(lagging);
     g.reconnect(lagging).await;
@@ -253,12 +272,16 @@ async fn listings_survive_a_wal_replay_and_a_snapshot() {
     }
     for n in &nodes {
         let mut desk = Desk::open(&dial(n).await).await;
-        wait_until!(desk.ask(5, cancel(1, 1)).await.is_ok());
-        let refused = desk.ask(6, cancel(1, 1)).await;
-        assert_eq!(refused, Err(Failure::ContractNotListed));
+        wait_until!(desk.ask(7, cancel(1, 1)).await.is_ok());
+        for gone in [5, 6] {
+            let refused = desk.ask(gone, cancel(1, 1)).await;
+            assert_eq!(refused, Err(Failure::ContractNotListed));
+            let back = list(&dial(n).await, gone, strict()).await;
+            assert_eq!(code(back), Code::AlreadyExists);
+        }
     }
     let g = group(&nodes[0]);
-    assert_eq!(g.state_machine.rules(5), Some(Default::default()));
+    assert_eq!(g.state_machine.rules(7), Some(Default::default()));
     assert_eq!(g.active(), 0);
     stop(nodes).await;
 }
@@ -271,7 +294,8 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
     let clients = join_all(nodes.iter().map(dial)).await;
     let mut ends = vec![];
     for round in 1..=3u64 {
-        let listed = list(&clients[0], 9, None, Default::default()).await;
+        let contract = 8 + round as u32;
+        let listed = list(&clients[0], contract, Default::default()).await;
         applied(&nodes, &listed.unwrap()).await;
         let load = async |(user, client): (u64, &Client)| {
             let mut desk = Desk::open(client).await;
@@ -280,7 +304,7 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
                 for i in 0..32 {
                     let id = round << 40 | user << 32 | n << 8 | i;
                     let (side, price) = if i % 2 == 0 { (Bid, 99) } else { (Ask, 100) };
-                    desk.push(9, gtc(id, side, price + (id % 3) as i64 - 1, 1 + i));
+                    desk.push(contract, gtc(id, side, price + (id % 3) as i64 - 1, 1 + i));
                 }
                 for result in desk.replies(32).await.into_values() {
                     match result {
@@ -294,12 +318,14 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
         };
         let stop = async {
             wait_until!(g.active() > 500);
-            delist(&clients[round as usize - 1], 9).await.unwrap()
+            delist(&clients[round as usize - 1], contract)
+                .await
+                .unwrap()
         };
         let (ran, gone) = tokio::join!(join_all((1..).zip(&clients).map(load)), stop);
         assert!(ran.iter().sum::<usize>() < 200 * 32 * 3);
         applied(&nodes, &gone).await;
-        ends.push(gone.last_seq);
+        ends.push((contract, gone.last_seq));
     }
     g.settle(&nodes).await;
     assert_eq!(g.active(), 0);
@@ -333,7 +359,7 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
             OrderRejected { reason, .. } => assert_eq!(reason, ContractDelisted),
             OrderAmended { .. } => unreachable!(),
         }
-        if ends.contains(&event.seq) {
+        if ends.contains(&(event.contract_id, event.seq)) {
             assert!(resting.is_empty(), "{} orders left", resting.len());
         }
     }
@@ -348,6 +374,7 @@ async fn listing_continues_after_a_leader_is_lost() {
     let clients = join_all(nodes.iter().map(dial)).await;
     let mut from = 0;
     for round in 0..4u64 {
+        let contract = 9 + round as u32;
         let old = wait_for_leader(&all[from].raft, WAIT).await.unwrap();
         from = old as usize % 3;
         let client = &clients[from];
@@ -357,13 +384,13 @@ async fn listing_continues_after_a_leader_is_lost() {
             net.isolate(old);
         };
         let listed = async {
-            wait_until!(list(client, 9, None, rules.clone()).await.is_ok());
+            wait_until!(list(client, contract, rules.clone()).await.is_ok());
         };
         tokio::join!(lose, listed);
         let mut desk = Desk::open(client).await;
         let resting = gtc(round + 1, Ask, 1_000, BIG);
-        wait_until!(desk.ask(9, resting).await.is_ok());
-        wait_until!(delist(client, 9).await.is_ok());
+        wait_until!(desk.ask(contract, resting).await.is_ok());
+        wait_until!(delist(client, contract).await.is_ok());
         net.heal(old);
         let leader = wait_for_leader(&all[from].raft, WAIT).await.unwrap() as usize - 1;
         all[leader].settle(&nodes).await;

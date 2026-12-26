@@ -144,7 +144,9 @@ fn check_identity(dir: &Path, identity: &[u8]) -> io::Result<()> {
     let (marker, wal) = (dir.join("group.meta"), dir.join("wal"));
     match fs::read(&marker) {
         Ok(stored) if stored != identity => {
-            return Err(invalid("WAL group identity mismatch"));
+            return Err(invalid(
+                "WAL group identity mismatch, the role or the contract range changed",
+            ));
         }
         Ok(_) if !wal.is_dir() => return Err(invalid("missing WAL segment directory")),
         Ok(_) => return Ok(()),

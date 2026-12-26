@@ -78,8 +78,14 @@ async fn restart_rejects_a_foreign_or_incomplete_wal() {
     n.shutdown().await;
 
     let mut n = node(1);
-    let error = refused(&mut n, net.opts(SnapshotLearner)).await;
-    assert!(error.contains("WAL group identity"), "{error}");
+    let grown = GroupOptions {
+        contract_range: 0..=9,
+        ..net.opts(Voter)
+    };
+    for changed in [net.opts(SnapshotLearner), grown] {
+        let error = refused(&mut n, changed).await;
+        assert!(error.contains("WAL group identity"), "{error}");
+    }
     let added = n.add_contract_group(net.opts(Voter), Some(mq));
     added.await.unwrap();
     let g = group(&n);

@@ -244,7 +244,7 @@ async fn write(
     })?;
     let applied = written.response().first();
     let applied = applied.ok_or_else(|| {
-        Status::already_exists("the contract is listed with different rules, delist it first")
+        Status::already_exists("the contract is delisted, or listed with different rules")
     })?;
     Ok(Response::new(ContractReply {
         group_id,
@@ -271,23 +271,19 @@ impl OrderEntry for OrderEntryService {
         &self,
         request: Request<ListContractRequest>,
     ) -> Result<Response<ContractReply>, Status> {
-        let mut request = request.into_inner();
+        let request = request.into_inner();
         let contract_id = request.contract_id;
-        let current = self.group_of(contract_id);
-        let lowest = || self.directory.groups.read().keys().next().copied();
-        let group_id = request.group_id.or(current).or_else(lowest);
-        let group_id = group_id.ok_or_else(|| Status::unavailable("no groups here"))?;
-        if let Some(current) = current.filter(|&current| current != group_id) {
-            return Err(Status::failed_precondition(format!(
-                "contract {contract_id} belongs to group {current}"
-            )));
-        }
+        let group_id = {
+            let groups = self.directory.groups.read();
+            let mut groups = groups.iter();
+            let owner = groups.find(|(_, group)| group.contract_range.contains(&contract_id));
+            owner.map(|(&group_id, _)| group_id)
+        };
+        let group_id =
+            group_id.ok_or_else(|| Status::not_found("no group here takes this contract"))?;
         let raft = match self.leader(group_id)? {
             Leader::Here(raft) => raft,
-            Leader::There(_, mut client) => {
-                request.group_id = Some(group_id);
-                return client.list_contract(request).await;
-            }
+            Leader::There(_, mut client) => return client.list_contract(request).await,
         };
         let rules = request.rules.and_then(Wire::decode);
         let rules = rules.filter(ContractRules::valid);
