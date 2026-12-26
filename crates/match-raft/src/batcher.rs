@@ -72,17 +72,16 @@ impl Writer {
         }
     }
 
-    fn refusal(&self, item: &Pending, now_ns: u64) -> Option<Failure> {
+    fn expired(&self, item: &Pending, now_ns: u64) -> bool {
         let waited = Duration::from_nanos(now_ns.saturating_sub(item.enqueued_ns));
         let cancel = matches!(item.cmd, MatchCommand::CancelOrder { .. });
-        if waited > self.config.max_queue_wait && !cancel {
-            return Some(Failure::QueueTimeout);
-        }
+        waited > self.config.max_queue_wait && !cancel
+    }
+
+    fn listed(&self, contract_id: ContractId) -> bool {
         let contracts = self.contracts.read();
-        let served = contracts.get(&item.contract_id);
-        let served =
-            served.is_some_and(|c| c.listed && c.sm.group_id() == self.outbox.observer.group_id);
-        (!served).then_some(Failure::ContractNotListed)
+        let served = contracts.get(&contract_id);
+        served.is_some_and(|c| c.listed && c.sm.group_id() == self.outbox.observer.group_id)
     }
 
     async fn write(&self, pending: &mut Vec<Pending>) {
@@ -90,14 +89,23 @@ impl Writer {
         let start_ns = monotonic_ns();
         let mut batches = BTreeMap::<ContractId, (Vec<MatchCommand>, Vec<Reply>)>::new();
         for item in pending.drain(..) {
-            if let Some(failure) = self.refusal(&item, start_ns) {
-                let _ = item.reply.send(Err(metrics.failed(failure)));
+            if self.expired(&item, start_ns) {
+                let _ = (item.reply).send(Err(metrics.failed(Failure::QueueTimeout)));
                 continue;
             }
             let (commands, replies) = batches.entry(item.contract_id).or_default();
             commands.push(item.cmd);
             replies.push(item.reply);
         }
+        batches.retain(|&contract_id, (_, replies)| {
+            let listed = self.listed(contract_id);
+            if !listed {
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Err(metrics.failed(Failure::ContractNotListed)));
+                }
+            }
+            listed
+        });
         if batches.is_empty() {
             return;
         }

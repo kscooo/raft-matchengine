@@ -74,24 +74,19 @@ impl Link {
         }
     }
 
-    fn closed(&self) -> bool {
-        self.unanswered.lock().is_none()
-    }
-
-    fn send(&self, request: OrderRequest, slot: Slot) {
+    fn send(&self, request: OrderRequest, slot: Slot) -> Result<(), Slot> {
         let mut unanswered = self.unanswered.lock();
         let Some(unanswered) = &mut *unanswered else {
-            return slot.reply(Err(Failure::NoLeader));
+            return Err(slot);
         };
         match unanswered.entry(request.request_id) {
             Entry::Occupied(_) => slot.reply(Err(Failure::InvalidRequest)),
-            Entry::Vacant(_) if self.requests.send(request).is_err() => {
-                slot.reply(Err(Failure::NoLeader));
-            }
+            Entry::Vacant(_) if self.requests.send(request).is_err() => return Err(slot),
             Entry::Vacant(entry) => {
                 entry.insert(Waiting { slot, sent: false });
             }
         }
+        Ok(())
     }
 }
 
@@ -167,10 +162,14 @@ impl OrderEntryService {
                     match self.enqueue(&request) {
                         Ok(Leader::Here(result)) => running.push(result.map(|r| slot.reply(r))),
                         Ok(Leader::There(id, client)) => {
-                            if links.get(&id).is_none_or(Link::closed) {
-                                links.insert(id, Link::open(client));
+                            let open = || Link::open(client.clone());
+                            let link = links.entry(id).or_insert_with(open);
+                            if let Err(slot) = link.send(request, slot) {
+                                *link = open();
+                                if let Err(slot) = link.send(request, slot) {
+                                    slot.reply(Err(Failure::NoLeader));
+                                }
                             }
-                            links[&id].send(request, slot);
                         }
                         Err(failure) => slot.reply(Err(failure)),
                     }

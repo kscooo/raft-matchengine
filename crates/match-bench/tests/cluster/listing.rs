@@ -206,6 +206,15 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
         assert_eq!((back.group_id, back.last_seq), (2, first.last_seq));
         applied(&nodes, &back).await;
     }
+    let raft = &nodes[0].groups[&1].raft;
+    let leader = wait_for_leader(raft, WAIT).await.unwrap() as usize - 1;
+    let unchecked = RaftPayload::List {
+        contract_id: 11,
+        rules: invalid,
+    };
+    let g = group(&nodes[leader]);
+    assert!(g.write(unchecked).await.is_empty());
+    assert!(g.state_machine.rules(11).is_none());
     stop(nodes).await;
 }
 

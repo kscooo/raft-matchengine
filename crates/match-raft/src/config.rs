@@ -36,7 +36,14 @@ pub enum RaftPayload {
 
 impl fmt::Display for RaftPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Batch {
+                contract_id,
+                commands,
+                ..
+            } => write!(f, "batch of {} for {contract_id}", commands.len()),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 

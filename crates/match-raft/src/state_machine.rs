@@ -252,7 +252,6 @@ impl MatchStateMachine {
         }
         let (mut responses, mut batch) = (Vec::new(), None);
         match entry.payload {
-            EntryPayload::Blank => {}
             EntryPayload::Membership(membership) => {
                 let node_id = self.observer.node_id;
                 if self.role != NodeRole::Voter && membership.voter_ids().any(|id| id == node_id) {
@@ -285,7 +284,7 @@ impl MatchStateMachine {
                 };
                 (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
             }
-            EntryPayload::Normal(RaftPayload::List { contract_id, rules }) => {
+            EntryPayload::Normal(RaftPayload::List { contract_id, rules }) if rules.valid() => {
                 let book = inner.books.entry(contract_id);
                 let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
                 if book.state.delisted {
@@ -307,6 +306,7 @@ impl MatchStateMachine {
                 (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
                 self.publish_contracts(inner);
             }
+            EntryPayload::Blank | EntryPayload::Normal(RaftPayload::List { .. }) => {}
         }
         inner.pending.extend(batch.clone());
         downstream.extend(batch.filter(|_| term.is_some()));
@@ -347,6 +347,7 @@ impl MatchStateMachine {
         let mut end = last + 1;
         let valid = (self.role == NodeRole::Voter || !voter)
             && next.len() == state.books.len()
+            && state.books.iter().all(|b| b.state.valid())
             && header.confirmed_watermark <= last
             && state.pending.iter().rev().all(|batch| {
                 let ordered = batch.log_index > header.confirmed_watermark && batch.log_index < end;

@@ -8,6 +8,7 @@ use tokio::sync::{Notify, oneshot};
 use super::*;
 
 const MAGIC_BYTES: usize = 17;
+const TICK_SIZE: usize = 12;
 
 fn commands<const N: usize>() -> [MatchCommand; N] {
     std::array::from_fn(|i| order(i as u64 + 1, [Ask, Bid, Ask, Bid, Bid][i]))
@@ -390,19 +391,19 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
     assert!(error.contains("snapshot checksum mismatch"), "{error}");
     std::fs::remove_file(&local).unwrap();
 
-    let sequence_gap = |b: &mut Vec<u8>| {
+    let flip = |b: &mut Vec<u8>, value: u64, find: fn(usize) -> usize| {
         let magic = [0x28, 0xb5, 0x2f, 0xfd];
         let at = b.windows(4).position(|w| w == magic).unwrap();
         let mut body = zstd::decode_all(&b[at..]).unwrap();
-        let last = body.len() - 80;
-        assert_eq!(body[last..last + 8], trade.last_seq.to_le_bytes());
-        body[last] ^= 1;
+        let field = find(body.len());
+        assert_eq!(body[field..field + 8], value.to_le_bytes());
+        body[field] ^= 1;
         b.truncate(at);
         b.extend(zstd::encode_all(&body[..], 1).unwrap());
     };
     let watermark = MAGIC_BYTES + 4;
     type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
-    let cases: [(&str, Damage<'_>); 9] = [
+    let cases: [(&str, Damage<'_>); 10] = [
         ("unsupported snapshot format", &|b| b[MAGIC_BYTES - 2] += 1),
         ("unsupported snapshot format", &|b| b.truncate(8)),
         ("wrong snapshot group", &|b| b[MAGIC_BYTES] ^= 1),
@@ -410,7 +411,10 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
         ("invalid recovery snapshot", &|b| {
             b[watermark..watermark + 8].copy_from_slice(&end.to_le_bytes())
         }),
-        ("invalid recovery snapshot", &sequence_gap),
+        ("invalid recovery snapshot", &|b| {
+            flip(b, trade.last_seq, |len| len - 80)
+        }),
+        ("invalid recovery snapshot", &|b| flip(b, 1, |_| TICK_SIZE)),
         ("incomplete frame", &|b| b.truncate(b.len() - 1)),
         ("trailing snapshot bytes", &|b| {
             b.extend(zstd::encode_all(&[0u8][..], 1).unwrap())

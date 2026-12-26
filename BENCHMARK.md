@@ -2,7 +2,7 @@
 
 English | [简体中文](./BENCHMARK.zh-CN.md)
 
-Measured on 2026-12-26 with three voters on one machine and the WAL synced to NVMe, 16 contracts in 4 groups process about **3.11 million successful commands per second**. The replicas share one machine and one disk and each run lasts only 3 seconds, so this is a short peak, not the sustained capacity of a real deployment.
+Measured on 2026-12-26 with three voters on one machine and the WAL synced to NVMe, 16 contracts in 4 groups process about **3.16 million successful commands per second**. The replicas share one machine and one disk and each run lasts only 3 seconds, so this is a short peak, not the sustained capacity of a real deployment.
 
 ## Throughput and latency
 
@@ -10,12 +10,12 @@ Time runs from submission to reply without MQ acks. Rejected commands do not cou
 
 | Contracts / groups | Concurrency | Batch limit | Successful TPS | P50 ms | P99 ms | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 / 1 | 256 | 128 | 80,765 | 2.83 | 4.59 | 0.2 GiB |
-| 1 / 1 | 8,192 | 4,096 | 964,208 | 8.19 | 10.68 | 1.1 GiB |
-| 4 / 1 | 256 | 128 | 78,166 | 2.97 | 5.26 | 0.2 GiB |
-| 4 / 4 | 256 | 128 | 93,798 | 2.44 | 4.33 | 0.3 GiB |
-| 16 / 4 | 32,768 | 16,384 | 3,111,644 | 9.47 | 18.87 | 3.6 GiB |
-| 4 / 4 at a fixed 2,100/s | 256 | 128 | 2,005 | 1.29 | 3.01 | 0.2 GiB |
+| 1 / 1 | 256 | 128 | 81,612 | 2.78 | 4.55 | 0.2 GiB |
+| 1 / 1 | 8,192 | 4,096 | 962,114 | 8.16 | 10.78 | 1.1 GiB |
+| 4 / 1 | 256 | 128 | 77,566 | 2.97 | 5.16 | 0.2 GiB |
+| 4 / 4 | 256 | 128 | 94,240 | 2.42 | 4.31 | 0.3 GiB |
+| 16 / 4 | 32,768 | 16,384 | 3,161,832 | 9.34 | 18.22 | 3.7 GiB |
+| 4 / 4 at a fixed 2,100/s | 256 | 128 | 2,086 | 1.30 | 2.96 | 0.2 GiB |
 
 The same load through the gRPC [order entry](./DESIGN.md#order-entry), one stream per contract, with the client on the same machine:
 

@@ -116,6 +116,10 @@ pub struct BookState {
 }
 
 impl BookState {
+    pub fn valid(&self) -> bool {
+        self.rules.valid() && self.next_seq.min(self.next_update_seq) > 0
+    }
+
     fn emit(&mut self, kind: EventKind) {
         self.events.push(MatchEvent {
             contract_id: self.contract_id,

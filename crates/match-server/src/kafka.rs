@@ -48,9 +48,15 @@ pub struct KafkaDownstream {
 
 impl KafkaDownstream {
     pub async fn connect(settings: Kafka, max_record_bytes: usize) -> Result<Arc<Self>> {
-        let defaults = DEFAULT_SETTINGS.map(|(key, value)| (key.to_owned(), value.to_owned()));
-        let mut client = ClientConfig::from_iter(defaults);
-        client.extend(settings.client);
+        let mut client = ClientConfig::from_iter(settings.client);
+        if let Some(codec) = client.get("compression.codec").map(str::to_owned) {
+            client.set("compression.type", codec);
+        }
+        for (key, value) in DEFAULT_SETTINGS {
+            if client.get(key).is_none() {
+                client.set(key, value);
+            }
+        }
         for (key, value) in DELIVERY_SETTINGS {
             client.set(key, value);
         }

@@ -18,7 +18,7 @@ use rand::{Rng, SeedableRng};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, interval_at};
+use tokio::time::{Instant, interval_at, timeout_at};
 use tonic::transport::Channel;
 
 use crate::Args;
@@ -196,10 +196,10 @@ pub async fn run(targets: Vec<(ContractId, Target)>, args: &Args) -> (Counts, f6
         let mut ticks = pace.map(|period| interval_at(first, period));
         tasks.spawn(async move {
             let mut counts = Counts::default();
-            tokio::time::sleep_until(first).await;
+            tokio::time::sleep_until(start).await;
             loop {
                 if let Some(ticks) = &mut ticks {
-                    ticks.tick().await;
+                    let _ = timeout_at(end, ticks.tick()).await;
                 }
                 let submitted = Instant::now();
                 if submitted >= end {
