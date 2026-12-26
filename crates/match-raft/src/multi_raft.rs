@@ -75,6 +75,29 @@ impl SnapshotSchedule {
     }
 }
 
+pub fn check_groups(
+    groups: impl IntoIterator<Item = (GroupId, RangeInclusive<ContractId>)>,
+) -> Result<()> {
+    let mut groups = Vec::from_iter(groups);
+    groups.sort_by_key(|(_, range)| *range.start());
+    let mut ids = BTreeSet::new();
+    for (id, range) in &groups {
+        ensure!(ids.insert(id), "duplicate group {id}");
+        ensure!(
+            !range.is_empty(),
+            "the contract range of group {id} is empty"
+        );
+    }
+    for pair in groups.windows(2) {
+        let ((a, first), (b, second)) = (&pair[0], &pair[1]);
+        ensure!(
+            first.end() < second.start(),
+            "groups {a} and {b} share contracts"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupOptions {
     pub group_id: GroupId,
@@ -205,10 +228,12 @@ impl MultiRaftNode {
         downstream: Option<Arc<dyn DownstreamSink>>,
     ) -> Result<&ContractGroupHandle> {
         let (node_id, group_id, role) = (self.node_id, opts.group_id, opts.role);
-        ensure!(
-            !self.groups.contains_key(&group_id),
-            "duplicate group {group_id}"
-        );
+        {
+            let groups = self.directory.groups.read();
+            let range = |(&id, group): (&GroupId, &ServedGroup)| (id, group.contract_range.clone());
+            let added = (group_id, opts.contract_range.clone());
+            check_groups(groups.iter().map(range).chain([added]))?;
+        }
         let downstream = downstream.filter(|_| role == NodeRole::Voter);
         ensure!(
             role != NodeRole::Voter || downstream.is_some(),

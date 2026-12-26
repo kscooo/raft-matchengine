@@ -115,12 +115,13 @@ async fn killed_servers_come_back() {
     for ports in &mut servers.ports {
         *ports = ports.map(|_| free.next().unwrap());
     }
-    for (range, refusal) in [
-        ("[999, 1000]", "groups 1 and 2 share contracts"),
-        ("[0, 1000]", "groups 2 and 1 share contracts"),
-        ("[2000, 1000]", "the contract range of group 2 is empty"),
+    for (id, range, refusal) in [
+        (1, "[1000, 2000]", "duplicate group 1"),
+        (2, "[999, 1000]", "groups 1 and 2 share contracts"),
+        (2, "[0, 1000]", "groups 2 and 1 share contracts"),
+        (2, "[2000, 1000]", "the contract range of group 2 is empty"),
     ] {
-        let other = format!("[[groups]]\nid = 2\ncontract_range = {range}\nvoters = [4]");
+        let other = format!("[[groups]]\nid = {id}\ncontract_range = {range}\nvoters = [4]");
         let config = toml::from_str(&(servers.config(1) + &other)).unwrap();
         let error = match_server::run(config, 1).await.unwrap_err();
         assert_eq!(error.to_string(), refusal);

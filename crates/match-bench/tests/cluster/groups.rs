@@ -13,6 +13,17 @@ async fn learners_never_vote_and_voters_need_a_downstream() {
     }
     let again = refused(&mut nodes[0], net.opts(Voter)).await;
     assert!(again.contains("duplicate group"), "{again}");
+    for (range, refusal) in [
+        (5..=9, "groups 1 and 2 share contracts"),
+        (
+            RangeInclusive::new(9, 5),
+            "the contract range of group 2 is empty",
+        ),
+    ] {
+        let mut opts = net.opts(Voter);
+        (opts.group_id, opts.contract_range) = (2, range);
+        assert_eq!(refused(&mut nodes[0], opts).await, refusal);
+    }
     for id in [2, 3] {
         let started = nodes[0].bootstrap_group(1, [1, id].into(), [].into());
         let error = started.await.unwrap_err().to_string();
@@ -43,7 +54,7 @@ async fn four_groups_converge_over_shared_grpc_connections() {
         let mut n = node(id);
         for (group_id, mq) in (1..).zip(&sinks) {
             let mut opts = net.opts(Voter);
-            opts.group_id = group_id;
+            (opts.group_id, opts.contract_range) = (group_id, group_id..=group_id);
             let added = n.add_contract_group(opts, Some(mq.clone()));
             added.await.unwrap();
         }

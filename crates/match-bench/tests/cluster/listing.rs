@@ -85,6 +85,10 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
     let gone = delist(&clients[1], 9).await.unwrap();
     book.delist();
     assert_eq!(gone.last_seq, book.state.next_seq - 1);
+    let mut unused = OrderBook::new(9, Default::default());
+    unused.delist();
+    let size = |book: &OrderBook| bincode::serialized_size(&book.snapshot()).unwrap();
+    assert_eq!(size(&book), size(&unused));
     g.settle(&nodes).await;
     assert_eq!(mq.untimed(), book.state.events);
     assert!(

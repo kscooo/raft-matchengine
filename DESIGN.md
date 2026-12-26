@@ -41,7 +41,7 @@ Each group has one bounded queue of 8,192 commands by default, and a full queue 
 - **Listing**　Carries the contract ID and the trading rules. Each group owns a range of IDs, set as `contract_range` in the config, and the ID decides the group. An ID that is delisted or listed with other rules returns `ALREADY_EXISTS`.
 - **Delisting**　Stops new orders and cancels every resting order, with one event of reason `ContractDelisted` each. A consumer that has processed the `last_seq` of the reply knows the book is empty. The other contracts of the group wait for it, about 0.1 s for a million orders.
 - **IDs are not reused**　A delisted ID cannot be listed again, or late orders for the old contract would trade in the new one. To relaunch a contract or change its rules, the gateway takes a new ID.
-- **Ranges are fixed**　The ranges of groups must not overlap. A node refuses to start when the range of an existing group has changed, so leave enough room from the start.
+- **Ranges are fixed**　Group IDs must be unique and ranges must not overlap. A node refuses to start when the range of an existing group has changed, so leave enough room from the start.
 
 ### Delivery
 

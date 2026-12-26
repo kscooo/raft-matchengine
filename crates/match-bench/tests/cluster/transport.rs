@@ -119,7 +119,8 @@ impl Remote {
         let dir = tempdir().unwrap();
         let mut node = node(2);
         for &id in groups {
-            let opts = GroupOptions::new(id, Voter, dir.path());
+            let mut opts = GroupOptions::new(id, Voter, dir.path());
+            opts.contract_range = id..=id;
             let added = node.add_contract_group(opts, Some(Mq::new()));
             added.await.unwrap();
         }

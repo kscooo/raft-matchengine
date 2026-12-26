@@ -266,6 +266,8 @@ impl OrderBook {
                 self.state.publish_level(side, price, level);
             }
         }
+        self.state.recent.clear();
+        (self.nodes, self.index) = Default::default();
     }
 
     pub fn execute(&mut self, cmd: MatchCommand) -> Result<u32, RejectReason> {
